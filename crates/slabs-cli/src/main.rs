@@ -15,6 +15,8 @@
 //! - `slabs db migrate --database-url <url>`: apply SQL migrations in `<app_dir>/migrations` for
 //!   `SQLite` or `PostgreSQL`.
 //! - `slabs db dump-schema --database-url <url>`: write the live schema to `<app_dir>/schema.sql`.
+//! - `slabs db seed --database-url <url> [--file <path>]`: execute an idempotent SQL seed file
+//!   (defaults to `<app_dir>/seeds.sql`) against `SQLite` or `PostgreSQL`.
 //! - `slabs db prepare [--database-url <url>] [--package <name>]`: generate offline `.sqlx/` query
 //!   metadata using an ephemeral migrated `SQLite` database when `DATABASE_URL` is omitted.
 //! - `slabs list`: print all auto-discovered slabs and background jobs in the app directory.
@@ -133,6 +135,14 @@ enum DbAction {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
     },
+    /// Apply an idempotent SQL seed script (defaults to `<app_dir>/seeds.sql`)
+    Seed {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Optional path to a SQL seed file (defaults to `<app_dir>/seeds.sql`)
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Generate offline `.sqlx/` metadata for compile-time `sqlx::query!` and `sqlx::query_as!` checks
     Prepare {
         /// Optional database URL (defaults to an ephemeral `SQLite` DB migrated from `<app_dir>/migrations`)
@@ -223,6 +233,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let target = cli.app_dir.join("schema.sql");
                 fs::write(&target, schema_sql)?;
                 println!("Wrote schema snapshot to {}", target.display());
+            }
+            DbAction::Seed { database_url, file } => {
+                let seed_file = file.unwrap_or_else(|| cli.app_dir.join("seeds.sql"));
+                match DbEngine::detect(&database_url) {
+                    DbEngine::Sqlite => {
+                        let db = Db::connect(&database_url).await?;
+                        db.execute_sql_file(&seed_file).await?;
+                        println!("Applied SQLite seed script from {}", seed_file.display());
+                    }
+                    DbEngine::Postgres => {
+                        let db = PgDb::connect(&database_url).await?;
+                        db.execute_sql_file(&seed_file).await?;
+                        println!(
+                            "Applied PostgreSQL seed script from {}",
+                            seed_file.display()
+                        );
+                    }
+                }
             }
             DbAction::Prepare {
                 database_url,
@@ -362,6 +390,7 @@ fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>
 
     fs::create_dir_all(dir.join("src"))?;
     fs::create_dir_all(dir.join("slabs/pages"))?;
+    fs::create_dir_all(dir.join("slabs/pwa"))?;
     fs::create_dir_all(dir.join("jobs"))?;
     fs::create_dir_all(dir.join("migrations"))?;
     fs::create_dir_all(dir.join("assets/styles"))?;
@@ -475,7 +504,231 @@ mod tests {{
 "#
     );
 
-    let init_sql = "-- Add your domain tables here. Slabs manages users, sessions, jobs, mail, cache, and blobs automatically.\n";
+    let pwa_manifest_rs = format!(
+        r##"use axum::{{
+    extract::State,
+    http::{{header, HeaderValue, StatusCode}},
+    response::IntoResponse,
+}};
+use serde_json::json;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {{
+    SlabDef::get("/manifest.webmanifest", handle)
+        .name("pwa.manifest")
+        .summary("Serve the Progressive Web App manifest")
+}}
+
+async fn handle(State(ctx): State<AppCtx>) -> impl IntoResponse {{
+    let icon_url = ctx.assets.url("icon.svg");
+    let body = json!({{
+        "name": "{name}",
+        "short_name": "{name}",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#1a1b26",
+        "theme_color": "#1a1b26",
+        "icons": [
+            {{
+                "src": icon_url,
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            }}
+        ]
+    }})
+    .to_string();
+
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/manifest+json; charset=utf-8"),
+        )],
+        body,
+    )
+}}
+
+#[cfg(test)]
+mod tests {{
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn serves_pwa_manifest() {{
+        let app = crate::test_app().await;
+        let res = app.get("/manifest.webmanifest").await;
+        assert_eq!(res.status, StatusCode::OK);
+        assert!(res.text().contains("\"display\":\"standalone\""));
+    }}
+}}
+"##
+    );
+
+    let pwa_service_worker_rs = format!(
+        r##"use axum::{{
+    http::{{header, HeaderName, HeaderValue, StatusCode}},
+    response::IntoResponse,
+}};
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {{
+    SlabDef::get("/service-worker.js", handle)
+        .name("pwa.service_worker")
+        .summary("Serve the Progressive Web App service worker")
+}}
+
+const SW_JS: &str = r#"const CACHE_NAME = "{name}-v1";
+
+self.addEventListener("install", (event) => {{
+  self.skipWaiting();
+}});
+
+self.addEventListener("activate", (event) => {{
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+}});
+
+self.addEventListener("fetch", (event) => {{
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+
+  if (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/_slabs/vendor/")) {{
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) =>
+          cached ||
+          fetch(req).then((res) => {{
+            if (res.ok) cache.put(req, res.clone());
+            return res;
+          }})
+        )
+      )
+    );
+    return;
+  }}
+
+  if (req.mode === "navigate") {{
+    event.respondWith(
+      fetch(req).catch(() =>
+        new Response("<h1>Offline</h1><p>Reconnect to continue using {name}.</p>", {{
+          status: 503,
+          headers: {{ "Content-Type": "text/html; charset=utf-8" }},
+        }})
+      )
+    );
+  }}
+}});
+
+self.addEventListener("push", (event) => {{
+  const data = event.data ? event.data.json() : {{ title: "{name}", body: "New update" }};
+  event.waitUntil(
+    self.registration.showNotification(data.title || "{name}", {{
+      body: data.body || "",
+      data: {{ url: data.url || "/" }},
+    }})
+  );
+}});
+
+self.addEventListener("notificationclick", (event) => {{
+  event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || "/";
+  event.waitUntil(clients.openWindow(target));
+}});
+"#;
+
+async fn handle() -> impl IntoResponse {{
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (
+                HeaderName::from_static("service-worker-allowed"),
+                HeaderValue::from_static("/"),
+            ),
+        ],
+        SW_JS,
+    )
+}}
+
+#[cfg(test)]
+mod tests {{
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn serves_service_worker() {{
+        let app = crate::test_app().await;
+        let res = app.get("/service-worker.js").await;
+        assert_eq!(res.status, StatusCode::OK);
+        assert!(res.text().contains("addEventListener"));
+    }}
+}}
+"##
+    );
+
+    let icon_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <polygon points="64,68 110,87 64,106 18,87" fill="#bb9af7"/>
+  <polygon points="18,87 64,106 64,119 18,100" fill="#7847bd"/>
+  <polygon points="110,87 64,106 64,119 110,100" fill="#9d7cd8"/>
+  <polygon points="64,44 110,63 64,82 18,63" fill="#7aa2f7"/>
+  <polygon points="18,63 64,82 64,95 18,76" fill="#3d59a1"/>
+  <polygon points="110,63 64,82 64,95 110,76" fill="#5a86e8"/>
+  <polygon points="64,10 110,33 64,56 18,33" fill="#7dcfff"/>
+  <polygon points="18,33 64,56 64,69 18,46" fill="#0db9d7"/>
+  <polygon points="110,33 64,56 64,69 110,46" fill="#2ac3de"/>
+</svg>
+"##;
+
+    let dockerfile = format!(
+        r#"FROM rust:1.88-slim AS builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release
+
+FROM debian:bookworm-slim AS runtime
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m slabs
+COPY --from=builder /app/target/release/{name} /usr/local/bin/{name}
+COPY --from=builder /app/assets /app/assets
+RUN mkdir -p /data && chown -R slabs:slabs /app /data
+USER slabs
+ENV SLABS_BIND=0.0.0.0:3000
+ENV DATABASE_URL=sqlite:///data/{name}.db?mode=rwc
+ENV SLABS_STORAGE_DIR=/data/storage
+ENV SLABS_ASSETS_DIR=/app/assets
+ENV SLABS_LOG_FORMAT=json
+EXPOSE 3000
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3000/_slabs/health || exit 1
+CMD ["{name}"]
+"#
+    );
+
+    let litestream_yml = format!(
+        r"dbs:
+  - path: /data/{name}.db
+    replicas:
+      - type: s3
+        bucket: ${{LITESTREAM_BUCKET}}
+        path: {name}/db
+        endpoint: ${{LITESTREAM_ENDPOINT}}
+        region: ${{LITESTREAM_REGION:-auto}}
+"
+    );
+
+    let seeds_sql = "-- Idempotent development seed data applied via `slabs db seed`.\nSELECT 1;\n";
+
+    let init_sql = "-- Add your domain tables here. Slabs manages sessions, jobs, mail, cache, blobs, webhooks, idempotency keys, and audit logs automatically.\n";
     let input_css = "@import \"tailwindcss\";\n@source \"../slabs\";\n";
 
     let ci_yml = r"name: CI
@@ -519,9 +772,18 @@ jobs:
     fs::write(dir.join("src/lib.rs"), lib_rs)?;
     fs::write(dir.join("src/main.rs"), main_rs)?;
     fs::write(dir.join("slabs/pages/show_home.rs"), show_home_rs)?;
+    fs::write(dir.join("slabs/pwa/manifest.rs"), pwa_manifest_rs)?;
+    fs::write(
+        dir.join("slabs/pwa/service_worker.rs"),
+        pwa_service_worker_rs,
+    )?;
     fs::write(dir.join("migrations/0001_init.sql"), init_sql)?;
     fs::write(dir.join("schema.sql"), init_sql)?;
+    fs::write(dir.join("seeds.sql"), seeds_sql)?;
     fs::write(dir.join("assets/input.css"), input_css)?;
+    fs::write(dir.join("assets/icon.svg"), icon_svg)?;
+    fs::write(dir.join("Dockerfile"), dockerfile)?;
+    fs::write(dir.join("litestream.yml"), litestream_yml)?;
     fs::write(dir.join(".github/workflows/ci.yml"), ci_yml)?;
     fs::write(dir.join("AGENTS.md"), agents_md)?;
     fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
@@ -1001,6 +1263,12 @@ mod tests {
         assert!(cargo_toml.contains("await_holding_lock = \"deny\""));
         assert!(cargo_toml.contains("git = \"https://github.com/sogamoso/slabs.git\""));
         assert!(tmp.join(".github/workflows/ci.yml").exists());
+        assert!(tmp.join("slabs/pwa/manifest.rs").exists());
+        assert!(tmp.join("slabs/pwa/service_worker.rs").exists());
+        assert!(tmp.join("assets/icon.svg").exists());
+        assert!(tmp.join("Dockerfile").exists());
+        assert!(tmp.join("litestream.yml").exists());
+        assert!(tmp.join("seeds.sql").exists());
         let claude_md = fs::read_to_string(tmp.join("CLAUDE.md")).unwrap();
         assert!(claude_md.contains("@AGENTS.md"));
 
