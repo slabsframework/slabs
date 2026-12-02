@@ -1,0 +1,99 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/slabs-build",
+    "crates/slabs-core",
+    "crates/slabs-db",
+    "crates/slabs-auth",
+    "crates/slabs-html",
+    "crates/slabs-jobs",
+    "crates/slabs-mail",
+    "crates/slabs-storage",
+    "crates/slabs-cache",
+    "crates/slabs-realtime",
+    "crates/slabs-webhooks",
+    "crates/slabs-assets",
+    "crates/slabs-http",
+    "crates/slabs-test",
+    "crates/slabs",
+    "crates/slabs-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/sogamoso/slabs"
+keywords = ["web", "framework", "axum", "sqlx", "htmx"]
+categories = ["web-programming::http-server"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+
+[profile.dev]
+# Line-tables-only slashes debug info size & link times while preserving full backtraces
+debug = "line-tables-only"
+
+[workspace.dependencies]
+# Internal crates
+slabs-core = { path = "crates/slabs-core" }
+slabs-db = { path = "crates/slabs-db" }
+slabs-auth = { path = "crates/slabs-auth" }
+slabs-html = { path = "crates/slabs-html" }
+slabs-jobs = { path = "crates/slabs-jobs" }
+slabs-mail = { path = "crates/slabs-mail" }
+slabs-storage = { path = "crates/slabs-storage" }
+slabs-cache = { path = "crates/slabs-cache" }
+slabs-realtime = { path = "crates/slabs-realtime" }
+slabs-webhooks = { path = "crates/slabs-webhooks" }
+slabs-assets = { path = "crates/slabs-assets" }
+slabs-http = { path = "crates/slabs-http" }
+slabs-test = { path = "crates/slabs-test" }
+
+# Async & HTTP
+axum = { version = "0.8", features = ["ws", "multipart"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "request-id", "util", "set-header", "limit", "compression-gzip", "compression-br"] }
+
+# Database (raw SQL via SQLx + SQLite + PostgreSQL)
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "migrate", "chrono", "json", "macros"] }
+
+# Auth, IDs, Crypto, Serialization, Production Adapters
+argon2 = { version = "0.5", features = ["std"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+hmac = "0.12"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+maud = { version = "0.27", features = ["axum"] }
+mime_guess = "2"
+pulldown-cmark = "0.13"
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+ulid = "1"

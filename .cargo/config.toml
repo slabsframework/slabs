@@ -1,0 +1,10 @@
+# Fast incremental developer & parallel AI-agent builds.
+# On Linux, uncomment the mold/lld section below for 3-5x faster linking:
+#
+# [target.x86_64-unknown-linux-gnu]
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[build]
+# Keep parallel compilation responsive across multi-core machines
+incremental = true
