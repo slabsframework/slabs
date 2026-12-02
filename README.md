@@ -142,7 +142,7 @@ Run the CLI from this workspace with `mise exec -- cargo run -p slabs-cli -- [--
 
 | Command | Action |
 | --- | --- |
-| `slabs new app <name>` | Create a standalone Slabs app with gentle Clippy defaults, `CLAUDE.md`, and GitHub Actions CI. |
+| `slabs new app <name>` | Create a standalone PWA-ready Slabs app with `slabs/pwa/` slabs, `Dockerfile`, `litestream.yml`, `seeds.sql`, gentle Clippy defaults, `CLAUDE.md`, and GitHub Actions CI. |
 | `slabs new slab <feature> <name> [--method <verb>] [--path <route>]` | Create `slabs/<feature>/<name>.rs` without editing any existing file. |
 | `slabs new job <name>` | Create `jobs/<name>.rs` without editing any existing file. |
 | `slabs fmt [--check]` | Format the crate and all auto-discovered files under `slabs/` and `jobs/`. |
@@ -151,6 +151,7 @@ Run the CLI from this workspace with `mise exec -- cargo run -p slabs-cli -- [--
 | `slabs css [--watch]` | Compile `assets/input.css` to `assets/styles/app.css` with Tailwind CSS v4. |
 | `slabs db migrate` | Apply SQL migrations from `migrations/` to SQLite or PostgreSQL. |
 | `slabs db dump-schema` | Write the live database schema snapshot to `schema.sql`. |
+| `slabs db seed` | Apply an idempotent SQL seed script (`seeds.sql`) to SQLite or PostgreSQL. |
 | `slabs db prepare` | Generate offline `.sqlx/` metadata for compile-time checked `sqlx::query!`. |
 | `slabs list` | Print all discovered slabs and jobs in an app directory. |
 
