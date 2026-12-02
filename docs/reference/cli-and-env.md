@@ -24,6 +24,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs new slab <feature> <name>` | `--method <verb>` (default `post`), `--path <route>` (default `/api/<feature>/<name>`) | Create `slabs/<feature>/<name>.rs` without modifying any existing file. |
 | `slabs new job <name>` | None | Create `jobs/<name>.rs` without modifying any existing file. |
 | `slabs fmt` | `--check` | Run `cargo fmt` on the crate and `rustfmt --edition 2021` on every `.rs` file in `slabs/` and `jobs/`. With `--check`, exits non-zero if any file needs formatting. |
+| `slabs check` | `--workspace`, `--no-docs` | Run the full 5-step CI check suite: formatting (`cargo fmt --check` + discovered `slabs/`/`jobs/`), `cargo clippy --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, `cargo test --doc`, and `cargo nextest run` (or `cargo test`). Auto-detects Cargo workspaces. |
 | `slabs list` | None | Print all compile-time discovered slabs and background jobs in `--app-dir`. |
 | `slabs css` | `--watch` | Compile `assets/input.css` to `assets/styles/app.css` using the standalone `tailwindcss` binary (minified one-shot by default, or continuous with `--watch`). |
 | `slabs dev` | `--package <name>` / `-p`, `--bind <addr>` | Compile Tailwind CSS, run `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is not installed). |
