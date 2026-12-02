@@ -1,0 +1,30 @@
+[package]
+name = "slabs-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Isolated parallel test harness for Slabs transaction scripts"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slabs-core.workspace = true
+slabs-http.workspace = true
+slabs-mail.workspace = true
+sqlx.workspace = true
+tower.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

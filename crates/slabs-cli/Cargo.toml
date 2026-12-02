@@ -1,0 +1,23 @@
+[package]
+name = "slabs-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI for Slabs: scaffold transaction scripts & jobs, run migrations, dump schema.sql, inspect routes"
+
+[[bin]]
+name = "slabs"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+slabs-core.workspace = true
+slabs-db.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
