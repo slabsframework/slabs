@@ -1,0 +1,34 @@
+[package]
+name = "slabs-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Low-level blob storage battery: local disk + S3-compatible SigV4 backend (AWS S3, Cloudflare R2, MinIO, Tigris)"
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
+mime_guess.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+sha2.workspace = true
+slabs-core.workspace = true
+slabs-db.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
