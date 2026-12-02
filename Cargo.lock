@@ -2107,30 +2107,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slabs"
-version = "0.1.0"
-dependencies = [
- "axum",
- "slabs-assets",
- "slabs-auth",
- "slabs-cache",
- "slabs-core",
- "slabs-db",
- "slabs-html",
- "slabs-http",
- "slabs-jobs",
- "slabs-mail",
- "slabs-realtime",
- "slabs-storage",
- "slabs-test",
- "slabs-webhooks",
- "sqlx",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "slabs-assets"
 version = "0.1.0"
 dependencies = [
@@ -2207,6 +2183,30 @@ dependencies = [
  "slabs-core",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "slabs-framework"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "slabs-assets",
+ "slabs-auth",
+ "slabs-cache",
+ "slabs-core",
+ "slabs-db",
+ "slabs-html",
+ "slabs-http",
+ "slabs-jobs",
+ "slabs-mail",
+ "slabs-realtime",
+ "slabs-storage",
+ "slabs-test",
+ "slabs-webhooks",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

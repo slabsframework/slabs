@@ -365,8 +365,8 @@ axum-extra = {{ version = "0.10", features = ["cookie"] }}
 maud = {{ version = "0.27", features = ["axum"] }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
-# Switch to `slabs = "0.1"` once published to crates.io.
-slabs = {{ git = "https://github.com/sogamoso/slabs.git" }}
+# Switch to `slabs-framework = "0.1"` once published to crates.io.
+slabs-framework = {{ git = "https://github.com/sogamoso/slabs.git" }}
 sqlx = {{ version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "migrate", "chrono", "json", "macros"] }}
 tokio = {{ version = "1", features = ["full"] }}
 tracing = "0.1"

@@ -1,13 +1,18 @@
 [package]
-name = "slabs"
+name = "slabs-framework"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Batteries-included, agent-first Transaction Script web framework in Rust"
+
+[lib]
+name = "slabs"
 
 [dependencies]
 axum.workspace = true
