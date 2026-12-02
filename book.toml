@@ -1,0 +1,23 @@
+[book]
+title = "Slabs Documentation"
+description = "Diataxis documentation for the Slabs Rust web framework"
+authors = ["Sebastian Sogamoso"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/sogamoso/slabs-docs"
+edit-url-template = "https://github.com/sogamoso/slabs-docs/edit/main/{path}"
+site-url = "/slabs-docs/"
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
