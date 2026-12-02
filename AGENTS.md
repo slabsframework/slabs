@@ -59,15 +59,13 @@ Three procedural skills live in `skills/` for multi-step Slabs workflows:
 ## Commands
 
 ```bash
-# Run all tests and doctests in parallel
+# Run the full 5-step CI suite (fmt, clippy, rustdoc, doctests, nextest)
+mise exec -- cargo run -q -p slabs-cli -- check
+
+# Run individual checks
 mise exec -- cargo test --doc --workspace
 mise exec -- cargo nextest run --workspace
-
-# Format and verify core workspace crates (default rustfmt)
 mise exec -- cargo fmt --all
-mise exec -- cargo fmt --all -- --check
-
-# Run Clippy and Rustdoc checks (must pass with zero warnings)
 mise exec -- cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" mise exec -- cargo doc --workspace --no-deps
 

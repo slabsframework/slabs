@@ -10,6 +10,8 @@
 //!   `slabs/<feature>/<name>.rs` without editing any shared file.
 //! - `slabs new job <name>`: create `jobs/<name>.rs` without editing any shared file.
 //! - `slabs fmt [--check]`: format the crate and every `.rs` file in `slabs/` and `jobs/`.
+//! - `slabs check [--workspace] [--no-docs]`: run the full CI suite (formatting, Clippy with
+//!   `-D warnings`, Rustdoc with `-D warnings`, doctests, and `cargo nextest` or `cargo test`).
 //! - `slabs db migrate --database-url <url>`: apply SQL migrations in `<app_dir>/migrations` for
 //!   `SQLite` or `PostgreSQL`.
 //! - `slabs db dump-schema --database-url <url>`: write the live schema to `<app_dir>/schema.sql`.
@@ -67,6 +69,15 @@ enum Commands {
         /// Check formatting without modifying files (exits non-zero on diffs)
         #[arg(long)]
         check: bool,
+    },
+    /// Run the full CI verification suite (fmt, clippy, rustdoc, doctests, and nextest/test)
+    Check {
+        /// Check every crate in the Cargo workspace (auto-detected if `Cargo.toml` has `[workspace]`)
+        #[arg(long)]
+        workspace: bool,
+        /// Skip `cargo doc` and `cargo test --doc` steps
+        #[arg(long)]
+        no_docs: bool,
     },
     /// List all discovered Transaction Scripts and Background Jobs in an app directory
     List,
@@ -261,6 +272,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::Fmt { check } => {
             run_fmt(&cli.app_dir, check).await?;
+        }
+        Commands::Check { workspace, no_docs } => {
+            run_check(&cli.app_dir, workspace, no_docs).await?;
         }
         Commands::List => {
             list_dir(&cli.app_dir)?;
@@ -560,6 +574,160 @@ async fn run_fmt(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error::
         );
     }
     Ok(())
+}
+
+async fn run_check(
+    app_dir: &Path,
+    workspace_flag: bool,
+    no_docs: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_path = app_dir.join("Cargo.toml");
+    let is_workspace = workspace_flag || manifest_is_workspace(&manifest_path);
+    let total_steps = if no_docs { 3 } else { 5 };
+    let mut step = 1usize;
+
+    // 1. Formatting (crate/workspace + discovered slabs/ and jobs/)
+    println!("[{step}/{total_steps}] Checking formatting...");
+    if is_workspace {
+        let mut fmt_cmd = Command::new("cargo");
+        fmt_cmd.args(["fmt", "--all"]);
+        if manifest_path.exists() {
+            fmt_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        fmt_cmd.args(["--", "--check"]);
+        run_checked_command(&mut fmt_cmd, "cargo fmt --all -- --check").await?;
+
+        let discovered_files = collect_workspace_discovered_rs_files(app_dir)?;
+        if !discovered_files.is_empty() {
+            let mut rustfmt_cmd = Command::new("rustfmt");
+            rustfmt_cmd
+                .args(["--edition", "2021", "--check"])
+                .args(&discovered_files);
+            run_checked_command(&mut rustfmt_cmd, "rustfmt on discovered slabs/jobs").await?;
+        }
+    } else {
+        run_fmt(app_dir, true).await?;
+    }
+    step += 1;
+
+    // 2. Clippy
+    println!("[{step}/{total_steps}] Running clippy...");
+    let mut clippy_cmd = Command::new("cargo");
+    clippy_cmd.arg("clippy");
+    if manifest_path.exists() {
+        clippy_cmd.arg("--manifest-path").arg(&manifest_path);
+    }
+    if is_workspace {
+        clippy_cmd.arg("--workspace");
+    }
+    clippy_cmd.args(["--all-targets", "--", "-D", "warnings"]);
+    run_checked_command(&mut clippy_cmd, "cargo clippy").await?;
+    step += 1;
+
+    if !no_docs {
+        // 3. Rustdoc
+        println!("[{step}/{total_steps}] Building rustdoc...");
+        let mut doc_cmd = Command::new("cargo");
+        doc_cmd.arg("doc").env("RUSTDOCFLAGS", "-D warnings");
+        if manifest_path.exists() {
+            doc_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        if is_workspace {
+            doc_cmd.arg("--workspace");
+        }
+        doc_cmd.arg("--no-deps");
+        run_checked_command(&mut doc_cmd, "cargo doc").await?;
+        step += 1;
+
+        // 4. Doctests
+        println!("[{step}/{total_steps}] Running doctests...");
+        let mut doctest_cmd = Command::new("cargo");
+        doctest_cmd.args(["test", "--doc"]);
+        if manifest_path.exists() {
+            doctest_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        if is_workspace {
+            doctest_cmd.arg("--workspace");
+        }
+        run_checked_command(&mut doctest_cmd, "cargo test --doc").await?;
+        step += 1;
+    }
+
+    // 5. Test suite (prefer cargo-nextest when available)
+    let has_nextest = Command::new("cargo")
+        .args(["nextest", "--version"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+
+    if has_nextest {
+        println!("[{step}/{total_steps}] Running tests with cargo-nextest...");
+        let mut test_cmd = Command::new("cargo");
+        test_cmd.args(["nextest", "run"]);
+        if manifest_path.exists() {
+            test_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        if is_workspace {
+            test_cmd.arg("--workspace");
+        }
+        run_checked_command(&mut test_cmd, "cargo nextest run").await?;
+    } else {
+        println!("[{step}/{total_steps}] Running tests with cargo test...");
+        let mut test_cmd = Command::new("cargo");
+        test_cmd.arg("test");
+        if manifest_path.exists() {
+            test_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        if is_workspace {
+            test_cmd.arg("--workspace");
+        }
+        run_checked_command(&mut test_cmd, "cargo test").await?;
+    }
+
+    println!("All {total_steps} checks passed.");
+    Ok(())
+}
+
+async fn run_checked_command(
+    cmd: &mut Command,
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = cmd.status().await?;
+    if !status.success() {
+        return Err(format!("{label} failed with status {status}").into());
+    }
+    Ok(())
+}
+
+fn manifest_is_workspace(manifest_path: &Path) -> bool {
+    fs::read_to_string(manifest_path)
+        .is_ok_and(|content| content.lines().any(|line| line.trim() == "[workspace]"))
+}
+
+fn collect_workspace_discovered_rs_files(
+    root: &Path,
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut files = collect_discovered_rs_files(root)?;
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.join("Cargo.toml").exists() {
+            files.extend(collect_discovered_rs_files(&path)?);
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 fn collect_discovered_rs_files(app_dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {

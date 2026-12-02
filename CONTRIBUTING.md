@@ -12,7 +12,13 @@ mise install
 
 ## Required checks before opening a pull request
 
-Every pull request must pass all five checks with zero warnings:
+Every pull request must pass all five checks with zero warnings. Run them all with one command:
+
+```bash
+mise exec -- cargo run -q -p slabs-cli -- check
+```
+
+Or individually:
 
 ```bash
 mise exec -- cargo fmt --all -- --check
