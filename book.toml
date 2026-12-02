@@ -12,6 +12,7 @@ create-missing = false
 [output.html]
 default-theme = "coal"
 preferred-dark-theme = "coal"
+additional-css = ["theme/custom.css"]
 git-repository-url = "https://github.com/sogamoso/slabs-docs"
 edit-url-template = "https://github.com/sogamoso/slabs-docs/edit/main/{path}"
 site-url = "/slabs-docs/"

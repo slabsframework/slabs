@@ -1,0 +1,448 @@
+/* Native multi-page view transitions (Slabs standard) */
+@view-transition {
+  navigation: auto;
+}
+
+/* ==========================================================================
+   Slabs / Basecoat (shadcn) Design Tokens for mdBook
+   ========================================================================== */
+:root {
+  --slabs-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --slabs-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --slabs-radius: 0.5rem;
+  --content-max-width: 820px;
+  --sidebar-width: 280px;
+}
+
+/* Dark themes (Coal & Navy & Ayu) -> crisp zinc/shadcn dark palette */
+.coal,
+.navy,
+.ayu {
+  --bg: #09090b;
+  --fg: #e4e4e7;
+  --sidebar-bg: #0c0c0f;
+  --sidebar-fg: #a1a1aa;
+  --sidebar-non-existant: #52525b;
+  --sidebar-active: #fb923c;
+  --sidebar-spacer: #27272a;
+  --scrollbar: #27272a;
+  --icons: #71717a;
+  --icons-hover: #fafafa;
+  --links: #fb923c;
+  --inline-code-color: #f4f4f5;
+  --theme-popup-bg: #18181b;
+  --theme-popup-border: #27272a;
+  --theme-hover: #27272a;
+  --quote-bg: #111114;
+  --quote-border: #f97316;
+  --table-border-color: #27272a;
+  --table-header-bg: #111114;
+  --table-alternate-bg: #0d0d10;
+  --searchbar-border-color: #27272a;
+  --searchbar-bg: #111114;
+  --searchbar-fg: #f4f4f5;
+  --searchbar-shadow-color: rgba(0, 0, 0, 0.5);
+  --searchresults-header-fg: #a1a1aa;
+  --searchresults-border-color: #27272a;
+  --searchresults-li-bg: #18181b;
+  --search-mark-bg: rgba(249, 115, 22, 0.25);
+
+  --slabs-card-bg: #111114;
+  --slabs-card-hover: #18181b;
+  --slabs-border: #27272a;
+  --slabs-muted: #a1a1aa;
+  --slabs-heading: #fafafa;
+  --slabs-accent: #f97316;
+  --slabs-accent-soft: rgba(249, 115, 22, 0.12);
+  --slabs-code-bg: #111114;
+}
+
+/* Light themes (Light & Rust) -> clean zinc/shadcn light palette */
+.light,
+.rust {
+  --bg: #ffffff;
+  --fg: #18181b;
+  --sidebar-bg: #fafafa;
+  --sidebar-fg: #52525b;
+  --sidebar-non-existant: #a1a1aa;
+  --sidebar-active: #ea580c;
+  --sidebar-spacer: #e4e4e7;
+  --scrollbar: #d4d4d8;
+  --icons: #71717a;
+  --icons-hover: #09090b;
+  --links: #ea580c;
+  --inline-code-color: #18181b;
+  --theme-popup-bg: #ffffff;
+  --theme-popup-border: #e4e4e7;
+  --theme-hover: #f4f4f5;
+  --quote-bg: #fafafa;
+  --quote-border: #ea580c;
+  --table-border-color: #e4e4e7;
+  --table-header-bg: #f4f4f5;
+  --table-alternate-bg: #fafafa;
+  --searchbar-border-color: #e4e4e7;
+  --searchbar-bg: #ffffff;
+  --searchbar-fg: #18181b;
+  --searchbar-shadow-color: rgba(0, 0, 0, 0.08);
+  --searchresults-header-fg: #52525b;
+  --searchresults-border-color: #e4e4e7;
+  --searchresults-li-bg: #f4f4f5;
+  --search-mark-bg: rgba(234, 88, 12, 0.18);
+
+  --slabs-card-bg: #fafafa;
+  --slabs-card-hover: #f4f4f5;
+  --slabs-border: #e4e4e7;
+  --slabs-muted: #52525b;
+  --slabs-heading: #09090b;
+  --slabs-accent: #ea580c;
+  --slabs-accent-soft: rgba(234, 88, 12, 0.09);
+  --slabs-code-bg: #f4f4f5;
+}
+
+/* ==========================================================================
+   Typography & Page Chrome
+   ========================================================================== */
+html,
+body {
+  font-family: var(--slabs-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code,
+pre,
+.hljs {
+  font-family: var(--slabs-font-mono) !important;
+}
+
+.content main {
+  font-size: 15.5px;
+  line-height: 1.72;
+  padding-top: 1.5rem;
+  padding-bottom: 4rem;
+}
+
+.content h1,
+.content h2,
+.content h3,
+.content h4 {
+  color: var(--slabs-heading);
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+
+.content h1 {
+  font-size: 2.15rem;
+  line-height: 1.2;
+  margin-top: 0.5rem;
+  margin-bottom: 1.25rem;
+}
+
+.content h2 {
+  font-size: 1.45rem;
+  margin-top: 2.5rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--slabs-border);
+}
+
+.content h3 {
+  font-size: 1.15rem;
+  margin-top: 1.75rem;
+}
+
+.content a {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+/* Top navigation bar */
+.menu-bar {
+  border-bottom: 1px solid var(--slabs-border);
+  backdrop-filter: blur(10px);
+}
+
+.menu-title {
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-size: 1.05rem;
+}
+
+/* ==========================================================================
+   Sidebar Navigation (shadcn / Basecoat pill items)
+   ========================================================================== */
+.sidebar {
+  border-right: 1px solid var(--slabs-border);
+}
+
+.sidebar .sidebar-scrollbox {
+  padding: 1.15rem 0.85rem;
+}
+
+.chapter li.part-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--slabs-muted);
+  margin-top: 1.35rem;
+  margin-bottom: 0.4rem;
+  padding-left: 0.65rem;
+}
+
+.chapter li.chapter-item {
+  line-height: 1.4;
+  margin-top: 0.15rem;
+}
+
+.chapter li.chapter-item a {
+  display: block;
+  padding: 0.38rem 0.65rem;
+  border-radius: 0.4rem;
+  font-size: 0.875rem;
+  font-weight: 450;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.chapter li.chapter-item a:hover {
+  background-color: var(--slabs-card-hover);
+  color: var(--slabs-heading);
+}
+
+.chapter li.chapter-item a.active {
+  background-color: var(--slabs-accent-soft);
+  color: var(--sidebar-active);
+  font-weight: 600;
+}
+
+/* Hide numeric chapter prefixes (1., 2.) for a cleaner modern docs sidebar */
+.chapter li.chapter-item strong[aria-hidden="true"] {
+  display: none;
+}
+
+/* ==========================================================================
+   Code Blocks, Inline Code, Tables & Callouts
+   ========================================================================== */
+:not(pre) > code {
+  background-color: var(--slabs-code-bg);
+  border: 1px solid var(--slabs-border);
+  border-radius: 0.35rem;
+  padding: 0.12rem 0.38rem;
+  font-size: 0.85em;
+}
+
+pre {
+  border: 1px solid var(--slabs-border);
+  border-radius: var(--slabs-radius);
+  overflow: hidden;
+  margin: 1.25rem 0;
+}
+
+pre > code {
+  padding: 1rem 1.2rem !important;
+  font-size: 0.84rem !important;
+  line-height: 1.6 !important;
+}
+
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--slabs-border);
+  border-radius: var(--slabs-radius);
+  overflow: hidden;
+  margin: 1.5rem 0;
+  font-size: 0.9rem;
+}
+
+table thead th {
+  text-align: left;
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--slabs-muted);
+  padding: 0.65rem 0.9rem;
+  border-bottom: 1px solid var(--slabs-border);
+}
+
+table tbody td {
+  padding: 0.65rem 0.9rem;
+  border-bottom: 1px solid var(--slabs-border);
+  vertical-align: top;
+}
+
+table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+blockquote {
+  border-left: 3px solid var(--slabs-accent);
+  border-top: 1px solid var(--slabs-border);
+  border-right: 1px solid var(--slabs-border);
+  border-bottom: 1px solid var(--slabs-border);
+  border-radius: 0 var(--slabs-radius) var(--slabs-radius) 0;
+  padding: 0.75rem 1.1rem;
+  margin: 1.25rem 0;
+}
+
+/* ==========================================================================
+   Landing Page Hero & Diataxis Quadrant Grid
+   ========================================================================== */
+.slabs-hero {
+  background: var(--slabs-card-bg);
+  border: 1px solid var(--slabs-border);
+  border-radius: 0.75rem;
+  padding: 1.75rem 1.85rem;
+  margin-bottom: 2rem;
+}
+
+.slabs-hero-header {
+  display: flex;
+  align-items: center;
+  gap: 1.1rem;
+  margin-bottom: 0.85rem;
+}
+
+.slabs-hero-logo {
+  flex-shrink: 0;
+  border-radius: 0.65rem;
+  border: 1px solid var(--slabs-border);
+}
+
+.slabs-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.45rem;
+}
+
+.slabs-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.2rem 0.55rem;
+  border-radius: 9999px;
+  border: 1px solid var(--slabs-border);
+  background: var(--bg);
+  color: var(--slabs-muted);
+}
+
+.slabs-badge-accent {
+  border-color: rgba(249, 115, 22, 0.35);
+  background: var(--slabs-accent-soft);
+  color: var(--sidebar-active);
+}
+
+.slabs-hero h1 {
+  margin-top: 0;
+  margin-bottom: 0.65rem;
+  font-size: 2.25rem;
+}
+
+.slabs-hero p {
+  color: var(--slabs-muted);
+  margin-top: 0;
+  margin-bottom: 1.25rem;
+  font-size: 1rem;
+}
+
+.slabs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.slabs-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.5rem 0.95rem;
+  border-radius: 0.45rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-decoration: none !important;
+  border: 1px solid var(--slabs-border);
+  background: var(--bg);
+  color: var(--slabs-heading) !important;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.slabs-btn:hover {
+  background: var(--slabs-card-hover);
+  border-color: var(--slabs-accent);
+}
+
+.slabs-btn-primary {
+  background: var(--slabs-accent);
+  border-color: var(--slabs-accent);
+  color: #ffffff !important;
+}
+
+.slabs-btn-primary:hover {
+  opacity: 0.92;
+  background: var(--slabs-accent);
+}
+
+.slabs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin: 1.25rem 0 2rem;
+}
+
+@media (max-width: 640px) {
+  .slabs-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.slabs-card {
+  display: block;
+  padding: 1.15rem 1.25rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--slabs-border);
+  background: var(--slabs-card-bg);
+  text-decoration: none !important;
+  transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease;
+}
+
+.slabs-card:hover {
+  border-color: var(--slabs-accent);
+  background: var(--slabs-card-hover);
+  transform: translateY(-1px);
+}
+
+.slabs-card-kicker {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--sidebar-active);
+  margin-bottom: 0.35rem;
+}
+
+.slabs-card-title {
+  font-size: 1rem;
+  font-weight: 650;
+  color: var(--slabs-heading);
+  margin-bottom: 0.35rem;
+}
+
+.slabs-card-desc {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--slabs-muted);
+}
+
+.slabs-agent-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.9rem 1.15rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--slabs-border);
+  background: var(--slabs-card-bg);
+  font-size: 0.875rem;
+}
