@@ -2,8 +2,9 @@
 
 An MIT-licensed, batteries-included Rust web framework built for parallel AI agents and humans. Every HTTP endpoint is a self-contained Transaction Script with raw SQL, explicit transactions, and compile-time discovery, so multiple contributors can ship features in parallel with zero merge conflicts.
 
-- **Documentation site (built on Slabs):** [`sogamoso/slabs-docs`](https://github.com/sogamoso/slabs-docs)
+- **Live documentation site:** [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/) ([`sogamoso/slabs-docs`](https://github.com/sogamoso/slabs-docs))
 - **Full-stack example apps (Campfire, Fizzy, Writebook):** [`sogamoso/slabs-examples`](https://github.com/sogamoso/slabs-examples)
+- **Main crate (`crates.io`):** `slabs-framework` (imported in Rust as `slabs`, e.g., `use slabs::prelude::*;`)
 
 ## Quickstart
 
@@ -114,7 +115,7 @@ Slabs ships three procedural skills in [`skills/`](skills/) for AI coding agents
 
 | Crate | Responsibility |
 | --- | --- |
-| `slabs` | Top-level facade, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::serve`, and `init_tracing()`. |
+| `slabs-framework` (`use slabs::...`) | Top-level facade, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::serve`, and `init_tracing()`. |
 | `slabs-build` | Build-script scanner that generates `$OUT_DIR/discovered_slabs.rs` from `slabs/` and `jobs/`. |
 | `slabs-core` | Prefixed ULIDs (`id::new`), URL slugs (`slug::slugify`), fractional positions (`position::between`), SHA-256 `fingerprint`, `SlabError` HTTP mapping, `AppConfig`, and `AppManifest`. |
 | `slabs-db` | Split SQLite WAL pools, `PgDb` PostgreSQL pool, system migrations, `QueryBuilder`, `fts5_query`, and `dump_schema_sql`. |
@@ -170,9 +171,10 @@ mise exec -- cargo test --doc --workspace
 mise exec -- cargo nextest run --workspace
 ```
 
-## Contributing and security
+## Contributing, releasing, and security
 
 - Read [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.
+- Follow [`RELEASING.md`](RELEASING.md) to publish all 16 crates to `crates.io`.
 - Report security issues privately following [`SECURITY.md`](SECURITY.md).
 - Track releases in [`CHANGELOG.md`](CHANGELOG.md).
 
