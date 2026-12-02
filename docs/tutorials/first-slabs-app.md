@@ -21,7 +21,7 @@ cd quicknotes
 
 Inspect the generated layout:
 
-- `Cargo.toml`: declares `slabs`, `slabs-build`, `axum`, `maud`, `sqlx`, and gentle Clippy lints (`unsafe_code = "forbid"`, `dbg_macro`, `todo`, `unimplemented`, `await_holding_lock`, `await_holding_refcell_ref`).
+- `Cargo.toml`: declares `slabs-framework` (imported in Rust as `slabs`), `slabs-build`, `axum`, `maud`, `sqlx`, and gentle Clippy lints (`unsafe_code = "forbid"`, `dbg_macro`, `todo`, `unimplemented`, `await_holding_lock`, `await_holding_refcell_ref`).
 - `build.rs`: calls `slabs_build::discover();` so Cargo discovers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time.
 - `src/lib.rs`: invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, and exports `boot` and `test_app`.
 - `src/main.rs`: calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and starts the HTTP server.

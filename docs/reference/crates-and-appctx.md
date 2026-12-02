@@ -6,7 +6,7 @@ This reference lists every crate in the Slabs workspace, the public fields of `A
 
 | Crate | Responsibility |
 | --- | --- |
-| `slabs` | Top-level facade re-exporting all sub-crates, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::with_schedules`, `SlabsApp::serve`, and `init_tracing()`. |
+| `slabs-framework` (imported as `slabs`) | Top-level facade re-exporting all sub-crates, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::with_schedules`, `SlabsApp::serve`, and `init_tracing()`. |
 | `slabs-build` | Build-script scanner (`slabs_build::discover()`) that scans `slabs/<feature>/*.rs` and `jobs/*.rs` and writes `$OUT_DIR/discovered_slabs.rs`. |
 | `slabs-core` | Prefixed ULID generator (`id::new`), URL slugs (`slug::slugify`), fractional list positions (`position::between`), SHA-256 content digests (`fingerprint`), `#[non_exhaustive]` HTTP error enum (`SlabError`, `SlabResult`), secret-redacting `AppConfig`, and manifest types (`AppManifest`, `RouteMeta`, `JobMeta`). |
 | `slabs-db` | Split SQLite WAL pools (`Db`), standalone PostgreSQL pool (`PgDb`), `DbEngine`, 9-table system schemas, `QueryBuilder`, `fts5_query`, and `dump_schema_sql`. |
