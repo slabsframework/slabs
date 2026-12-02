@@ -4,107 +4,147 @@
 }
 
 /* ==========================================================================
-   Slabs / Basecoat (shadcn) Design Tokens for mdBook
+   Tokyo Night (Dark) & Tokyo Day (Light) — folke/tokyonight.nvim
+   Explicit px typography everywhere (mdBook sets html { font-size: 62.5% })
    ========================================================================== */
 :root {
   --slabs-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --slabs-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --slabs-radius: 0.5rem;
-  --content-max-width: 820px;
-  --sidebar-width: 280px;
+  --slabs-radius: 8px;
+  --content-max-width: 840px;
+  --sidebar-width: 300px;
 }
 
-/* Dark themes (Coal & Navy & Ayu) -> crisp zinc/shadcn dark palette */
-.coal,
-.navy,
-.ayu {
-  --bg: #09090b;
-  --fg: #e4e4e7;
-  --sidebar-bg: #0c0c0f;
-  --sidebar-fg: #a1a1aa;
-  --sidebar-non-existant: #52525b;
-  --sidebar-active: #fb923c;
-  --sidebar-spacer: #27272a;
-  --scrollbar: #27272a;
-  --icons: #71717a;
-  --icons-hover: #fafafa;
-  --links: #fb923c;
-  --inline-code-color: #f4f4f5;
-  --theme-popup-bg: #18181b;
-  --theme-popup-border: #27272a;
-  --theme-hover: #27272a;
-  --quote-bg: #111114;
-  --quote-border: #f97316;
-  --table-border-color: #27272a;
-  --table-header-bg: #111114;
-  --table-alternate-bg: #0d0d10;
-  --searchbar-border-color: #27272a;
-  --searchbar-bg: #111114;
-  --searchbar-fg: #f4f4f5;
-  --searchbar-shadow-color: rgba(0, 0, 0, 0.5);
-  --searchresults-header-fg: #a1a1aa;
-  --searchresults-border-color: #27272a;
-  --searchresults-li-bg: #18181b;
-  --search-mark-bg: rgba(249, 115, 22, 0.25);
-
-  --slabs-card-bg: #111114;
-  --slabs-card-hover: #18181b;
-  --slabs-border: #27272a;
-  --slabs-muted: #a1a1aa;
-  --slabs-heading: #fafafa;
-  --slabs-accent: #f97316;
-  --slabs-accent-soft: rgba(249, 115, 22, 0.12);
-  --slabs-code-bg: #111114;
-}
-
-/* Light themes (Light & Rust) -> clean zinc/shadcn light palette */
-.light,
-.rust {
-  --bg: #ffffff;
-  --fg: #18181b;
-  --sidebar-bg: #fafafa;
-  --sidebar-fg: #52525b;
-  --sidebar-non-existant: #a1a1aa;
-  --sidebar-active: #ea580c;
-  --sidebar-spacer: #e4e4e7;
-  --scrollbar: #d4d4d8;
-  --icons: #71717a;
-  --icons-hover: #09090b;
-  --links: #ea580c;
-  --inline-code-color: #18181b;
-  --theme-popup-bg: #ffffff;
-  --theme-popup-border: #e4e4e7;
-  --theme-hover: #f4f4f5;
-  --quote-bg: #fafafa;
-  --quote-border: #ea580c;
-  --table-border-color: #e4e4e7;
-  --table-header-bg: #f4f4f5;
-  --table-alternate-bg: #fafafa;
-  --searchbar-border-color: #e4e4e7;
-  --searchbar-bg: #ffffff;
-  --searchbar-fg: #18181b;
-  --searchbar-shadow-color: rgba(0, 0, 0, 0.08);
-  --searchresults-header-fg: #52525b;
-  --searchresults-border-color: #e4e4e7;
-  --searchresults-li-bg: #f4f4f5;
-  --search-mark-bg: rgba(234, 88, 12, 0.18);
-
-  --slabs-card-bg: #fafafa;
-  --slabs-card-hover: #f4f4f5;
-  --slabs-border: #e4e4e7;
-  --slabs-muted: #52525b;
-  --slabs-heading: #09090b;
-  --slabs-accent: #ea580c;
-  --slabs-accent-soft: rgba(234, 88, 12, 0.09);
-  --slabs-code-bg: #f4f4f5;
+/* Hide extra built-in themes immediately (prevents flash before JS runs) */
+#mdbook-theme-list li:has(#mdbook-theme-rust),
+#mdbook-theme-list li:has(#mdbook-theme-navy),
+#mdbook-theme-list li:has(#mdbook-theme-ayu) {
+  display: none;
 }
 
 /* ==========================================================================
-   Typography & Page Chrome
+   Dark Theme — Tokyo Night (folke/tokyonight.nvim night palette)
    ========================================================================== */
-html,
+.coal,
+.navy,
+.ayu {
+  --bg: #1a1b26;
+  --fg: #c0caf5;
+  --sidebar-bg: #16161e;
+  --sidebar-fg: #a9b1d6;
+  --sidebar-non-existant: #565f89;
+  --sidebar-active: #7aa2f7;
+  --sidebar-spacer: #292e42;
+  --scrollbar: #3b4261;
+  --icons: #737aa2;
+  --icons-hover: #c0caf5;
+  --links: #7aa2f7;
+  --inline-code-color: #c0caf5;
+  --theme-popup-bg: #16161e;
+  --theme-popup-border: #292e42;
+  --theme-hover: #292e42;
+  --quote-bg: #16161e;
+  --quote-border: #7aa2f7;
+  --table-border-color: #292e42;
+  --table-header-bg: #16161e;
+  --table-alternate-bg: #1f2335;
+  --searchbar-border-color: #292e42;
+  --searchbar-bg: #16161e;
+  --searchbar-fg: #c0caf5;
+  --searchbar-shadow-color: rgba(0, 0, 0, 0.55);
+  --searchresults-header-fg: #a9b1d6;
+  --searchresults-border-color: #292e42;
+  --searchresults-li-bg: #24283b;
+  --search-mark-bg: rgba(122, 162, 247, 0.28);
+
+  --slabs-card-bg: #1f2335;
+  --slabs-card-hover: #292e42;
+  --slabs-border: #292e42;
+  --slabs-muted: #9aa5ce;
+  --slabs-heading: #dce3ff;
+  --slabs-accent: #7aa2f7;
+  --slabs-accent-fg: #15161e;
+  --slabs-accent-soft: rgba(122, 162, 247, 0.14);
+  --slabs-orange: #ff9e64;
+  --slabs-orange-soft: rgba(255, 158, 100, 0.14);
+  --slabs-code-bg: #16161e;
+
+  /* Tokyo Night syntax tokens */
+  --hl-comment: #565f89;
+  --hl-keyword: #bb9af7;
+  --hl-string: #9ece6a;
+  --hl-func: #7aa2f7;
+  --hl-type: #2ac3de;
+  --hl-number: #ff9e64;
+  --hl-attr: #7dcfff;
+  --hl-red: #f7768e;
+  --hl-yellow: #e0af68;
+}
+
+/* ==========================================================================
+   Light Theme — Tokyo Day (folke/tokyonight.nvim day palette)
+   ========================================================================== */
+.light,
+.rust {
+  --bg: #e1e2e7;
+  --fg: #343b58;
+  --sidebar-bg: #d5d6db;
+  --sidebar-fg: #4c567a;
+  --sidebar-non-existant: #848cb5;
+  --sidebar-active: #2e7de9;
+  --sidebar-spacer: #c4c8da;
+  --scrollbar: #b4b5b9;
+  --icons: #6172b0;
+  --icons-hover: #1e2948;
+  --links: #2e7de9;
+  --inline-code-color: #2a3654;
+  --theme-popup-bg: #ebecf0;
+  --theme-popup-border: #c4c8da;
+  --theme-hover: #d0d5e3;
+  --quote-bg: #ebecf0;
+  --quote-border: #2e7de9;
+  --table-border-color: #c4c8da;
+  --table-header-bg: #d5d6db;
+  --table-alternate-bg: #e8e9ed;
+  --searchbar-border-color: #c4c8da;
+  --searchbar-bg: #ebecf0;
+  --searchbar-fg: #343b58;
+  --searchbar-shadow-color: rgba(52, 59, 88, 0.12);
+  --searchresults-header-fg: #4c567a;
+  --searchresults-border-color: #c4c8da;
+  --searchresults-li-bg: #d5d6db;
+  --search-mark-bg: rgba(46, 125, 233, 0.2);
+
+  --slabs-card-bg: #ebecf0;
+  --slabs-card-hover: #d8dce8;
+  --slabs-border: #c4c8da;
+  --slabs-muted: #566185;
+  --slabs-heading: #1f2740;
+  --slabs-accent: #2e7de9;
+  --slabs-accent-fg: #ffffff;
+  --slabs-accent-soft: rgba(46, 125, 233, 0.12);
+  --slabs-orange: #b15c00;
+  --slabs-orange-soft: rgba(177, 92, 0, 0.12);
+  --slabs-code-bg: #ebecf0;
+
+  /* Tokyo Day syntax tokens */
+  --hl-comment: #848cb5;
+  --hl-keyword: #9854f1;
+  --hl-string: #587539;
+  --hl-func: #2e7de9;
+  --hl-type: #007197;
+  --hl-number: #b15c00;
+  --hl-attr: #007197;
+  --hl-red: #f52a65;
+  --hl-yellow: #8c6c3e;
+}
+
+/* ==========================================================================
+   Typography & Page Chrome (all explicit px sizes)
+   ========================================================================== */
 body {
   font-family: var(--slabs-font-sans);
+  font-size: 16px;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -116,10 +156,16 @@ pre,
 }
 
 .content main {
-  font-size: 15.5px;
+  font-size: 16px;
   line-height: 1.72;
-  padding-top: 1.5rem;
-  padding-bottom: 4rem;
+  padding-top: 24px;
+  padding-bottom: 64px;
+}
+
+.content p,
+.content li {
+  font-size: 16px;
+  line-height: 1.72;
 }
 
 .content h1,
@@ -132,22 +178,26 @@ pre,
 }
 
 .content h1 {
-  font-size: 2.15rem;
+  font-size: 32px;
   line-height: 1.2;
-  margin-top: 0.5rem;
-  margin-bottom: 1.25rem;
+  margin-top: 8px;
+  margin-bottom: 18px;
 }
 
 .content h2 {
-  font-size: 1.45rem;
-  margin-top: 2.5rem;
-  padding-bottom: 0.45rem;
+  font-size: 23px;
+  line-height: 1.3;
+  margin-top: 40px;
+  margin-bottom: 14px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--slabs-border);
 }
 
 .content h3 {
-  font-size: 1.15rem;
-  margin-top: 1.75rem;
+  font-size: 18.5px;
+  line-height: 1.35;
+  margin-top: 28px;
+  margin-bottom: 10px;
 }
 
 .content a {
@@ -164,41 +214,46 @@ pre,
 .menu-title {
   font-weight: 650;
   letter-spacing: -0.02em;
-  font-size: 1.05rem;
+  font-size: 16px;
+}
+
+.theme-popup .theme {
+  font-size: 14px;
+  padding: 6px 14px;
 }
 
 /* ==========================================================================
-   Sidebar Navigation (shadcn / Basecoat pill items)
+   Sidebar Navigation (readable px sizing + Tokyo Night/Day pill active state)
    ========================================================================== */
 .sidebar {
   border-right: 1px solid var(--slabs-border);
 }
 
 .sidebar .sidebar-scrollbox {
-  padding: 1.15rem 0.85rem;
+  padding: 18px 14px;
 }
 
 .chapter li.part-title {
-  font-size: 0.72rem;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--slabs-muted);
-  margin-top: 1.35rem;
-  margin-bottom: 0.4rem;
-  padding-left: 0.65rem;
+  margin-top: 22px;
+  margin-bottom: 6px;
+  padding-left: 10px;
 }
 
 .chapter li.chapter-item {
-  line-height: 1.4;
-  margin-top: 0.15rem;
+  line-height: 1.45;
+  margin-top: 3px;
 }
 
 .chapter li.chapter-item a {
   display: block;
-  padding: 0.38rem 0.65rem;
-  border-radius: 0.4rem;
-  font-size: 0.875rem;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 14.5px;
   font-weight: 450;
   transition: background-color 120ms ease, color 120ms ease;
 }
@@ -214,33 +269,88 @@ pre,
   font-weight: 600;
 }
 
-/* Hide numeric chapter prefixes (1., 2.) for a cleaner modern docs sidebar */
+/* On-page headings list in sidebar */
+.chapter ol.section li.chapter-item a {
+  font-size: 13.5px;
+  padding: 4px 10px;
+}
+
+/* Hide numeric chapter prefixes (1., 2.) */
 .chapter li.chapter-item strong[aria-hidden="true"] {
   display: none;
 }
 
 /* ==========================================================================
-   Code Blocks, Inline Code, Tables & Callouts
+   Code Blocks, Tokyo Night/Day Syntax Highlighting, Tables & Callouts
    ========================================================================== */
 :not(pre) > code {
   background-color: var(--slabs-code-bg);
   border: 1px solid var(--slabs-border);
-  border-radius: 0.35rem;
-  padding: 0.12rem 0.38rem;
-  font-size: 0.85em;
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 14px;
 }
 
 pre {
+  background-color: var(--slabs-code-bg);
   border: 1px solid var(--slabs-border);
   border-radius: var(--slabs-radius);
   overflow: hidden;
-  margin: 1.25rem 0;
+  margin: 20px 0;
 }
 
 pre > code {
-  padding: 1rem 1.2rem !important;
-  font-size: 0.84rem !important;
-  line-height: 1.6 !important;
+  background-color: var(--slabs-code-bg) !important;
+  color: var(--fg) !important;
+  padding: 16px 20px !important;
+  font-size: 14px !important;
+  line-height: 1.62 !important;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--hl-comment) !important;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-meta .hljs-keyword {
+  color: var(--hl-keyword) !important;
+}
+
+.hljs-string,
+.hljs-addition {
+  color: var(--hl-string) !important;
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: var(--hl-func) !important;
+}
+
+.hljs-type,
+.hljs-title.class_,
+.hljs-built_in {
+  color: var(--hl-type) !important;
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-symbol {
+  color: var(--hl-number) !important;
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-meta {
+  color: var(--hl-attr) !important;
+}
+
+.hljs-deletion,
+.hljs-variable {
+  color: var(--hl-red) !important;
 }
 
 table {
@@ -250,25 +360,26 @@ table {
   border: 1px solid var(--slabs-border);
   border-radius: var(--slabs-radius);
   overflow: hidden;
-  margin: 1.5rem 0;
-  font-size: 0.9rem;
+  margin: 22px 0;
+  font-size: 14.5px;
 }
 
 table thead th {
   text-align: left;
-  font-size: 0.76rem;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--slabs-muted);
-  padding: 0.65rem 0.9rem;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--slabs-border);
 }
 
 table tbody td {
-  padding: 0.65rem 0.9rem;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--slabs-border);
   vertical-align: top;
+  line-height: 1.55;
 }
 
 table tbody tr:last-child td {
@@ -281,8 +392,8 @@ blockquote {
   border-right: 1px solid var(--slabs-border);
   border-bottom: 1px solid var(--slabs-border);
   border-radius: 0 var(--slabs-radius) var(--slabs-radius) 0;
-  padding: 0.75rem 1.1rem;
-  margin: 1.25rem 0;
+  padding: 12px 18px;
+  margin: 20px 0;
 }
 
 /* ==========================================================================
@@ -291,37 +402,37 @@ blockquote {
 .slabs-hero {
   background: var(--slabs-card-bg);
   border: 1px solid var(--slabs-border);
-  border-radius: 0.75rem;
-  padding: 1.75rem 1.85rem;
-  margin-bottom: 2rem;
+  border-radius: 12px;
+  padding: 26px 28px;
+  margin-bottom: 32px;
 }
 
 .slabs-hero-header {
   display: flex;
   align-items: center;
-  gap: 1.1rem;
-  margin-bottom: 0.85rem;
+  gap: 18px;
+  margin-bottom: 14px;
 }
 
 .slabs-hero-logo {
   flex-shrink: 0;
-  border-radius: 0.65rem;
+  border-radius: 10px;
   border: 1px solid var(--slabs-border);
 }
 
 .slabs-badges {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-bottom: 0.45rem;
+  gap: 7px;
+  margin-bottom: 8px;
 }
 
 .slabs-badge {
   display: inline-flex;
   align-items: center;
-  font-size: 0.74rem;
+  font-size: 12.5px;
   font-weight: 600;
-  padding: 0.2rem 0.55rem;
+  padding: 3px 10px;
   border-radius: 9999px;
   border: 1px solid var(--slabs-border);
   background: var(--bg);
@@ -329,36 +440,37 @@ blockquote {
 }
 
 .slabs-badge-accent {
-  border-color: rgba(249, 115, 22, 0.35);
-  background: var(--slabs-accent-soft);
-  color: var(--sidebar-active);
+  border-color: var(--slabs-orange);
+  background: var(--slabs-orange-soft);
+  color: var(--slabs-orange);
 }
 
 .slabs-hero h1 {
   margin-top: 0;
-  margin-bottom: 0.65rem;
-  font-size: 2.25rem;
+  margin-bottom: 0;
+  font-size: 32px;
 }
 
 .slabs-hero p {
   color: var(--slabs-muted);
   margin-top: 0;
-  margin-bottom: 1.25rem;
-  font-size: 1rem;
+  margin-bottom: 20px;
+  font-size: 16px;
+  line-height: 1.65;
 }
 
 .slabs-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.65rem;
+  gap: 10px;
 }
 
 .slabs-btn {
   display: inline-flex;
   align-items: center;
-  padding: 0.5rem 0.95rem;
-  border-radius: 0.45rem;
-  font-size: 0.875rem;
+  padding: 8px 16px;
+  border-radius: 7px;
+  font-size: 14px;
   font-weight: 600;
   text-decoration: none !important;
   border: 1px solid var(--slabs-border);
@@ -375,7 +487,7 @@ blockquote {
 .slabs-btn-primary {
   background: var(--slabs-accent);
   border-color: var(--slabs-accent);
-  color: #ffffff !important;
+  color: var(--slabs-accent-fg) !important;
 }
 
 .slabs-btn-primary:hover {
@@ -386,11 +498,11 @@ blockquote {
 .slabs-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.9rem;
-  margin: 1.25rem 0 2rem;
+  gap: 14px;
+  margin: 18px 0 32px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 680px) {
   .slabs-grid {
     grid-template-columns: 1fr;
   }
@@ -398,8 +510,8 @@ blockquote {
 
 .slabs-card {
   display: block;
-  padding: 1.15rem 1.25rem;
-  border-radius: 0.65rem;
+  padding: 18px 20px;
+  border-radius: 10px;
   border: 1px solid var(--slabs-border);
   background: var(--slabs-card-bg);
   text-decoration: none !important;
@@ -413,23 +525,23 @@ blockquote {
 }
 
 .slabs-card-kicker {
-  font-size: 0.72rem;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--sidebar-active);
-  margin-bottom: 0.35rem;
+  color: var(--slabs-accent);
+  margin-bottom: 6px;
 }
 
 .slabs-card-title {
-  font-size: 1rem;
+  font-size: 17px;
   font-weight: 650;
   color: var(--slabs-heading);
-  margin-bottom: 0.35rem;
+  margin-bottom: 6px;
 }
 
 .slabs-card-desc {
-  font-size: 0.875rem;
+  font-size: 14.5px;
   line-height: 1.55;
   color: var(--slabs-muted);
 }
@@ -439,10 +551,11 @@ blockquote {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.9rem 1.15rem;
-  border-radius: 0.6rem;
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: 10px;
   border: 1px solid var(--slabs-border);
   background: var(--slabs-card-bg);
-  font-size: 0.875rem;
+  font-size: 14.5px;
+  color: var(--fg);
 }

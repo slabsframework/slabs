@@ -10,9 +10,10 @@ build-dir = "book"
 create-missing = false
 
 [output.html]
-default-theme = "coal"
+default-theme = "light"
 preferred-dark-theme = "coal"
 additional-css = ["theme/custom.css"]
+additional-js = ["theme/theme-switcher.js"]
 git-repository-url = "https://github.com/sogamoso/slabs-docs"
 edit-url-template = "https://github.com/sogamoso/slabs-docs/edit/main/{path}"
 site-url = "/slabs-docs/"
