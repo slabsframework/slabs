@@ -49,7 +49,8 @@ emit_section "How-to guides" \
     "how-to/authentication-and-rate-limits.md" \
     "how-to/compile-time-sql-and-postgres.md" \
     "how-to/agent-skills.md" \
-    "how-to/formatting-linting-ci.md"
+    "how-to/formatting-linting-ci.md" \
+    "how-to/pwa-and-production-deploy.md"
 
 emit_section "Reference" \
     "reference/crates-and-appctx.md" \

@@ -20,7 +20,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 
 | Command | Flags | Action |
 | --- | --- | --- |
-| `slabs new app <name>` | `--dir <path>` | Create a standalone Slabs app with `Cargo.toml`, Clippy defaults, `build.rs`, `src/lib.rs`, `src/main.rs`, `assets/input.css`, CI workflow, and a starter page slab. |
+| `slabs new app <name>` | `--dir <path>` | Create a standalone Slabs app with `Cargo.toml`, Clippy defaults, `build.rs`, `src/lib.rs`, `src/main.rs`, starter page and PWA slabs (`slabs/pwa/manifest.rs`, `slabs/pwa/service_worker.rs`), `assets/input.css`, `assets/icon.svg`, `Dockerfile`, `litestream.yml`, `seeds.sql`, and CI workflow. |
 | `slabs new slab <feature> <name>` | `--method <verb>` (default `post`), `--path <route>` (default `/api/<feature>/<name>`) | Create `slabs/<feature>/<name>.rs` without modifying any existing file. |
 | `slabs new job <name>` | None | Create `jobs/<name>.rs` without modifying any existing file. |
 | `slabs fmt` | `--check` | Run `cargo fmt` on the crate and `rustfmt --edition 2021` on every `.rs` file in `slabs/` and `jobs/`. With `--check`, exits non-zero if any file needs formatting. |
@@ -28,7 +28,8 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs list` | None | Print all compile-time discovered slabs and background jobs in `--app-dir`. |
 | `slabs css` | `--watch` | Compile `assets/input.css` to `assets/styles/app.css` using the standalone `tailwindcss` binary (minified one-shot by default, or continuous with `--watch`). |
 | `slabs dev` | `--package <name>` / `-p`, `--bind <addr>` | Compile Tailwind CSS, run `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is not installed). |
-| `slabs db migrate` | `--database-url <url>` (env: `DATABASE_URL`) | Create all 9 system tables and apply SQL migrations from `<app_dir>/migrations` to SQLite or PostgreSQL. |
+| `slabs db migrate` | `--database-url <url>` (env: `DATABASE_URL`) | Create all 11 system tables and apply SQL migrations from `<app_dir>/migrations` to SQLite or PostgreSQL. |
+| `slabs db seed` | `--database-url <url>` (env: `DATABASE_URL`), `--file <path>` (optional) | Run an idempotent SQL seed file (defaults to `<app_dir>/seeds.sql`) against SQLite or PostgreSQL. |
 | `slabs db dump-schema` | `--database-url <url>` (env: `DATABASE_URL`) | Write the live database schema snapshot to `<app_dir>/schema.sql` for SQLite or PostgreSQL. |
 | `slabs db prepare` | `--database-url <url>` (optional, env: `DATABASE_URL`), `--package <name>` / `-p` | Generate offline `.sqlx/` metadata for compile-time `sqlx::query!` checks. Defaults to a temporary SQLite database migrated from `<app_dir>/migrations`. |
 

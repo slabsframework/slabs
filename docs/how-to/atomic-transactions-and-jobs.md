@@ -185,3 +185,175 @@ let emails = app.sent_emails().await;
 assert_eq!(emails.len(), 1);
 assert!(emails[0].subject.contains("confirmed"));
 ```
+
+## Validate multiple input fields at once
+
+When an endpoint accepts several fields, accumulate all errors in one pass with `Validate::new()` instead of failing on the first invalid field. Calling `.finish()?` returns `Ok(())` when empty or `Err(SlabError::ValidationErrors(...))` (HTTP `422 Unprocessable Entity`):
+
+```rust
+let mut v = Validate::new();
+v.required("sku", &input.sku)
+    .max_len("sku", &input.sku, 64)
+    .email("receipt_email", &input.receipt_email)
+    .one_of("priority", &input.priority, &["standard", "rush"])
+    .check("quantity", input.quantity > 0, "must be greater than zero");
+v.finish()?;
+```
+
+Available methods on `Validate` include `required`, `min_len`, `max_len`, `email`, `url`, `one_of`, `check`, `push`, `is_empty`, `errors`, and `finish`. When validation fails, Slabs responds with HTTP 422 and deterministic key ordering:
+
+```json
+{
+  "error": "validation_error",
+  "fields": {
+    "quantity": ["must be greater than zero"],
+    "sku": ["is required"]
+  }
+}
+```
+
+## Paginate lists with keyset cursors
+
+Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `Query(page): Query<Pagination>` (`limit: Option<u32>`, `cursor: Option<String>`), fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the vector to `CursorPage::from_rows`:
+
+```rust
+use axum::{extract::{Query, State}, Json};
+use serde::Serialize;
+use slabs::prelude::*;
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct OrderRow {
+    id: String,
+    sku: String,
+    created_at: String,
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    Query(page): Query<Pagination>,
+) -> SlabResult<Json<CursorPage<OrderRow>>> {
+    let limit = usize::try_from(page.clamped_limit(20, 100)).unwrap_or(20);
+    let fetch_limit = page.fetch_limit(20, 100);
+
+    let rows: Vec<OrderRow> = if let Some(cursor) = &page.cursor {
+        sqlx::query_as(
+            "SELECT id, sku, created_at FROM orders
+             WHERE id < ?
+             ORDER BY id DESC
+             LIMIT ?",
+        )
+        .bind(cursor)
+        .bind(fetch_limit)
+        .fetch_all(ctx.db.reader())
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, sku, created_at FROM orders
+             ORDER BY id DESC
+             LIMIT ?",
+        )
+        .bind(fetch_limit)
+        .fetch_all(ctx.db.reader())
+        .await?
+    };
+
+    let result = CursorPage::from_rows(rows, limit, |row| row.id.clone());
+    Ok(Json(result))
+}
+```
+
+`CursorPage::from_rows` truncates `rows` to `limit`, sets `has_more` to `true` when the extra row was present, and sets `next_cursor` from the last retained row (or `None` on the final page).
+
+## Record transactional audit logs
+
+Call `ctx.audit.record_in_tx` inside your open transaction to record an immutable audit entry in `slabs_audit_log` atomically with your domain write. If the transaction rolls back, the audit row rolls back too.
+
+```rust
+let mut tx = ctx.db.begin().await?;
+
+sqlx::query("UPDATE rooms SET archived_at = ? WHERE id = ?")
+    .bind(&now)
+    .bind(&room_id)
+    .execute(&mut *tx)
+    .await?;
+
+ctx.audit
+    .record_in_tx(
+        &mut tx,
+        Some(&session.user_id),
+        "room.archived",
+        "room",
+        &room_id,
+        &json!({ "reason": input.reason }),
+    )
+    .await?;
+
+tx.commit().await?;
+```
+
+`record_in_tx` returns the generated `aud_<ulid>` ID. Read history on the concurrent read pool with `ctx.audit.list_for_target("room", &room_id, 50).await?` or across all resources with `ctx.audit.list_recent(50).await?`. Both return `Vec<AuditEntry>`.
+
+## Verify inbound webhooks and prevent replays
+
+When your app receives webhooks from external providers (such as Stripe, GitHub, or another Slabs app), verify the raw request bytes before parsing JSON, enforce a timestamp window, and claim an idempotency key inside the same database transaction as your domain mutation:
+
+```rust
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
+use slabs::{prelude::*, webhooks::Webhooks};
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> SlabResult<StatusCode> {
+    let secret = std::env::var("PROVIDER_WEBHOOK_SECRET")
+        .map_err(|_| SlabError::internal("missing PROVIDER_WEBHOOK_SECRET"))?;
+
+    let sig = headers
+        .get("x-provider-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| SlabError::unauthorized("missing signature"))?;
+
+    if !Webhooks::verify_incoming_hmac_sha256(&secret, &body, sig, "sha256=") {
+        return Err(SlabError::unauthorized("invalid webhook signature"));
+    }
+
+    let ts: i64 = headers
+        .get("x-provider-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| SlabError::unauthorized("missing timestamp"))?;
+
+    if !Webhooks::verify_timestamp_window(ts, 300) {
+        return Err(SlabError::unauthorized("stale webhook timestamp"));
+    }
+
+    let event: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| SlabError::bad_request("invalid JSON payload"))?;
+    let event_id = event["id"]
+        .as_str()
+        .ok_or_else(|| SlabError::bad_request("missing event id"))?;
+
+    let mut tx = ctx.db.begin().await?;
+    let claimed = ctx
+        .webhooks
+        .claim_idempotency_in_tx(&mut tx, "provider", event_id)
+        .await?;
+
+    if !claimed {
+        // Duplicate delivery; return 200 OK without repeating side effects.
+        tx.commit().await?;
+        return Ok(StatusCode::OK);
+    }
+
+    // Apply domain updates and enqueue jobs inside `tx`...
+    tx.commit().await?;
+    Ok(StatusCode::OK)
+}
+```
+
+Pass `""` as the `prefix` argument to `verify_incoming_hmac_sha256` when a provider sends a raw hex digest without `"sha256="`. `claim_idempotency_in_tx` executes `INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, created_at)` on `tx`, returning `Ok(true)` on the first claim and `Ok(false)` on replays. If `tx` rolls back before commit, the key is released so the provider can retry cleanly.

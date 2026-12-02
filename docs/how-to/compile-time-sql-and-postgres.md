@@ -60,7 +60,7 @@ DATABASE_URL="postgres://user:pass@localhost:5432/mydb" slabs db migrate
 DATABASE_URL="postgres://user:pass@localhost:5432/mydb" slabs db dump-schema
 ```
 
-`PgDb::migrate` applies `POSTGRES_SYSTEM_SCHEMA_SQL` (creating all nine `slabs_*` system tables with `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` columns) before running your SQL files in `migrations/`. `PgDb::dump_schema_sql` exports all `public` tables and indexes from `information_schema.columns` and `pg_indexes`, skipping internal `_sqlx_%` tables.
+`PgDb::migrate` applies `POSTGRES_SYSTEM_SCHEMA_SQL` (creating all eleven `slabs_*` system tables with `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` columns) before running your SQL files in `migrations/`. `PgDb::dump_schema_sql` exports all `public` tables and indexes from `information_schema.columns` and `pg_indexes`, skipping internal `_sqlx_%` tables.
 
 ## Connect `PgDb` in Rust
 

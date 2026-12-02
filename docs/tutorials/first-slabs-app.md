@@ -51,7 +51,7 @@ DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db migrate
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db dump-schema
 ```
 
-Open `schema.sql`. It lists both your `notes` table and the nine system tables created by Slabs (`slabs_sessions`, `slabs_jobs`, and others). Always read `schema.sql` before writing new SQL queries.
+Open `schema.sql`. It lists both your `notes` table and the eleven system tables created by Slabs (`slabs_sessions`, `slabs_jobs`, `slabs_audit_log`, and others). Always read `schema.sql` before writing new SQL queries.
 
 ## Write a slab to list notes
 

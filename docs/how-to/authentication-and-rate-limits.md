@@ -145,6 +145,106 @@ let token = html::csrf_token(&ctx.auth, &session.id);
 html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?;
 ```
 
+## Mint and verify purpose-bound signed tokens
+
+Use `ctx.auth.sign_token` and `ctx.auth.verify_token` for stateless, expiring tokens such as password resets, email verification links, and signed blob download URLs. `sign_token` encodes `{"p": purpose, "exp": unix_ts, "d": payload}` as unpadded URL-safe base64 and appends `.<hex_hmac_sig>` signed with `SLABS_SECRET_KEY`.
+
+Because `purpose` is checked inside the signed envelope, a token minted for `"email_verify"` fails verification on `"password_reset"` or `"blob_download"`. `verify_token` returns HTTP `401 Unauthorized` when the format, HMAC signature, payload shape, purpose, or expiration check fails.
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ResetClaims {
+    user_id: String,
+}
+
+// Issue a 15-minute password reset token
+let token = ctx.auth.sign_token(
+    "password_reset",
+    &ResetClaims { user_id: user.id.clone() },
+    Duration::from_secs(900),
+)?;
+
+// Verify on submission
+let claims: ResetClaims = ctx.auth.verify_token("password_reset", &input.token)?;
+```
+
+You can use the same pattern for time-limited blob downloads:
+
+```rust
+// Mint a 5-minute download token for a blob ID
+let token = ctx
+    .auth
+    .sign_token("blob_download", &blob_id, Duration::from_secs(300))?;
+let download_url = format!("/downloads/{blob_id}?token={token}");
+
+// In the download slab handler:
+let signed_blob_id: String = ctx.auth.verify_token("blob_download", &query.token)?;
+if signed_blob_id != path_blob_id {
+    return Err(SlabError::unauthorized("token does not match blob"));
+}
+```
+
+When you need signing or verification outside a database context (such as in standalone unit tests), construct a stateless handle with `Auth::for_signing(secret_key, cookie_secure)`.
+
+## Show one-shot flash banners across redirects
+
+Use `Flash`, `htmx::flash_redirect`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in the database.
+
+`Flash` provides four constructors: `Flash::success`, `Flash::info`, `Flash::warning`, and `Flash::error`. Slabs serializes the message into an HMAC-signed `slabs_flash` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` when `SLABS_COOKIE_SECURE=true`).
+
+In your mutation slab, return `htmx::flash_redirect`. It sets the signed cookie and responds with HTTP `303 See Other` carrying both `Location` and `HX-Redirect`, so standard HTML form posts and HTMX requests both follow the redirect cleanly:
+
+```rust
+// slabs/settings/update_profile.rs
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    Form(input): Form<ProfileForm>,
+) -> SlabResult<axum::response::Response> {
+    let session = ctx.auth.require_session(&jar).await?;
+    // ... update profile in SQLite ...
+
+    Ok(htmx::flash_redirect(
+        &ctx.auth,
+        jar,
+        "/settings",
+        &Flash::success("Profile updated."),
+    ))
+}
+```
+
+In the destination `GET` slab, call `htmx::take_flash(&ctx.auth, jar)` to verify and clear the cookie in one step, render `html::flash_banner(flash.as_ref())`, and return the updated `jar` alongside your page so the browser deletes the cookie:
+
+```rust
+// slabs/settings/show_settings.rs
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+) -> SlabResult<(CookieJar, Markup)> {
+    let _session = ctx.auth.require_session(&jar).await?;
+    let (jar, flash) = htmx::take_flash(&ctx.auth, jar);
+
+    let page = html::document(
+        "Settings",
+        &ctx.assets.stylesheet_urls(),
+        &[],
+        maud! {
+            main class="mx-auto max-w-2xl p-6 space-y-4" {
+                (html::flash_banner(flash.as_ref()))
+                h1 { "Settings" }
+            }
+        },
+    );
+
+    Ok((jar, page))
+}
+```
+
+`html::flash_banner` renders a Basecoat `<div class="alert" role="status">` (with `data-variant="destructive"` for `FlashKind::Error`) when `flash` is `Some`, or empty markup when `None`. If a cookie is tampered with or malformed, `take_flash` discards it and returns `None`.
+
 ## Enforce rate limits
 
 Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler. When the key hits `max_requests` within `window_secs`, Slabs returns HTTP 429 (`SlabError::TooManyRequests`) with a `Retry-After` header and JSON payload:

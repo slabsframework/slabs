@@ -14,6 +14,7 @@
 - [Verify raw SQL at compile time and connect PostgreSQL](how-to/compile-time-sql-and-postgres.md)
 - [Use Slabs agent skills in your workflow](how-to/agent-skills.md)
 - [Format, lint, and test Slabs apps in CI](how-to/formatting-linting-ci.md)
+- [Ship a Progressive Web App and deploy to production](how-to/pwa-and-production-deploy.md)
 
 # Reference
 
