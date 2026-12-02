@@ -259,6 +259,53 @@ impl Storage {
         })
     }
 
+    /// Decode an uploaded image, resize it to fit within `max_width` by `max_height` preserving
+    /// aspect ratio, re-encode it as PNG, and store it via [`Storage::put`].
+    ///
+    /// Normalizes the stored filename extension to `.png` and stores with content type `"image/png"`.
+    #[cfg(feature = "images")]
+    pub async fn put_resized_image(
+        &self,
+        filename: &str,
+        data: Bytes,
+        max_width: u32,
+        max_height: u32,
+    ) -> SlabResult<BlobMeta> {
+        if max_width == 0 || max_height == 0 {
+            return Err(SlabError::bad_request(
+                "max_width and max_height must be greater than zero",
+            ));
+        }
+
+        let buf = tokio::task::spawn_blocking(move || -> SlabResult<Vec<u8>> {
+            let img = image::load_from_memory(&data)
+                .map_err(|e| SlabError::bad_request(format!("invalid image data: {e}")))?;
+            let resized = img.thumbnail(max_width, max_height);
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            resized
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .map_err(|e| SlabError::internal(format!("failed to encode resized image: {e}")))?;
+            Ok(cursor.into_inner())
+        })
+        .await
+        .map_err(|e| SlabError::internal(format!("image resize task failed: {e}")))??;
+
+        let base = filename
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image");
+        let stem = std::path::Path::new(base)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image");
+        let out_name = format!("{stem}.png");
+
+        self.put(&out_name, Some("image/png"), Bytes::from(buf))
+            .await
+    }
+
     /// Fetch a blob's metadata row from `slabs_blobs` and read its bytes from the backend.
     ///
     /// Returns [`SlabError::NotFound`] if `blob_id` does not exist in `slabs_blobs`.
@@ -527,5 +574,41 @@ mod tests {
         assert!(!rendered.contains("super_secret_s3_key"));
         assert!(rendered.contains("AKIA_PUBLIC"));
         assert!(rendered.contains("<redacted>"));
+    }
+}
+
+#[cfg(all(test, feature = "images"))]
+mod image_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn put_resized_image_scales_preserving_aspect_ratio_and_encodes_png() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let root_dir = std::env::temp_dir().join(format!("slabs_img_test_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone());
+
+        let src = image::RgbaImage::from_pixel(40, 20, image::Rgba([32, 160, 240, 255]));
+        let mut src_cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(src)
+            .write_to(&mut src_cursor, image::ImageFormat::Png)
+            .unwrap();
+        let src_bytes = Bytes::from(src_cursor.into_inner());
+
+        let meta = storage
+            .put_resized_image("uploads/banner.jpg", src_bytes, 16, 16)
+            .await
+            .unwrap();
+        assert_eq!(meta.filename, "banner.png");
+        assert_eq!(meta.content_type, "image/png");
+
+        let (_fetched_meta, stored_bytes) = storage.get(&meta.id).await.unwrap();
+        let decoded = image::load_from_memory(&stored_bytes).unwrap();
+        assert_eq!(decoded.width(), 16);
+        assert_eq!(decoded.height(), 8);
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

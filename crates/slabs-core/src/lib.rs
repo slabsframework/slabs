@@ -7,8 +7,9 @@
 //!
 //! - [`id::new`]: generates lowercase, time-sortable prefixed ULIDs such as `msg_01j...`.
 //! - [`SlabError`] and [`SlabResult`]: explicit error enum returned by every transaction script and background job.
+//! - [`Validate`]: multi-field procedural validation builder returning [`SlabError::ValidationErrors`].
 //! - [`AppConfig`]: runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests.
-//! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`.
+//! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`, plus `OpenAPI` 3.1.0 export via [`AppManifest::to_openapi_3_1`].
 //!
 //! # HTTP status mapping
 //!
@@ -23,6 +24,7 @@
 //! | [`SlabError::Database`] (`RowNotFound`) | `404` | `"not_found"` | Message is fixed to `"record not found"`. |
 //! | [`SlabError::Conflict`] | `409` | `"conflict"` | Unique key or state conflict. |
 //! | [`SlabError::Validation`] | `422` | `"validation_error"` | Also includes a `field` string. |
+//! | [`SlabError::ValidationErrors`] | `422` | `"validation_error"` | Includes a `fields` map of field names to error message lists. |
 //! | [`SlabError::TooManyRequests`] | `429` | `"too_many_requests"` | Sets `Retry-After` header and `retry_after_secs`. |
 //! | [`SlabError::Database`] (other) | `500` | `"database_error"` | Logs via `tracing::error!` and hides raw SQL details. |
 //! | [`SlabError::Internal`] | `500` | `"internal_error"` | Logs via `tracing::error!` and returns `"internal server error"`. |
@@ -74,6 +76,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -107,6 +110,10 @@ pub enum SlabError {
         /// Human-readable description of the validation failure.
         message: String,
     },
+
+    /// Multi-field input validation failure (HTTP 422, `error: "validation_error"`).
+    #[error("validation failed on {} field(s)", .0.len())]
+    ValidationErrors(BTreeMap<String, Vec<String>>),
 
     /// Malformed or invalid client request (HTTP 400, `error: "bad_request"`).
     #[error("bad request: {0}")]
@@ -212,7 +219,7 @@ impl SlabError {
     #[must_use]
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::Validation { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Validation { .. } | Self::ValidationErrors(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
@@ -252,6 +259,10 @@ impl IntoResponse for SlabError {
                 "field": field,
                 "message": message,
             }),
+            Self::ValidationErrors(fields) => json!({
+                "error": "validation_error",
+                "fields": fields,
+            }),
             Self::Database(sqlx::Error::RowNotFound) => json!({
                 "error": "not_found",
                 "message": "record not found",
@@ -282,6 +293,134 @@ impl IntoResponse for SlabError {
 
 /// Result alias using [`SlabError`] as the error type.
 pub type SlabResult<T> = Result<T, SlabError>;
+
+/// Multi-field procedural validation builder for transaction scripts.
+///
+/// Accumulates field errors in deterministic key order and returns
+/// [`SlabError::ValidationErrors`] (HTTP 422) from [`Validate::finish`].
+#[derive(Debug, Clone, Default)]
+pub struct Validate {
+    errors: BTreeMap<String, Vec<String>>,
+}
+
+impl Validate {
+    /// Creates an empty [`Validate`] builder with no recorded errors.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requires `value` to be non-empty after trimming whitespace.
+    ///
+    /// Records `"is required"` under `field` when empty.
+    pub fn required(&mut self, field: impl Into<String>, value: &str) -> &mut Self {
+        if value.trim().is_empty() {
+            self.push(field, "is required");
+        }
+        self
+    }
+
+    /// Requires the trimmed `value` to have at least `min` Unicode scalar characters.
+    pub fn min_len(&mut self, field: impl Into<String>, value: &str, min: usize) -> &mut Self {
+        if value.trim().chars().count() < min {
+            self.push(field, format!("must be at least {min} characters"));
+        }
+        self
+    }
+
+    /// Requires the trimmed `value` to have at most `max` Unicode scalar characters.
+    pub fn max_len(&mut self, field: impl Into<String>, value: &str, max: usize) -> &mut Self {
+        if value.trim().chars().count() > max {
+            self.push(field, format!("must be at most {max} characters"));
+        }
+        self
+    }
+
+    /// Requires the trimmed `value` to look like an email address.
+    ///
+    /// Checks that the trimmed string is non-empty, contains no whitespace, and has a
+    /// non-empty local part before `@` and a domain containing `.` after `@`.
+    pub fn email(&mut self, field: impl Into<String>, value: &str) -> &mut Self {
+        let trimmed = value.trim();
+        let valid = !trimmed.is_empty()
+            && !trimmed.chars().any(char::is_whitespace)
+            && trimmed.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && !domain.contains('@')
+                    && domain.contains('.')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+            });
+        if !valid {
+            self.push(field, "must be a valid email address");
+        }
+        self
+    }
+
+    /// Requires the trimmed `value` to start with `http://` or `https://` followed by a host.
+    pub fn url(&mut self, field: impl Into<String>, value: &str) -> &mut Self {
+        let trimmed = value.trim();
+        let valid = !trimmed.chars().any(char::is_whitespace)
+            && ((trimmed.starts_with("http://") && trimmed.len() > "http://".len())
+                || (trimmed.starts_with("https://") && trimmed.len() > "https://".len()));
+        if !valid {
+            self.push(field, "must start with http:// or https://");
+        }
+        self
+    }
+
+    /// Requires `value` to match one of the entries in `allowed`.
+    pub fn one_of(&mut self, field: impl Into<String>, value: &str, allowed: &[&str]) -> &mut Self {
+        if !allowed.contains(&value) {
+            self.push(field, format!("must be one of: {}", allowed.join(", ")));
+        }
+        self
+    }
+
+    /// Records `message` under `field` when `condition` is `false`.
+    pub fn check(
+        &mut self,
+        field: impl Into<String>,
+        condition: bool,
+        message: impl Into<String>,
+    ) -> &mut Self {
+        if !condition {
+            self.push(field, message);
+        }
+        self
+    }
+
+    /// Unconditionally appends `message` to the error list for `field`.
+    pub fn push(&mut self, field: impl Into<String>, message: impl Into<String>) -> &mut Self {
+        self.errors
+            .entry(field.into())
+            .or_default()
+            .push(message.into());
+        self
+    }
+
+    /// Returns `true` when no validation errors have been recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// Returns the map of field names to accumulated validation messages.
+    #[must_use]
+    pub fn errors(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.errors
+    }
+
+    /// Finalizes validation, returning `Ok(())` when empty or [`SlabError::ValidationErrors`].
+    pub fn finish(self) -> SlabResult<()> {
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(SlabError::ValidationErrors(self.errors))
+        }
+    }
+}
 
 /// Runtime configuration loaded from `SLABS_*` and `DATABASE_URL` environment variables.
 #[derive(Clone, Serialize, Deserialize)]
@@ -418,6 +557,12 @@ pub struct RouteMeta {
     pub summary: String,
     /// Feature group owning this slab, derived from `slabs/<feature>/`.
     pub feature: String,
+    /// Optional JSON Schema describing the expected request body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    /// Optional JSON Schema describing the JSON response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// Machine-readable metadata describing a registered background job.
@@ -442,6 +587,98 @@ pub struct AppManifest {
     pub routes: Vec<RouteMeta>,
     /// All background jobs registered in the application.
     pub jobs: Vec<JobMeta>,
+}
+
+impl AppManifest {
+    /// Exports this application manifest as an `OpenAPI` `3.1.0` JSON document.
+    ///
+    /// Extracts `{param}` and `{*wildcard}` path segments into `OpenAPI` path parameters,
+    /// attaches `requestBody` (`application/json`) when `input_schema` is present, and
+    /// attaches `responses["200"]` (`application/json`) when `output_schema` is present.
+    #[must_use]
+    pub fn to_openapi_3_1(&self) -> serde_json::Value {
+        let mut paths = serde_json::Map::new();
+
+        for route in &self.routes {
+            let mut parameters = Vec::new();
+            let mut normalized_segments = Vec::new();
+
+            for segment in route.path.split('/') {
+                if let Some(inner) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    let param_name = inner.strip_prefix('*').unwrap_or(inner);
+                    if !param_name.is_empty() {
+                        parameters.push(json!({
+                            "name": param_name,
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" },
+                        }));
+                        normalized_segments.push(format!("{{{param_name}}}"));
+                        continue;
+                    }
+                }
+                normalized_segments.push(segment.to_string());
+            }
+
+            let openapi_path = normalized_segments.join("/");
+            let method_key = route.method.to_ascii_lowercase();
+
+            let mut operation = serde_json::Map::new();
+            operation.insert("operationId".into(), json!(route.name));
+            operation.insert("summary".into(), json!(route.summary));
+            if !route.feature.is_empty() {
+                operation.insert("tags".into(), json!([route.feature]));
+            }
+            if !parameters.is_empty() {
+                operation.insert("parameters".into(), serde_json::Value::Array(parameters));
+            }
+            if let Some(input_schema) = &route.input_schema {
+                operation.insert(
+                    "requestBody".into(),
+                    json!({
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": input_schema,
+                            }
+                        }
+                    }),
+                );
+            }
+
+            let ok_response = if let Some(output_schema) = &route.output_schema {
+                json!({
+                    "description": "Success",
+                    "content": {
+                        "application/json": {
+                            "schema": output_schema,
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "description": "Success",
+                })
+            };
+            operation.insert("responses".into(), json!({ "200": ok_response }));
+
+            let path_item = paths
+                .entry(openapi_path)
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(path_obj) = path_item.as_object_mut() {
+                path_obj.insert(method_key, serde_json::Value::Object(operation));
+            }
+        }
+
+        json!({
+            "openapi": "3.1.0",
+            "info": {
+                "title": self.app_name,
+                "version": "0.1.0",
+            },
+            "paths": serde_json::Value::Object(paths),
+        })
+    }
 }
 
 /// URL slug generation helpers.
@@ -551,5 +788,198 @@ mod tests {
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("super-secret-signing-key"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn validate_builder_succeeds_for_valid_inputs() {
+        let mut v = Validate::new();
+        v.required("name", "  Alice  ")
+            .min_len("name", "  Alice  ", 3)
+            .max_len("name", "  Alice  ", 10)
+            .email("email", " alice@example.com ")
+            .url("website", "https://example.com/docs")
+            .one_of("role", "admin", &["member", "admin"])
+            .check("age", true, "must be adult");
+
+        assert!(v.is_empty());
+        assert!(v.errors().is_empty());
+        assert!(v.finish().is_ok());
+    }
+
+    #[test]
+    fn validate_builder_collects_all_field_errors_and_maps_to_422() {
+        let mut v = Validate::new();
+        v.required("title", "   ")
+            .min_len("title", "hi", 3)
+            .max_len("bio", "123456", 5)
+            .email("email", "not-an-email")
+            .url("website", "ftp://example.com")
+            .one_of("role", "owner", &["member", "admin"])
+            .check("terms", false, "must accept terms")
+            .push("custom", "extra problem");
+
+        assert!(!v.is_empty());
+        assert_eq!(v.errors()["title"].len(), 2);
+        assert_eq!(v.errors()["title"][0], "is required");
+        assert!(v.errors().contains_key("bio"));
+        assert!(v.errors().contains_key("email"));
+        assert!(v.errors().contains_key("website"));
+        assert!(v.errors().contains_key("role"));
+        assert_eq!(v.errors()["terms"], vec!["must accept terms"]);
+        assert_eq!(v.errors()["custom"], vec!["extra problem"]);
+
+        let err = v.finish().unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn validate_checks_unicode_char_lengths_and_email_url_edge_cases() {
+        let mut v = Validate::new();
+        // 5 chars ("café!"), even though UTF-8 byte length is 6
+        v.min_len("label", "café!", 5)
+            .max_len("label", "café!", 5)
+            .email("bad_at", "@example.com")
+            .email("bad_dot", "alice@localhost")
+            .email("bad_trail", "alice@example.")
+            .url("bare_scheme", "https://")
+            .url("http_ok", "http://localhost:3000");
+
+        assert!(!v.errors().contains_key("label"));
+        assert!(v.errors().contains_key("bad_at"));
+        assert!(v.errors().contains_key("bad_dot"));
+        assert!(v.errors().contains_key("bad_trail"));
+        assert!(v.errors().contains_key("bare_scheme"));
+        assert!(!v.errors().contains_key("http_ok"));
+    }
+
+    #[test]
+    fn app_manifest_to_openapi_3_1_builds_paths_params_and_schemas() {
+        let manifest = AppManifest {
+            app_name: "campfire".into(),
+            routes: vec![
+                RouteMeta {
+                    name: "rooms::list_rooms".into(),
+                    method: "GET".into(),
+                    path: "/api/rooms".into(),
+                    summary: "List all rooms".into(),
+                    feature: "rooms".into(),
+                    input_schema: None,
+                    output_schema: Some(json!({
+                        "type": "array",
+                        "items": { "type": "object" }
+                    })),
+                },
+                RouteMeta {
+                    name: "rooms::create_room".into(),
+                    method: "POST".into(),
+                    path: "/api/rooms".into(),
+                    summary: "Create a room".into(),
+                    feature: "rooms".into(),
+                    input_schema: Some(json!({
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": { "name": { "type": "string" } }
+                    })),
+                    output_schema: Some(json!({
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } }
+                    })),
+                },
+                RouteMeta {
+                    name: "messages::get_message".into(),
+                    method: "GET".into(),
+                    path: "/api/rooms/{room_id}/messages/{msg_id}".into(),
+                    summary: "Get one message".into(),
+                    feature: "messages".into(),
+                    input_schema: None,
+                    output_schema: None,
+                },
+                RouteMeta {
+                    name: "files::serve_asset".into(),
+                    method: "GET".into(),
+                    path: "/assets/{*filepath}".into(),
+                    summary: "Serve a static asset".into(),
+                    feature: "files".into(),
+                    input_schema: None,
+                    output_schema: None,
+                },
+            ],
+            jobs: vec![],
+        };
+
+        let doc = manifest.to_openapi_3_1();
+        assert_eq!(doc["openapi"], "3.1.0");
+        assert_eq!(doc["info"]["title"], "campfire");
+        assert_eq!(doc["info"]["version"], "0.1.0");
+
+        // Same path with GET and POST should merge into one Path Item object
+        assert_eq!(
+            doc["paths"]["/api/rooms"]["get"]["operationId"],
+            "rooms::list_rooms"
+        );
+        assert!(doc["paths"]["/api/rooms"]["get"]["requestBody"].is_null());
+        assert_eq!(
+            doc["paths"]["/api/rooms"]["get"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["type"],
+            "array"
+        );
+
+        assert_eq!(
+            doc["paths"]["/api/rooms"]["post"]["operationId"],
+            "rooms::create_room"
+        );
+        assert_eq!(
+            doc["paths"]["/api/rooms"]["post"]["requestBody"]["content"]["application/json"]
+                ["schema"]["required"][0],
+            "name"
+        );
+        assert_eq!(
+            doc["paths"]["/api/rooms"]["post"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["properties"]["id"]["type"],
+            "string"
+        );
+
+        // Multi-parameter path extraction
+        let params = doc["paths"]["/api/rooms/{room_id}/messages/{msg_id}"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0]["name"], "room_id");
+        assert_eq!(params[0]["in"], "path");
+        assert_eq!(params[0]["required"], true);
+        assert_eq!(params[0]["schema"]["type"], "string");
+        assert_eq!(params[1]["name"], "msg_id");
+
+        // Wildcard parameter extraction
+        let wildcard_params = doc["paths"]["/assets/{filepath}"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        assert_eq!(wildcard_params.len(), 1);
+        assert_eq!(wildcard_params[0]["name"], "filepath");
+        assert_eq!(wildcard_params[0]["in"], "path");
+        assert_eq!(wildcard_params[0]["required"], true);
+    }
+
+    #[test]
+    fn route_meta_omits_none_schemas_when_serialized() {
+        let meta = RouteMeta {
+            name: "health::check".into(),
+            method: "GET".into(),
+            path: "/health".into(),
+            summary: "Health check".into(),
+            feature: "health".into(),
+            input_schema: None,
+            output_schema: None,
+        };
+        let value = serde_json::to_value(&meta).unwrap();
+        assert!(value.get("input_schema").is_none());
+        assert!(value.get("output_schema").is_none());
+
+        let parsed: RouteMeta = serde_json::from_value(value).unwrap();
+        assert!(parsed.input_schema.is_none());
+        assert!(parsed.output_schema.is_none());
     }
 }

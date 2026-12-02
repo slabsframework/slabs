@@ -48,11 +48,78 @@
 //! ```
 
 use axum::response::{IntoResponse, Response};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::{header, HeaderMap, HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize};
 use slabs_auth::Auth;
 use slabs_core::{SlabError, SlabResult};
 
 pub use maud::{html, Markup, PreEscaped, Render, DOCTYPE};
+
+/// Cookie name used to store one-shot signed flash messages.
+pub const FLASH_COOKIE_NAME: &str = "slabs_flash";
+
+/// Severity level for a one-shot [`Flash`] banner message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlashKind {
+    /// Confirmation that an action succeeded.
+    Success,
+    /// Neutral informational notice.
+    Info,
+    /// Non-fatal cautionary notice.
+    Warning,
+    /// Error or failure notice.
+    Error,
+}
+
+/// One-shot feedback message carried across a redirect in a signed cookie.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flash {
+    /// Severity level determining how the banner is styled.
+    pub kind: FlashKind,
+    /// Human-readable feedback text displayed to the user.
+    pub message: String,
+}
+
+impl Flash {
+    /// Create a [`FlashKind::Success`] flash message.
+    #[must_use]
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            kind: FlashKind::Success,
+            message: message.into(),
+        }
+    }
+
+    /// Create a [`FlashKind::Info`] flash message.
+    #[must_use]
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            kind: FlashKind::Info,
+            message: message.into(),
+        }
+    }
+
+    /// Create a [`FlashKind::Warning`] flash message.
+    #[must_use]
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            kind: FlashKind::Warning,
+            message: message.into(),
+        }
+    }
+
+    /// Create a [`FlashKind::Error`] flash message.
+    #[must_use]
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            kind: FlashKind::Error,
+            message: message.into(),
+        }
+    }
+}
 
 /// Escape `&`, `<`, `>`, `"`, and `'` into HTML entities for manually assembled strings.
 ///
@@ -73,12 +140,77 @@ pub fn escape(input: &str) -> String {
     out
 }
 
-/// Standard HTMX 2 helpers for `HX-*` headers and `hx-swap-oob` fragments.
+/// Standard HTMX 2 helpers for `HX-*` headers, `hx-swap-oob` fragments, and signed flash cookies.
 pub mod htmx {
     use super::{
-        header, html, HeaderMap, HeaderValue, IntoResponse, Markup, PreEscaped, Response,
-        StatusCode,
+        header, html, Auth, Cookie, CookieJar, Flash, HeaderMap, HeaderValue, IntoResponse, Markup,
+        PreEscaped, Response, SameSite, StatusCode, FLASH_COOKIE_NAME, URL_SAFE_NO_PAD,
     };
+    use base64::Engine as _;
+
+    /// Store a signed one-shot [`Flash`] message in the `slabs_flash` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`).
+    #[must_use = "return the updated CookieJar in your response so the flash cookie is sent"]
+    pub fn set_flash(auth: &Auth, jar: CookieJar, flash: &Flash) -> CookieJar {
+        let Ok(json) = serde_json::to_vec(flash) else {
+            return jar;
+        };
+        let encoded = URL_SAFE_NO_PAD.encode(json);
+        let sig = auth.sign(&format!("flash:{encoded}"));
+        let cookie = Cookie::build((FLASH_COOKIE_NAME, format!("{encoded}.{sig}")))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(auth.cookie_secure())
+            .build();
+        jar.add(cookie)
+    }
+
+    /// Read and verify the signed `slabs_flash` cookie, removing it from `jar` if present.
+    ///
+    /// Returns `(jar, None)` when the cookie is absent, malformed, or fails HMAC verification.
+    #[must_use = "return the updated CookieJar in your response so the flash cookie is cleared"]
+    pub fn take_flash(auth: &Auth, jar: CookieJar) -> (CookieJar, Option<Flash>) {
+        let Some(raw) = jar.get(FLASH_COOKIE_NAME).map(|c| c.value().to_string()) else {
+            return (jar, None);
+        };
+
+        let removal = Cookie::build((FLASH_COOKIE_NAME, ""))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(auth.cookie_secure())
+            .build();
+        let jar = jar.remove(removal);
+
+        let flash = decode_flash(auth, &raw);
+        (jar, flash)
+    }
+
+    /// Set a signed [`Flash`] cookie and return `303 See Other` with both `Location` and `HX-Redirect`.
+    ///
+    /// Works identically for standard browser form posts and HTMX requests. Falls back to `"/"`
+    /// if `location` is not a valid HTTP header value.
+    pub fn flash_redirect(auth: &Auth, jar: CookieJar, location: &str, flash: &Flash) -> Response {
+        let jar = set_flash(auth, jar, flash);
+        let target =
+            HeaderValue::from_str(location).unwrap_or_else(|_| HeaderValue::from_static("/"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::LOCATION, target.clone());
+        headers.insert("hx-redirect", target);
+        (StatusCode::SEE_OTHER, jar, headers).into_response()
+    }
+
+    fn decode_flash(auth: &Auth, raw: &str) -> Option<Flash> {
+        let (encoded, sig) = raw.split_once('.')?;
+        if encoded.is_empty() || sig.is_empty() || sig.contains('.') {
+            return None;
+        }
+        if !auth.verify_signature(&format!("flash:{encoded}"), sig) {
+            return None;
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
 
     /// Return a `200 OK` response with `HX-Redirect` so HTMX performs a full navigation.
     ///
@@ -150,13 +282,38 @@ pub mod htmx {
     }
 }
 
+/// Render a Basecoat alert banner for an optional [`Flash`] message.
+///
+/// Renders a `<div class="alert" role="status">` when `flash` is `Some`, applying
+/// `data-variant="destructive"` for [`FlashKind::Error`], or empty [`Markup`] when `None`.
+#[must_use]
+pub fn flash_banner(flash: Option<&Flash>) -> Markup {
+    let Some(flash) = flash else {
+        return html! {};
+    };
+    let (kind_str, variant) = match flash.kind {
+        FlashKind::Success => ("success", None),
+        FlashKind::Info => ("info", None),
+        FlashKind::Warning => ("warning", None),
+        FlashKind::Error => ("error", Some("destructive")),
+    };
+    html! {
+        div class="alert" role="status" data-flash-kind=(kind_str) data-variant=[variant] {
+            section {
+                p { (flash.message) }
+            }
+        }
+    }
+}
+
 /// Render a complete HTML5 page around `body` using compile-time [`Markup`].
 ///
-/// Loads native view transitions (`@view-transition { navigation: auto; }`), Basecoat UI
-/// (`/_slabs/vendor/basecoat.min.css` and `/_slabs/vendor/basecoat.min.js`), HTMX 2 with SSE and
-/// Idiomorph (`hx-ext="morph"` on `<body>`), and Alpine.js 3 (`/_slabs/vendor/alpine.min.js`).
-/// Pass app-compiled Tailwind CSS v4 URLs in `stylesheets` (such as
-/// `&ctx.assets.stylesheet_urls()`) and ES module URLs in `scripts`.
+/// Loads native view transitions (`@view-transition { navigation: auto; }`), PWA manifest and
+/// theme metadata, Basecoat UI (`/_slabs/vendor/basecoat.min.css` and
+/// `/_slabs/vendor/basecoat.min.js`), HTMX 2 with SSE and Idiomorph (`hx-ext="morph"` on
+/// `<body>`), Alpine.js 3 (`/_slabs/vendor/alpine.min.js`), and a non-blocking service-worker
+/// registration script at the end of `<body>`. Pass app-compiled Tailwind CSS v4 URLs in
+/// `stylesheets` (such as `&ctx.assets.stylesheet_urls()`) and ES module URLs in `scripts`.
 pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -164,6 +321,9 @@ pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: M
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
+                link rel="manifest" href="/manifest.webmanifest";
+                meta name="theme-color" content="#1a1b26";
+                meta name="apple-mobile-web-app-capable" content="yes";
                 title { (title) }
                 style { (PreEscaped("@view-transition { navigation: auto; }")) }
                 link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
@@ -181,6 +341,9 @@ pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: M
             }
             body class="min-h-screen bg-background text-foreground antialiased" hx-ext="morph" {
                 (PreEscaped(body.into_string()))
+                script {
+                    (PreEscaped("if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/service-worker.js').catch(function(){});});}"))
+                }
             }
         }
     }
@@ -289,5 +452,108 @@ mod tests {
         assert!(!rendered.contains("hx-get"));
         assert!(!rendered.contains("x-init"));
         assert!(!rendered.contains("javascript:"));
+    }
+
+    #[test]
+    fn flash_roundtrip_and_one_shot_consumption() {
+        let auth = Auth::for_signing("test-flash-secret-key", false);
+        let flash = Flash::success("Saved changes.");
+
+        let jar = htmx::set_flash(&auth, CookieJar::new(), &flash);
+        let cookie = jar.get(FLASH_COOKIE_NAME).expect("flash cookie set");
+        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+
+        let (jar, taken) = htmx::take_flash(&auth, jar);
+        assert_eq!(taken, Some(flash));
+        assert!(jar.get(FLASH_COOKIE_NAME).is_none());
+
+        let (_jar, second) = htmx::take_flash(&auth, jar);
+        assert_eq!(second, None);
+    }
+
+    #[test]
+    fn flash_rejects_tampered_cookie_and_clears_it() {
+        let auth = Auth::for_signing("test-flash-secret-key", false);
+        let jar = htmx::set_flash(&auth, CookieJar::new(), &Flash::info("Hello"));
+        let raw = jar.get(FLASH_COOKIE_NAME).unwrap().value().to_string();
+        let (encoded, sig) = raw.split_once('.').unwrap();
+        let flipped = if sig.starts_with('0') { '1' } else { '0' };
+        let tampered = format!("{encoded}.{flipped}{}", &sig[1..]);
+
+        let mut tampered_headers = HeaderMap::new();
+        tampered_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{FLASH_COOKIE_NAME}={tampered}")).unwrap(),
+        );
+        let tampered_jar = CookieJar::from_headers(&tampered_headers);
+
+        let (cleared_jar, taken) = htmx::take_flash(&auth, tampered_jar);
+        assert_eq!(taken, None);
+        assert!(cleared_jar.get(FLASH_COOKIE_NAME).is_none());
+    }
+
+    #[test]
+    fn flash_redirect_sets_see_other_location_hx_redirect_and_cookie() {
+        let auth = Auth::for_signing("test-flash-secret-key", false);
+        let resp = htmx::flash_redirect(
+            &auth,
+            CookieJar::new(),
+            "/rooms",
+            &Flash::warning("Room archived"),
+        );
+
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/rooms")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("hx-redirect")
+                .and_then(|v| v.to_str().ok()),
+            Some("/rooms")
+        );
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header present");
+        assert!(set_cookie.contains("slabs_flash="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Path=/"));
+    }
+
+    #[test]
+    fn flash_banner_renders_accessible_alert_or_empty() {
+        assert_eq!(flash_banner(None).into_string(), "");
+
+        let ok_html = flash_banner(Some(&Flash::success("Item <saved>"))).into_string();
+        assert!(ok_html.contains("class=\"alert\""));
+        assert!(ok_html.contains("role=\"status\""));
+        assert!(ok_html.contains("data-flash-kind=\"success\""));
+        assert!(ok_html.contains("Item &lt;saved&gt;"));
+        assert!(!ok_html.contains("data-variant=\"destructive\""));
+
+        let err_html = flash_banner(Some(&Flash::error("Failed"))).into_string();
+        assert!(err_html.contains("role=\"status\""));
+        assert!(err_html.contains("data-flash-kind=\"error\""));
+        assert!(err_html.contains("data-variant=\"destructive\""));
+        assert!(err_html.contains("Failed"));
+    }
+
+    #[test]
+    fn document_includes_pwa_head_tags_and_service_worker_registration() {
+        let rendered = document("Campfire", &[], &[], html! { main { "Hi" } }).into_string();
+        assert!(rendered.contains("<link rel=\"manifest\" href=\"/manifest.webmanifest\">"));
+        assert!(rendered.contains("<meta name=\"theme-color\" content=\"#1a1b26\">"));
+        assert!(rendered.contains("<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">"));
+        assert!(rendered.contains(
+            "if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/service-worker.js').catch(function(){});});}"
+        ));
     }
 }

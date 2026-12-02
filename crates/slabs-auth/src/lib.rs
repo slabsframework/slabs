@@ -48,11 +48,12 @@ use argon2::{
     Argon2,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap};
 use rand_core::{OsRng, RngCore};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slabs_core::{id, SlabError, SlabResult};
 use slabs_db::Db;
@@ -60,6 +61,20 @@ use sqlx::{Sqlite, Transaction};
 use std::fmt;
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Serialize)]
+struct SignedTokenEnvelopeRef<'a, T: ?Sized> {
+    p: &'a str,
+    exp: i64,
+    d: &'a T,
+}
+
+#[derive(Deserialize)]
+struct SignedTokenEnvelope<T> {
+    p: String,
+    exp: i64,
+    d: T,
+}
 
 /// Cookie name used to store browser session tokens.
 pub const SESSION_COOKIE_NAME: &str = "slabs_session";
@@ -139,7 +154,7 @@ pub struct AccessTokenIssued {
 /// session cookies, SHA-256 hashed `Authorization: Bearer` tokens, and HMAC-SHA256 signing.
 #[derive(Clone)]
 pub struct Auth {
-    db: Db,
+    db: Option<Db>,
     secret_key: String,
     cookie_secure: bool,
 }
@@ -159,10 +174,32 @@ impl Auth {
     #[must_use]
     pub fn new(db: Db, secret_key: impl Into<String>, cookie_secure: bool) -> Self {
         Self {
-            db,
+            db: Some(db),
             secret_key: secret_key.into(),
             cookie_secure,
         }
+    }
+
+    /// Create a stateless [`Auth`] handle for HMAC signing, token verification, and signed cookies without a database connection.
+    #[must_use]
+    pub fn for_signing(secret_key: impl Into<String>, cookie_secure: bool) -> Self {
+        Self {
+            db: None,
+            secret_key: secret_key.into(),
+            cookie_secure,
+        }
+    }
+
+    /// Return whether cookies emitted by this [`Auth`] instance should set the `Secure` attribute.
+    #[must_use]
+    pub fn cookie_secure(&self) -> bool {
+        self.cookie_secure
+    }
+
+    fn db(&self) -> SlabResult<&Db> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| SlabError::internal("Auth requires a database connection"))
     }
 
     /// Hash a plaintext password with `Argon2id` and a random OS salt, returning a PHC string.
@@ -229,6 +266,64 @@ impl Auth {
         mac.verify_slice(&sig_bytes).is_ok()
     }
 
+    /// Mint a purpose-bound, expiring HMAC-signed token carrying `payload`.
+    ///
+    /// Encodes `{"p": purpose, "exp": unix_ts, "d": payload}` as URL-safe base64 without padding
+    /// and appends `.<hex_hmac_sig>`.
+    pub fn sign_token<T: Serialize>(
+        &self,
+        purpose: &str,
+        payload: &T,
+        ttl: std::time::Duration,
+    ) -> SlabResult<String> {
+        let ttl_secs = i64::try_from(ttl.as_secs())
+            .map_err(|_| SlabError::bad_request("token ttl exceeds supported range"))?;
+        let exp = Utc::now()
+            .timestamp()
+            .checked_add(ttl_secs)
+            .ok_or_else(|| SlabError::bad_request("token expiration timestamp overflow"))?;
+        let envelope = SignedTokenEnvelopeRef {
+            p: purpose,
+            exp,
+            d: payload,
+        };
+        let json = sqlx::types::Json(&envelope)
+            .encode_to_string()
+            .map_err(|e| SlabError::internal(format!("failed to serialize signed token: {e}")))?;
+        let encoded = URL_SAFE_NO_PAD.encode(json.as_bytes());
+        let sig = self.sign(&encoded);
+        Ok(format!("{encoded}.{sig}"))
+    }
+
+    /// Verify a signed token produced by [`Auth::sign_token`], enforcing purpose and expiration.
+    ///
+    /// Returns HTTP `401 Unauthorized` when the format, HMAC signature, encoding, payload shape,
+    /// purpose, or expiration check fails.
+    pub fn verify_token<T: DeserializeOwned>(&self, purpose: &str, token: &str) -> SlabResult<T> {
+        let Some((encoded, sig)) = token.split_once('.') else {
+            return Err(SlabError::unauthorized("invalid token format"));
+        };
+        if encoded.is_empty() || sig.is_empty() || sig.contains('.') {
+            return Err(SlabError::unauthorized("invalid token format"));
+        }
+        if !self.verify_signature(encoded, sig) {
+            return Err(SlabError::unauthorized("invalid token signature"));
+        }
+        let raw = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| SlabError::unauthorized("invalid token encoding"))?;
+        let envelope = sqlx::types::Json::<SignedTokenEnvelope<T>>::decode_from_bytes(&raw)
+            .map_err(|_| SlabError::unauthorized("invalid token payload"))?
+            .0;
+        if envelope.p != purpose {
+            return Err(SlabError::unauthorized("token purpose mismatch"));
+        }
+        if envelope.exp <= Utc::now().timestamp() {
+            return Err(SlabError::unauthorized("token expired"));
+        }
+        Ok(envelope.d)
+    }
+
     // ---- Browser Sessions ----
 
     /// Insert a new browser session inside an existing SQLite transaction and return its cookie.
@@ -278,7 +373,7 @@ impl Auth {
         role: &str,
         ttl_days: i64,
     ) -> SlabResult<(Session, Cookie<'static>)> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db()?.begin().await?;
         let res = self
             .create_session_in_tx(&mut tx, user_id, role, ttl_days)
             .await?;
@@ -301,7 +396,7 @@ impl Auth {
         )
         .bind(&token_hash)
         .bind(&now_str)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(self.db()?.pool())
         .await?;
 
         Ok(session)
@@ -329,7 +424,7 @@ impl Auth {
             let token_hash = self.hash_token(cookie.value());
             sqlx::query("DELETE FROM slabs_sessions WHERE token_hash = ?")
                 .bind(&token_hash)
-                .execute(self.db.pool())
+                .execute(self.db()?.pool())
                 .await?;
         }
         Ok(self.clear_session_cookie())
@@ -384,7 +479,7 @@ impl Auth {
         .bind(&code_hash)
         .bind(&expires_at)
         .bind(&created_at)
-        .execute(self.db.pool())
+        .execute(self.db()?.pool())
         .await?;
 
         Ok(MagicLinkIssued {
@@ -419,7 +514,7 @@ impl Auth {
         )
         .bind(&code_hash)
         .bind(&now_str)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(self.db()?.pool())
         .await?;
 
         let Some((id, email, purpose)) = consumed else {
@@ -436,7 +531,7 @@ impl Auth {
         let now_str = Utc::now().to_rfc3339();
         let res = sqlx::query("DELETE FROM slabs_magic_links WHERE expires_at <= ?")
             .bind(&now_str)
-            .execute(self.db.pool())
+            .execute(self.db()?.pool())
             .await?;
         Ok(res.rows_affected())
     }
@@ -467,7 +562,7 @@ impl Auth {
         .bind(permission)
         .bind(&token_hash)
         .bind(&created_at)
-        .execute(self.db.pool())
+        .execute(self.db()?.pool())
         .await?;
 
         Ok(AccessTokenIssued {
@@ -498,6 +593,7 @@ impl Auth {
                 let token_hash = self.hash_token(raw_token.trim());
                 let now_str = Utc::now().to_rfc3339();
 
+                let db = self.db()?;
                 let row: Option<(String, String, String, String)> = sqlx::query_as(
                     "SELECT id, user_id, role, permission
                      FROM slabs_access_tokens
@@ -505,7 +601,7 @@ impl Auth {
                 )
                 .bind(&token_hash)
                 .bind(&now_str)
-                .fetch_optional(self.db.pool())
+                .fetch_optional(db.pool())
                 .await?;
 
                 if let Some((token_id, user_id, role, permission)) = row {
@@ -513,7 +609,7 @@ impl Auth {
                         sqlx::query("UPDATE slabs_access_tokens SET last_used_at = ? WHERE id = ?")
                             .bind(&now_str)
                             .bind(&token_id)
-                            .execute(self.db.pool())
+                            .execute(db.pool())
                             .await;
 
                     return Ok(Some(Principal {
@@ -563,5 +659,100 @@ impl Auth {
             ));
         }
         Ok(principal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration as StdDuration;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct InvitePayload {
+        user_id: String,
+        org_id: String,
+    }
+
+    fn test_auth() -> Auth {
+        Auth::for_signing("unit-test-secret-key-for-signed-tokens", false)
+    }
+
+    #[test]
+    fn sign_and_verify_token_roundtrip() {
+        let auth = test_auth();
+        let payload = InvitePayload {
+            user_id: "usr_01".to_string(),
+            org_id: "org_42".to_string(),
+        };
+
+        let token = auth
+            .sign_token("invite", &payload, StdDuration::from_secs(300))
+            .unwrap();
+        let decoded: InvitePayload = auth.verify_token("invite", &token).unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn verify_token_rejects_wrong_purpose() {
+        let auth = test_auth();
+        let token = auth
+            .sign_token(
+                "email_verify",
+                &"usr_01".to_string(),
+                StdDuration::from_secs(300),
+            )
+            .unwrap();
+
+        let err = auth
+            .verify_token::<String>("password_reset", &token)
+            .unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn verify_token_rejects_tampered_signature() {
+        let auth = test_auth();
+        let token = auth
+            .sign_token(
+                "download",
+                &"blb_123".to_string(),
+                StdDuration::from_secs(300),
+            )
+            .unwrap();
+        let (encoded, sig) = token.split_once('.').unwrap();
+        let flipped = if sig.starts_with('a') { 'b' } else { 'a' };
+        let tampered = format!("{encoded}.{flipped}{}", &sig[1..]);
+
+        let err = auth
+            .verify_token::<String>("download", &tampered)
+            .unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn verify_token_rejects_expired_token() {
+        let auth = test_auth();
+
+        let zero_ttl = auth
+            .sign_token("reset", &"usr_01".to_string(), StdDuration::ZERO)
+            .unwrap();
+        let err = auth.verify_token::<String>("reset", &zero_ttl).unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+
+        // Also test an explicitly past expiration timestamp (negative skew).
+        let past_envelope = SignedTokenEnvelopeRef {
+            p: "reset",
+            exp: Utc::now().timestamp() - 60,
+            d: &"usr_01",
+        };
+        let json = sqlx::types::Json(&past_envelope)
+            .encode_to_string()
+            .unwrap();
+        let encoded = URL_SAFE_NO_PAD.encode(json.as_bytes());
+        let sig = auth.sign(&encoded);
+        let expired = format!("{encoded}.{sig}");
+
+        let err = auth.verify_token::<String>("reset", &expired).unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
     }
 }

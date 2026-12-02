@@ -11,11 +11,16 @@ keywords.workspace = true
 categories.workspace = true
 description = "Low-level blob storage battery: local disk + S3-compatible SigV4 backend (AWS S3, Cloudflare R2, MinIO, Tigris)"
 
+[features]
+default = []
+images = ["dep:image"]
+
 [dependencies]
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true
 hmac.workspace = true
+image = { workspace = true, optional = true }
 mime_guess.workspace = true
 reqwest.workspace = true
 serde.workspace = true

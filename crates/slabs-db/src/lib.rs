@@ -7,7 +7,7 @@
 //! # Owned types and system tables
 //!
 //! Calling [`Db::init_system_tables`], [`Db::migrate`], or [`Db::migrate_dir`] (and the matching [`PgDb`] methods)
-//! creates these 9 framework tables if they do not exist:
+//! creates these 11 framework tables if they do not exist:
 //!
 //! - `slabs_sessions`
 //! - `slabs_magic_links`
@@ -18,6 +18,8 @@
 //! - `slabs_blobs`
 //! - `slabs_webhooks`
 //! - `slabs_webhook_deliveries`
+//! - `slabs_idempotency_keys`
+//! - `slabs_audit_log`
 //!
 //! # Invariants
 //!
@@ -99,7 +101,7 @@ impl DbEngine {
     }
 }
 
-/// Framework-owned `SQLite` DDL for the 9 system tables and their indexes.
+/// Framework-owned `SQLite` DDL for the 11 system tables and their indexes.
 ///
 /// Applied idempotently by [`Db::init_system_tables`], [`Db::migrate`], and [`Db::migrate_dir`].
 pub const SYSTEM_SCHEMA_SQL: &str = r"
@@ -205,9 +207,28 @@ CREATE TABLE IF NOT EXISTS slabs_webhook_deliveries (
     delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_webhook_deliveries_webhook ON slabs_webhook_deliveries(webhook_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    response_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS slabs_audit_log (
+    id TEXT PRIMARY KEY NOT NULL,
+    actor_id TEXT,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_slabs_audit_log_target ON slabs_audit_log (target_type, target_id, created_at DESC);
 ";
 
-/// Framework-owned `PostgreSQL` DDL for the 9 system tables and their indexes.
+/// Framework-owned `PostgreSQL` DDL for the 11 system tables and their indexes.
 ///
 /// Uses `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` column types.
 /// Applied idempotently by [`PgDb::init_system_tables`], [`PgDb::migrate`], and [`PgDb::migrate_dir`].
@@ -314,6 +335,25 @@ CREATE TABLE IF NOT EXISTS slabs_webhook_deliveries (
     delivered_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_webhook_deliveries_webhook ON slabs_webhook_deliveries(webhook_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    response_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS slabs_audit_log (
+    id TEXT PRIMARY KEY NOT NULL,
+    actor_id TEXT,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_slabs_audit_log_target ON slabs_audit_log (target_type, target_id, created_at DESC);
 ";
 
 /// Converts untrusted user search text into an FTS5 prefix-AND `MATCH` expression.
@@ -333,6 +373,171 @@ pub fn fts5_query(raw: &str) -> Option<String> {
         None
     } else {
         Some(terms.join(" AND "))
+    }
+}
+
+/// Query parameters for cursor-based (keyset) pagination.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Pagination {
+    /// Requested maximum number of items per page.
+    pub limit: Option<u32>,
+    /// Opaque cursor returned as `next_cursor` by the previous page.
+    pub cursor: Option<String>,
+}
+
+impl Pagination {
+    /// Resolves the page size, clamping it between `1` and `max_limit.max(1)`.
+    ///
+    /// Falls back to `default_limit` when [`Pagination::limit`] is `None`.
+    #[must_use]
+    pub fn clamped_limit(&self, default_limit: u32, max_limit: u32) -> i64 {
+        let upper = max_limit.max(1);
+        let raw = self.limit.unwrap_or(default_limit);
+        i64::from(raw.clamp(1, upper))
+    }
+
+    /// Returns `clamped_limit + 1` so callers can detect whether more rows exist without a `COUNT(*)`.
+    #[must_use]
+    pub fn fetch_limit(&self, default_limit: u32, max_limit: u32) -> i64 {
+        self.clamped_limit(default_limit, max_limit) + 1
+    }
+}
+
+/// One page of cursor-paginated results.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CursorPage<T> {
+    /// Items returned for the current page.
+    pub items: Vec<T>,
+    /// Cursor of the last item when more rows exist, or `None` on the final page.
+    pub next_cursor: Option<String>,
+    /// Whether additional rows exist beyond this page.
+    pub has_more: bool,
+}
+
+impl<T> CursorPage<T> {
+    /// Builds a [`CursorPage`] from rows fetched with `LIMIT (limit + 1)`.
+    ///
+    /// Truncates `rows` to `limit`, sets `has_more` when an extra row was present,
+    /// and computes `next_cursor` from the last retained row via `cursor_fn`.
+    #[must_use]
+    pub fn from_rows(mut rows: Vec<T>, limit: usize, cursor_fn: impl Fn(&T) -> String) -> Self {
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            rows.last().map(cursor_fn)
+        } else {
+            None
+        };
+        Self {
+            items: rows,
+            next_cursor,
+            has_more,
+        }
+    }
+}
+
+/// Persisted audit event row stored in `slabs_audit_log`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct AuditEntry {
+    /// Prefixed audit entry identifier (`aud_<ulid>`).
+    pub id: String,
+    /// Optional identifier of the user or service that performed the action.
+    pub actor_id: Option<String>,
+    /// Action name describing what happened (for example `"room.archived"`).
+    pub action: String,
+    /// Logical type of the affected resource (for example `"room"`).
+    pub target_type: String,
+    /// Identifier of the affected resource.
+    pub target_id: String,
+    /// JSON-serialized metadata payload attached to the audit event.
+    pub metadata_json: String,
+    /// RFC 3339 UTC timestamp when the audit entry was created.
+    pub created_at: String,
+}
+
+/// Transactional audit log backed by the `slabs_audit_log` system table.
+#[derive(Debug, Clone)]
+pub struct AuditLog {
+    db: Db,
+}
+
+impl AuditLog {
+    /// Creates an [`AuditLog`] handle backed by `db`.
+    #[must_use]
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Inserts an audit entry inside an open `SQLite` transaction so it commits or rolls back atomically.
+    ///
+    /// Returns the generated `aud_<ulid>` identifier.
+    pub async fn record_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        actor_id: Option<&str>,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+        metadata: &serde_json::Value,
+    ) -> SlabResult<String> {
+        let id = slabs_core::id::new("aud");
+        let created_at = chrono::Utc::now().to_rfc3339();
+        let metadata_json = serde_json::to_string(metadata)
+            .map_err(|e| SlabError::internal(format!("failed to serialize audit metadata: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO slabs_audit_log (id, actor_id, action, target_type, target_id, metadata_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(actor_id)
+        .bind(action)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(&metadata_json)
+        .bind(&created_at)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(id)
+    }
+
+    /// Lists up to `limit` most recent audit entries for a specific `(target_type, target_id)` on the read pool.
+    pub async fn list_for_target(
+        &self,
+        target_type: &str,
+        target_id: &str,
+        limit: i64,
+    ) -> SlabResult<Vec<AuditEntry>> {
+        let rows: Vec<AuditEntry> = sqlx::query_as(
+            "SELECT id, actor_id, action, target_type, target_id, metadata_json, created_at
+             FROM slabs_audit_log
+             WHERE target_type = ? AND target_id = ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?",
+        )
+        .bind(target_type)
+        .bind(target_id)
+        .bind(limit)
+        .fetch_all(self.db.reader())
+        .await?;
+        Ok(rows)
+    }
+
+    /// Lists up to `limit` most recent audit entries across all targets on the read pool.
+    pub async fn list_recent(&self, limit: i64) -> SlabResult<Vec<AuditEntry>> {
+        let rows: Vec<AuditEntry> = sqlx::query_as(
+            "SELECT id, actor_id, action, target_type, target_id, metadata_json, created_at
+             FROM slabs_audit_log
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(self.db.reader())
+        .await?;
+        Ok(rows)
     }
 }
 
@@ -438,7 +643,7 @@ impl Db {
         Ok(self.write_pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
-    /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 9 system tables idempotently.
+    /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 11 system tables idempotently.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
         sqlx::raw_sql(SYSTEM_SCHEMA_SQL)
             .execute(&self.write_pool)
@@ -507,6 +712,20 @@ impl Db {
         Ok(out)
     }
 
+    /// Reads a `.sql` file from disk and executes its statements against the writer pool.
+    ///
+    /// Intended for seed scripts such as `slabs db seed`. Empty or whitespace-only files are a no-op.
+    pub async fn execute_sql_file(&self, path: &Path) -> SlabResult<()> {
+        let sql = std::fs::read_to_string(path).map_err(|e| {
+            SlabError::internal(format!("failed to read SQL file {}: {e}", path.display()))
+        })?;
+        if sql.trim().is_empty() {
+            return Ok(());
+        }
+        sqlx::raw_sql(&sql).execute(&self.write_pool).await?;
+        Ok(())
+    }
+
     /// Executes `SELECT 1` against the read pool to verify database connectivity.
     pub async fn ping(&self) -> SlabResult<()> {
         let _: (i64,) = sqlx::query_as("SELECT 1")
@@ -544,7 +763,7 @@ impl PgDb {
         Ok(self.pool.begin().await?)
     }
 
-    /// Executes [`POSTGRES_SYSTEM_SCHEMA_SQL`] to create all 9 system tables idempotently.
+    /// Executes [`POSTGRES_SYSTEM_SCHEMA_SQL`] to create all 11 system tables idempotently.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
         sqlx::raw_sql(POSTGRES_SYSTEM_SCHEMA_SQL)
             .execute(&self.pool)
@@ -637,6 +856,20 @@ impl PgDb {
         Ok(out)
     }
 
+    /// Reads a `.sql` file from disk and executes its statements against the `PostgreSQL` pool.
+    ///
+    /// Intended for seed scripts such as `slabs db seed`. Empty or whitespace-only files are a no-op.
+    pub async fn execute_sql_file(&self, path: &Path) -> SlabResult<()> {
+        let sql = std::fs::read_to_string(path).map_err(|e| {
+            SlabError::internal(format!("failed to read SQL file {}: {e}", path.display()))
+        })?;
+        if sql.trim().is_empty() {
+            return Ok(());
+        }
+        sqlx::raw_sql(&sql).execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Executes `SELECT 1` against the `PostgreSQL` pool to verify database connectivity.
     pub async fn ping(&self) -> SlabResult<()> {
         let _: (i32,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
@@ -721,5 +954,153 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn pagination_clamps_limits_and_computes_fetch_limit() {
+        let default_page = Pagination::default();
+        assert_eq!(default_page.clamped_limit(20, 100), 20);
+        assert_eq!(default_page.fetch_limit(20, 100), 21);
+
+        let zero_page = Pagination {
+            limit: Some(0),
+            cursor: None,
+        };
+        assert_eq!(zero_page.clamped_limit(20, 100), 1);
+        assert_eq!(zero_page.fetch_limit(20, 100), 2);
+
+        let huge_page = Pagination {
+            limit: Some(500),
+            cursor: Some("cur_1".into()),
+        };
+        assert_eq!(huge_page.clamped_limit(20, 100), 100);
+        assert_eq!(huge_page.fetch_limit(20, 100), 101);
+        assert_eq!(huge_page.cursor.as_deref(), Some("cur_1"));
+    }
+
+    #[test]
+    fn cursor_page_from_rows_truncates_and_sets_next_cursor() {
+        let page = CursorPage::from_rows(vec![10, 20, 30], 2, ToString::to_string);
+        assert_eq!(page.items, vec![10, 20]);
+        assert!(page.has_more);
+        assert_eq!(page.next_cursor.as_deref(), Some("20"));
+
+        let exact = CursorPage::from_rows(vec![10, 20], 2, ToString::to_string);
+        assert_eq!(exact.items, vec![10, 20]);
+        assert!(!exact.has_more);
+        assert!(exact.next_cursor.is_none());
+
+        let empty = CursorPage::from_rows(Vec::<i32>::new(), 2, ToString::to_string);
+        assert_eq!(empty.items, Vec::<i32>::new());
+        assert!(!empty.has_more);
+        assert!(empty.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_log_commits_and_rolls_back_atomically_with_tx() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let audit = AuditLog::new(db.clone());
+
+        // Committed transaction persists audit entry
+        let mut tx = db.begin().await.unwrap();
+        let entry_id = audit
+            .record_in_tx(
+                &mut tx,
+                Some("usr_1"),
+                "room.created",
+                "room",
+                "room_1",
+                &serde_json::json!({ "name": "Lobby" }),
+            )
+            .await
+            .unwrap();
+        assert!(entry_id.starts_with("aud_"));
+        tx.commit().await.unwrap();
+
+        // Rolled back transaction does not persist audit entry
+        let mut rollback_tx = db.begin().await.unwrap();
+        let _rolled_back_id = audit
+            .record_in_tx(
+                &mut rollback_tx,
+                Some("usr_2"),
+                "room.deleted",
+                "room",
+                "room_1",
+                &serde_json::json!({ "reason": "rolled back" }),
+            )
+            .await
+            .unwrap();
+        rollback_tx.rollback().await.unwrap();
+
+        // Second committed entry on another target to verify filtering
+        let mut tx2 = db.begin().await.unwrap();
+        let _other_id = audit
+            .record_in_tx(
+                &mut tx2,
+                None,
+                "user.invited",
+                "user",
+                "usr_9",
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        tx2.commit().await.unwrap();
+
+        let room_entries = audit.list_for_target("room", "room_1", 10).await.unwrap();
+        assert_eq!(room_entries.len(), 1);
+        assert_eq!(room_entries[0].id, entry_id);
+        assert_eq!(room_entries[0].actor_id.as_deref(), Some("usr_1"));
+        assert_eq!(room_entries[0].action, "room.created");
+        assert_eq!(room_entries[0].target_type, "room");
+        assert_eq!(room_entries[0].target_id, "room_1");
+        assert_eq!(room_entries[0].metadata_json, r#"{"name":"Lobby"}"#);
+
+        let recent = audit.list_recent(10).await.unwrap();
+        assert_eq!(recent.len(), 2);
+
+        let recent_limited = audit.list_recent(1).await.unwrap();
+        assert_eq!(recent_limited.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_sql_file_runs_seed_statements_and_handles_empty_or_missing() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let seed_path = std::env::temp_dir().join(format!(
+            "slabs_seed_test_{}.sql",
+            slabs_core::id::new("sql")
+        ));
+        std::fs::write(
+            &seed_path,
+            "CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL);\n\
+             INSERT INTO widgets (id, name) VALUES ('w_1', 'Alpha');\n\
+             INSERT INTO widgets (id, name) VALUES ('w_2', 'Beta');\n",
+        )
+        .unwrap();
+
+        db.execute_sql_file(&seed_path).await.unwrap();
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM widgets")
+            .fetch_one(db.reader())
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+
+        // Blank seed file is a no-op
+        std::fs::write(&seed_path, "   \n\t  ").unwrap();
+        db.execute_sql_file(&seed_path).await.unwrap();
+        let _ = std::fs::remove_file(&seed_path);
+
+        // Missing file returns an internal error
+        let missing = std::env::temp_dir().join("slabs_definitely_missing_seed.sql");
+        assert!(db.execute_sql_file(&missing).await.is_err());
+
+        // Both system schemas declare the new v0.2.0 system tables
+        assert!(SYSTEM_SCHEMA_SQL.contains("slabs_idempotency_keys"));
+        assert!(SYSTEM_SCHEMA_SQL.contains("slabs_audit_log"));
+        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("slabs_idempotency_keys"));
+        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("slabs_audit_log"));
     }
 }

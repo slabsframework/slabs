@@ -7,6 +7,7 @@
 //! - Built-in routes mounted automatically by [`build_router`]:
 //!   - `GET /_slabs/health`: pings the database with `SELECT 1` and returns `{"status": "ok", "app": "<app_name>"}`.
 //!   - `GET /_slabs/manifest`: returns the JSON [`slabs_core::AppManifest`] listing all registered routes and jobs.
+//!   - `GET /_slabs/openapi.json`: returns an `OpenAPI` 3.1.0 JSON document generated from the application manifest and optional slab JSON schemas.
 //!   - `GET /_slabs/mail`: returns up to 50 recent emails from the development outbox (`{"emails": [...]}`).
 //!   - `GET /_slabs/vendor/{*path}`: serves embedded `basecoat.min.css`, `basecoat.min.js`, `htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`, and `alpine.min.js` with `Cache-Control: public, max-age=86400`.
 //!   - `GET /assets/{hash}/{*path}`: serves content-hashed static files from `ctx.assets` with `Cache-Control: public, max-age=31536000, immutable`.
@@ -69,7 +70,7 @@ use slabs_assets::Assets;
 use slabs_auth::Auth;
 use slabs_cache::Cache;
 use slabs_core::{AppConfig, AppManifest, JobMeta, RouteMeta, SlabError, SlabResult};
-use slabs_db::Db;
+use slabs_db::{AuditLog, Db};
 use slabs_jobs::Jobs;
 use slabs_mail::{MailTransport, Mailer};
 use slabs_realtime::Realtime;
@@ -176,6 +177,8 @@ pub struct AppCtx {
     pub assets: Assets,
     /// In-memory fixed-window rate limiter.
     pub rate_limit: RateLimiter,
+    /// Transactional SQLite-backed audit log.
+    pub audit: AuditLog,
 }
 
 impl AppCtx {
@@ -201,6 +204,7 @@ impl AppCtx {
         let webhooks = Webhooks::new(db.clone(), jobs.clone());
         let assets = Assets::from_dir(&config.assets_dir);
         let rate_limit = RateLimiter::new();
+        let audit = AuditLog::new(db.clone());
 
         Ok(Self {
             config,
@@ -214,6 +218,7 @@ impl AppCtx {
             webhooks,
             assets,
             rate_limit,
+            audit,
         })
     }
 }
@@ -233,6 +238,10 @@ pub struct SlabDef {
     pub feature: String,
     /// Short human-readable description of the endpoint.
     pub summary: String,
+    /// Optional JSON Schema describing the expected request body for `OpenAPI` export.
+    pub input_schema: Option<Value>,
+    /// Optional JSON Schema describing the response body for `OpenAPI` export.
+    pub output_schema: Option<Value>,
     /// Axum method router wrapping the slab's handler.
     pub router: MethodRouter<AppCtx>,
 }
@@ -290,6 +299,8 @@ impl SlabDef {
             name: format!("{method} {path}"),
             feature: "default".to_string(),
             summary: String::new(),
+            input_schema: None,
+            output_schema: None,
             path,
             router,
         }
@@ -320,6 +331,20 @@ impl SlabDef {
         self
     }
 
+    /// Attach a JSON Schema describing the expected request body for `/_slabs/openapi.json`.
+    #[must_use]
+    pub fn input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = Some(schema);
+        self
+    }
+
+    /// Attach a JSON Schema describing the response body for `/_slabs/openapi.json`.
+    #[must_use]
+    pub fn output_schema(mut self, schema: Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
     /// Extract serializable route metadata for the application manifest.
     pub fn meta(&self) -> RouteMeta {
         RouteMeta {
@@ -328,6 +353,8 @@ impl SlabDef {
             path: self.path.clone(),
             summary: self.summary.clone(),
             feature: self.feature.clone(),
+            input_schema: self.input_schema.clone(),
+            output_schema: self.output_schema.clone(),
         }
     }
 }
@@ -639,6 +666,7 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         router = router.route(&path, method_router);
     }
 
+    let openapi_manifest = manifest.clone();
     router = router
         .route("/_slabs/health", get(health_handler))
         .route(
@@ -646,6 +674,13 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
             get(move || {
                 let m = manifest.clone();
                 async move { Json((*m).clone()) }
+            }),
+        )
+        .route(
+            "/_slabs/openapi.json",
+            get(move || {
+                let m = openapi_manifest.clone();
+                async move { Json(m.to_openapi_3_1()) }
             }),
         )
         .route("/_slabs/mail", get(dev_mail_outbox_handler))

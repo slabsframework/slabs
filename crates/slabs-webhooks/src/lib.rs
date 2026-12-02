@@ -1,14 +1,17 @@
-//! Outbound webhook registration, transactional dispatch, and HMAC-SHA256 HTTP delivery.
+//! Outbound and inbound webhook helpers: subscription management, transactional dispatch,
+//! HMAC-SHA256 HTTP delivery, inbound signature and timestamp verification, and idempotency keys.
 //!
 //! # Owned tables
 //!
-//! This crate reads and writes two tables created by `Db::init_system_tables`:
+//! This crate reads and writes tables created by `Db::init_system_tables`:
 //!
 //! - `slabs_webhooks`: webhook subscriptions per `scope_id`, storing `url`, `signing_secret`,
 //!   and `subscribed_actions_json`. Indexed by `idx_slabs_webhooks_scope` on `(scope_id, active)`.
 //! - `slabs_webhook_deliveries`: signed delivery attempts linked to `slabs_webhooks(id)` with
 //!   `ON DELETE CASCADE`. Indexed by `idx_slabs_webhook_deliveries_webhook` on
 //!   `(webhook_id, created_at DESC)`.
+//! - `slabs_idempotency_keys`: `(scope, key)` replay guard claimed atomically by
+//!   [`Webhooks::claim_idempotency_in_tx`].
 //!
 //! [`Webhooks::dispatch_in_tx`] also enqueues `"slabs.deliver_webhook"` jobs on the `"webhooks"`
 //! queue in `slabs_jobs` with `max_attempts = 5`.
@@ -193,6 +196,62 @@ impl Webhooks {
             HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any size");
         mac.update(body.as_bytes());
         format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// Verify an inbound webhook HMAC-SHA256 signature header in constant time.
+    ///
+    /// Strips `prefix` (for example `"sha256="`) from `signature_header`, decodes the hex digest,
+    /// and verifies it against the HMAC-SHA256 of `body` keyed by `secret` with
+    /// [`hmac::Mac::verify_slice`]. Returns `false` if the prefix does not match, the hex is
+    /// invalid, or the signature does not match.
+    #[must_use]
+    pub fn verify_incoming_hmac_sha256(
+        secret: &str,
+        body: &[u8],
+        signature_header: &str,
+        prefix: &str,
+    ) -> bool {
+        let Some(hex_digest) = signature_header.strip_prefix(prefix) else {
+            return false;
+        };
+        let Ok(expected) = hex::decode(hex_digest) else {
+            return false;
+        };
+        let mut mac =
+            HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any size");
+        mac.update(body);
+        mac.verify_slice(&expected).is_ok()
+    }
+
+    /// Return `true` when `unix_ts` (seconds since Unix epoch) is within `max_skew_secs` of now.
+    ///
+    /// Negative `max_skew_secs` values are clamped to `0`.
+    #[must_use]
+    pub fn verify_timestamp_window(unix_ts: i64, max_skew_secs: i64) -> bool {
+        Utc::now().timestamp().abs_diff(unix_ts) <= max_skew_secs.max(0).unsigned_abs()
+    }
+
+    /// Claim an idempotency `(scope, key)` pair inside an open `SQLite` transaction.
+    ///
+    /// Runs `INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, created_at)` on `tx` and
+    /// returns `Ok(true)` when first claimed or `Ok(false)` on a duplicate replay.
+    pub async fn claim_idempotency_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        scope: &str,
+        key: &str,
+    ) -> SlabResult<bool> {
+        let created_at = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, created_at)
+             VALUES (?, ?, ?)",
+        )
+        .bind(scope)
+        .bind(key)
+        .bind(&created_at)
+        .execute(&mut **tx)
+        .await?;
+        Ok(res.rows_affected() == 1)
     }
 
     /// Insert an active webhook subscription into `slabs_webhooks` with a random `whsec_<hex>` secret.
@@ -512,5 +571,128 @@ mod tests {
         let (event, sig, body) = received.lock().unwrap().clone().expect("webhook received");
         assert_eq!(event, "card_closed");
         assert_eq!(sig, Webhooks::sign_payload(&hook.signing_secret, &body));
+        assert!(Webhooks::verify_incoming_hmac_sha256(
+            &hook.signing_secret,
+            body.as_bytes(),
+            &sig,
+            "sha256=",
+        ));
+    }
+
+    #[test]
+    fn verify_incoming_hmac_sha256_validates_and_rejects_invalid_inputs() {
+        let secret = "whsec_test_secret";
+        let body = br#"{"event":"invoice.paid","amount":2500}"#;
+        let valid_sig = Webhooks::sign_payload(secret, std::str::from_utf8(body).unwrap());
+        let raw_hex = valid_sig.strip_prefix("sha256=").unwrap();
+
+        assert!(Webhooks::verify_incoming_hmac_sha256(
+            secret, body, &valid_sig, "sha256=",
+        ));
+        assert!(Webhooks::verify_incoming_hmac_sha256(
+            secret, body, raw_hex, "",
+        ));
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            secret,
+            br#"{"event":"invoice.paid","amount":9999}"#,
+            &valid_sig,
+            "sha256=",
+        ));
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            "whsec_wrong_secret",
+            body,
+            &valid_sig,
+            "sha256=",
+        ));
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            secret, body, &valid_sig, "v1=",
+        ));
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            secret, body, raw_hex, "sha256=",
+        ));
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            secret,
+            body,
+            "sha256=not-valid-hex!",
+            "sha256=",
+        ));
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            secret,
+            body,
+            "sha256=deadbeef",
+            "sha256=",
+        ));
+    }
+
+    #[test]
+    fn verify_timestamp_window_accepts_fresh_and_rejects_stale() {
+        let now = Utc::now().timestamp();
+
+        assert!(Webhooks::verify_timestamp_window(now, 300));
+        assert!(Webhooks::verify_timestamp_window(now - 120, 300));
+        assert!(Webhooks::verify_timestamp_window(now + 120, 300));
+        assert!(!Webhooks::verify_timestamp_window(now - 301, 300));
+        assert!(!Webhooks::verify_timestamp_window(now + 301, 300));
+        assert!(!Webhooks::verify_timestamp_window(now - 5, -10));
+        assert!(!Webhooks::verify_timestamp_window(i64::MIN, 300));
+        assert!(!Webhooks::verify_timestamp_window(i64::MAX, 300));
+    }
+
+    #[tokio::test]
+    async fn claim_idempotency_in_tx_claims_once_and_rejects_replays() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (scope, key)
+            )",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let jobs = Jobs::new(db.clone());
+        let webhooks = Webhooks::new(db.clone(), jobs);
+
+        let mut tx = db.begin().await.unwrap();
+        assert!(webhooks
+            .claim_idempotency_in_tx(&mut tx, "stripe", "evt_1")
+            .await
+            .unwrap());
+        assert!(!webhooks
+            .claim_idempotency_in_tx(&mut tx, "stripe", "evt_1")
+            .await
+            .unwrap());
+        assert!(webhooks
+            .claim_idempotency_in_tx(&mut tx, "github", "evt_1")
+            .await
+            .unwrap());
+        tx.commit().await.unwrap();
+
+        // Replay in a subsequent transaction returns false.
+        let mut tx2 = db.begin().await.unwrap();
+        assert!(!webhooks
+            .claim_idempotency_in_tx(&mut tx2, "stripe", "evt_1")
+            .await
+            .unwrap());
+        tx2.commit().await.unwrap();
+
+        // Rolled-back claim does not persist.
+        let mut tx3 = db.begin().await.unwrap();
+        assert!(webhooks
+            .claim_idempotency_in_tx(&mut tx3, "stripe", "evt_rollback")
+            .await
+            .unwrap());
+        tx3.rollback().await.unwrap();
+
+        let mut tx4 = db.begin().await.unwrap();
+        assert!(webhooks
+            .claim_idempotency_in_tx(&mut tx4, "stripe", "evt_rollback")
+            .await
+            .unwrap());
+        tx4.commit().await.unwrap();
     }
 }

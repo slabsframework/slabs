@@ -54,8 +54,10 @@ pub use slabs_webhooks as webhooks;
 
 pub use slabs_core::{
     fingerprint, id, position, slug, AppConfig, AppManifest, JobMeta, RouteMeta, SlabError,
-    SlabResult,
+    SlabResult, Validate,
 };
+pub use slabs_db::{AuditEntry, AuditLog, CursorPage, Pagination};
+pub use slabs_html::{Flash, FlashKind};
 pub use slabs_http::{
     build_router, AppCtx, JobDef, JobRegistry, RateLimiter, ScheduleDef, SlabDef,
 };
@@ -65,9 +67,11 @@ pub use slabs_http::{
 /// Import with `use slabs::prelude::*;` at the top of a transaction script.
 pub mod prelude {
     pub use slabs_auth::{Principal, Session, SESSION_COOKIE_NAME};
-    pub use slabs_core::{fingerprint, id, position, slug, AppConfig, SlabError, SlabResult};
-    pub use slabs_db::QueryBuilder;
-    pub use slabs_html::{self as html, html as maud, htmx, Markup, PreEscaped};
+    pub use slabs_core::{
+        fingerprint, id, position, slug, AppConfig, SlabError, SlabResult, Validate,
+    };
+    pub use slabs_db::{AuditEntry, AuditLog, CursorPage, Pagination, QueryBuilder};
+    pub use slabs_html::{self as html, html as maud, htmx, Flash, FlashKind, Markup, PreEscaped};
     pub use slabs_http::{AppCtx, JobDef, ScheduleDef, SlabDef};
     pub use slabs_mail::Email;
     pub use slabs_storage::BlobMeta;
