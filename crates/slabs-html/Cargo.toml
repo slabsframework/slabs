@@ -1,0 +1,25 @@
+[package]
+name = "slabs-html"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Hypermedia SSR HTML battery: compile-time maud markup, Turbo-style HTML streams, layouts, and CSRF tokens"
+
+[dependencies]
+axum.workspace = true
+http.workspace = true
+maud.workspace = true
+pulldown-cmark.workspace = true
+slabs-auth.workspace = true
+slabs-core.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

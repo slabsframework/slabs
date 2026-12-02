@@ -1,0 +1,31 @@
+[package]
+name = "slabs-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Explicit low-level auth battery: Argon2id passwords, DB sessions, magic links, Bearer API tokens, and HMAC signing"
+
+[dependencies]
+argon2.workspace = true
+axum-extra.workspace = true
+chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+slabs-core.workspace = true
+slabs-db.workspace = true
+sqlx.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

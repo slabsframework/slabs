@@ -1,0 +1,23 @@
+[package]
+name = "slabs-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-build static asset & micro-behavior battery with SHA-256 content-hashed URLs"
+
+[dependencies]
+bytes.workspace = true
+hex.workspace = true
+mime_guess.workspace = true
+sha2.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

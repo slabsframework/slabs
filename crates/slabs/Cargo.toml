@@ -1,0 +1,37 @@
+[package]
+name = "slabs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Batteries-included, agent-first Transaction Script web framework in Rust"
+
+[dependencies]
+axum.workspace = true
+slabs-assets.workspace = true
+slabs-auth.workspace = true
+slabs-cache.workspace = true
+slabs-core.workspace = true
+slabs-db.workspace = true
+slabs-html.workspace = true
+slabs-http.workspace = true
+slabs-jobs.workspace = true
+slabs-mail.workspace = true
+slabs-realtime.workspace = true
+slabs-storage.workspace = true
+slabs-test.workspace = true
+slabs-webhooks.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
