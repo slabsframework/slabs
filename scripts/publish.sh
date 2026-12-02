@@ -24,15 +24,9 @@ slabs-framework
 "
 
 workspace_version() {
-  awk '
-    /^\[workspace\.package\]/ { in_section = 1; next }
-    /^\[/ { in_section = 0 }
-    in_section && /^version[[:space:]]*=/ {
-      gsub(/.*"|".*/, "")
-      print
-      exit
-    }
-  ' Cargo.toml
+  sed -n '/^\[workspace\.package\]/,/^\[/{
+    s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p
+  }' Cargo.toml | head -n 1
 }
 
 run_checks() {
