@@ -1,30 +1,46 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <defs>
-    <linearGradient id="slabs-top" x1="20" y1="22" x2="108" y2="54" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ea580c"/>
-      <stop offset="55%" stop-color="#f97316"/>
-      <stop offset="100%" stop-color="#fb923c"/>
-    </linearGradient>
-    <linearGradient id="slabs-left" x1="20" y1="42" x2="64" y2="68" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#c2410c"/>
-      <stop offset="100%" stop-color="#ea580c"/>
-    </linearGradient>
-    <linearGradient id="slabs-right" x1="64" y1="68" x2="108" y2="42" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fb923c"/>
-      <stop offset="100%" stop-color="#fdba74"/>
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="24" fill="#09090b"/>
+  <style>
+    /* Default (Light / Tokyo Day) */
+    .s1-top { fill: #007ea8; }
+    .s1-left { fill: #005b7a; }
+    .s1-right { fill: #0db9d7; }
+
+    .s2-top { fill: #2e7de9; }
+    .s2-left { fill: #1f5bb8; }
+    .s2-right { fill: #5894f5; }
+
+    .s3-top { fill: #9854f1; }
+    .s3-left { fill: #6c36ba; }
+    .s3-right { fill: #ad75f8; }
+
+    /* Dark / Tokyo Night */
+    @media (prefers-color-scheme: dark) {
+      .s1-top { fill: #7dcfff; }
+      .s1-left { fill: #2ac3de; }
+      .s1-right { fill: #b4f9f8; }
+
+      .s2-top { fill: #7aa2f7; }
+      .s2-left { fill: #3d59a1; }
+      .s2-right { fill: #9ab8ff; }
+
+      .s3-top { fill: #bb9af7; }
+      .s3-left { fill: #7847bd; }
+      .s3-right { fill: #d0b8ff; }
+    }
+  </style>
+
   <!-- Bottom slab -->
-  <polygon points="64,68 106,86 64,104 22,86" fill="url(#slabs-top)"/>
-  <polygon points="22,86 64,104 64,116 22,98" fill="url(#slabs-left)"/>
-  <polygon points="106,86 64,104 64,116 106,98" fill="url(#slabs-right)"/>
+  <polygon points="64,68 110,87 64,106 18,87" class="s3-top"/>
+  <polygon points="18,87 64,106 64,119 18,100" class="s3-left"/>
+  <polygon points="110,87 64,106 64,119 110,100" class="s3-right"/>
+
   <!-- Middle slab -->
-  <polygon points="64,46 106,64 64,82 22,64" fill="url(#slabs-top)"/>
-  <polygon points="22,64 64,82 64,94 22,76" fill="url(#slabs-left)"/>
-  <polygon points="106,64 64,82 64,94 106,76" fill="url(#slabs-right)"/>
+  <polygon points="64,44 110,63 64,82 18,63" class="s2-top"/>
+  <polygon points="18,63 64,82 64,95 18,76" class="s2-left"/>
+  <polygon points="110,63 64,82 64,95 110,76" class="s2-right"/>
+
   <!-- Top slab -->
-  <polygon points="64,14 106,36 64,58 22,36" fill="url(#slabs-top)"/>
-  <polygon points="22,36 64,58 64,70 22,48" fill="url(#slabs-left)"/>
-  <polygon points="106,36 64,58 64,70 106,48" fill="url(#slabs-right)"/>
+  <polygon points="64,10 110,33 64,56 18,33" class="s1-top"/>
+  <polygon points="18,33 64,56 64,69 18,46" class="s1-left"/>
+  <polygon points="110,33 64,56 64,69 110,46" class="s1-right"/>
 </svg>

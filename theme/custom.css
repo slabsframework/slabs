@@ -416,8 +416,8 @@ blockquote {
 
 .slabs-hero-logo {
   flex-shrink: 0;
-  border-radius: 10px;
-  border: 1px solid var(--slabs-border);
+  background: transparent;
+  border: none;
 }
 
 .slabs-badges {
