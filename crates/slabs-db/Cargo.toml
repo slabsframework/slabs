@@ -1,0 +1,24 @@
+[package]
+name = "slabs-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Low-level SQLite/SQLx raw-SQL battery with WAL tuning, explicit transactions, migrations, and schema.sql dump"
+
+[dependencies]
+slabs-core.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
