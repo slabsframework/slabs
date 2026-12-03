@@ -1,8 +1,35 @@
-# Verify raw SQL at compile time and connect PostgreSQL
+# Verify raw SQL offline, at compile time, and with SQLite
 
-Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. When you want compile-time SQL type and column verification, generate offline `.sqlx/` metadata with `slabs db prepare`. When you need a networked PostgreSQL database alongside or instead of SQLite, connect with `slabs_db::PgDb`.
+Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. Starting in `v0.6.0`, `slabs check` validates every static SQL query offline against your schema automatically. When you also want compile-time Rust type inference on columns, generate offline `.sqlx/` metadata with `slabs db prepare`.
+
+## Automatic offline SQL validation in `slabs check`
+
+Whenever an application has a `migrations/` directory or `schema.sql`, `slabs check` runs an automatic `[sql]` verification stage before Clippy and tests (in both full runs and targeted `--changed` or `--slab` runs):
+
+```bash
+slabs check
+slabs check --changed
+slabs check --slab rooms/create_room
+```
+
+The `[sql]` checker boots an ephemeral in-memory SQLite database, loads the 12 framework system tables plus `migrations/` (or `schema.sql`), extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query from `slabs/` and `jobs/` (outside `#[cfg(test)]`), and prepares each statement with `Db::validate_sql` without executing it.
+
+- Misspelled tables, missing columns, invalid SQL syntax, or mismatched `VALUES` counts fail CI immediately without requiring `sqlx::query!` macros or `.sqlx/` cache files.
+- If a query intentionally references a virtual table or dynamic structure created only at runtime, add an explicit opt-out comment on the same line or the line directly above it:
+
+```rust
+// slabs:allow-sql: virtual table created at runtime during import
+let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM runtime_import_stage WHERE batch_id = ?")
+    .bind(&batch_id)
+    .fetch_all(ctx.db.reader())
+    .await?;
+```
+
+Pair `[sql]` validation with `slabs check --explain` (or `--strict-explain`) to run SQLite `EXPLAIN QUERY PLAN` on static read queries (`SELECT` and `WITH`) and catch unintended full-table `SCAN`s before merge.
 
 ## Enable compile-time SQL checks with `slabs db prepare`
+
+If you want `rustc` to verify SQL column types and bind types at compile time, opt individual queries into `sqlx::query!` or `sqlx::query_as!`.
 
 ### 1. Enable the `macros` feature on `sqlx`
 
@@ -42,49 +69,14 @@ Run `slabs db prepare`. When `DATABASE_URL` is omitted, `slabs db prepare` creat
 slabs db prepare
 ```
 
-To target a specific package or live database:
+To target a specific package or an existing SQLite database file:
 
 ```bash
 slabs --app-dir examples/fizzy db prepare --package fizzy
-DATABASE_URL="postgres://user:pass@localhost:5432/app" slabs db prepare
+DATABASE_URL="sqlite://app.db?mode=rwc" slabs db prepare
 ```
 
 Commit the generated `.sqlx/` directory to git. During CI builds (`SQLX_OFFLINE=true`), `rustc` verifies every `sqlx::query!` call against `.sqlx/` without a database connection.
-
-## Migrate and dump a PostgreSQL database
-
-`slabs-cli` detects the engine automatically via `DbEngine::detect(database_url)`. URLs starting with `postgres://` or `postgresql://` route to `PgDb`:
-
-```bash
-DATABASE_URL="postgres://user:pass@localhost:5432/mydb" slabs db migrate
-DATABASE_URL="postgres://user:pass@localhost:5432/mydb" slabs db dump-schema
-```
-
-`PgDb::migrate` applies `POSTGRES_SYSTEM_SCHEMA_SQL` (creating all eleven `slabs_*` system tables with `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` columns) before running your SQL files in `migrations/`. `PgDb::dump_schema_sql` exports all `public` tables and indexes from `information_schema.columns` and `pg_indexes`. It skips internal `_sqlx_%` tables.
-
-## Connect `PgDb` in Rust
-
-`AppCtx.db` is SQLite (`slabs_db::Db`). To query a standalone PostgreSQL database from Rust code, use `slabs::db::PgDb`:
-
-```rust
-use slabs::db::PgDb;
-use slabs::SlabResult;
-
-async fn load_accounts(database_url: &str) -> SlabResult<Vec<(String, String)>> {
-    let pg = PgDb::connect(database_url).await?;
-    pg.init_system_tables().await?;
-
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, email FROM accounts ORDER BY created_at DESC LIMIT 50",
-    )
-    .fetch_all(pg.pool())
-    .await?;
-
-    Ok(rows)
-}
-```
-
-`PgDb::connect` configures a `PgPool` with up to 20 connections and a 5-second acquire timeout. Open transactions with `let mut tx = pg.begin().await?;` and verify connectivity with `pg.ping().await?`.
 
 ## Escape FTS5 search queries safely
 
@@ -106,4 +98,20 @@ if let Some(expr) = slabs::db::fts5_query(user_input) {
 }
 ```
 
-`fts5_query` strips double quotes, splits on whitespace, wraps each token as `"token"*`, and joins them with `AND`. Blank input returns `None`.
+`fts5_query` strips double quotes and ASCII control characters, splits on whitespace, caps tokens at 64 characters (up to 16 tokens), wraps each token as `"token"*`, and joins them with `AND`. Blank input returns `None`.
+
+## Understand the SQLite `DbAdapter` boundary
+
+Slabs `v0.6.0` is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
+
+```rust
+use slabs::db::{Db, DbAdapter, DbEngine};
+
+let db = Db::connect("sqlite://app.db?mode=rwc").await?;
+assert_eq!(db.engine(), DbEngine::Sqlite);
+assert!(matches!(db.adapter(), DbAdapter::Sqlite(_)));
+```
+
+- `Db::adapter()` exposes the active `DbAdapter` variant (`DbAdapter::Sqlite(SqliteAdapter)`), and `Db::engine()` returns `DbEngine::Sqlite`.
+- `Db::connect` checks `DbEngine::detect(database_url)` first and fails closed with `SlabError::BadRequest` (`400 Bad Request`) when given a `postgres://` or `postgresql://` URL, preventing SQLite from creating a stray local file named `postgres:`.
+- Full PostgreSQL adapter support is deferred to a future release. Keeping SQLite behind the `#[non_exhaustive]` `DbAdapter` boundary allows additional database engines to plug into `Db` later without breaking application callers.

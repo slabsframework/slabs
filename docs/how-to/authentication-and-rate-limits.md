@@ -148,7 +148,7 @@ Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `sl
 - For explicit double-submit form tokens, call `html::csrf_token(&ctx.auth, &session.id)` when rendering and `html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?` on submission.
 - `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. For deliberate external URLs, call `redirect_external(url)` explicitly.
 - `json_script("boot-data", &payload)?` renders `<script type="application/json">` with `<`, `>`, `&`, U+2028, and U+2029 escaped so user data cannot break out of the script tag.
-- `BlobMeta::into_safe_response(bytes, allow_inline_passive)` sets `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and forces `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
+- `BlobMeta::into_safe_response(bytes, allow_inline_passive)` and `BlobMeta::into_safe_stream_response(body, allow_inline_passive)` set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Length` (on streamed responses), and force `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
 
 ## Mint and verify purpose-bound signed tokens
 
@@ -176,7 +176,7 @@ let token = ctx.auth.sign_token(
 let claims: ResetClaims = ctx.auth.verify_token("password_reset", &input.token)?;
 ```
 
-You can pair the same token flow with `BlobMeta::into_safe_response` for time-limited downloads:
+You can pair the same token flow with `Storage::get_scoped_stream` and `BlobMeta::into_safe_stream_response` (or `get` plus `into_safe_response` for small buffers) for time-limited downloads without loading the full blob into RAM:
 
 ```rust
 let signed_blob_id: String = ctx.auth.verify_token("blob_download", &query.token)?;
@@ -184,12 +184,12 @@ if signed_blob_id != path_blob_id {
     return Err(SlabError::unauthorized("token does not match blob"));
 }
 
-let (meta, bytes) = ctx
+let (meta, body) = ctx
     .storage
-    .get(&path_blob_id)
+    .get_scoped_stream(&path_blob_id, None)
     .await?
     .ok_or_else(|| SlabError::not_found("blob not found"))?;
-Ok(meta.into_safe_response(bytes, true))
+Ok(meta.into_safe_stream_response(body, true))
 ```
 
 When you need signing or verification without a database handle (such as in unit tests), construct a stateless handle with `Auth::for_signing(secret_key, cookie_secure)`.

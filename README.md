@@ -1,6 +1,6 @@
 # Slabs documentation
 
-Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework (`v0.5.0`), built with [`mdBook`](https://rust-lang.github.io/mdBook/) and hosted on GitHub Pages.
+Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework (`v0.6.0`), built with [`mdBook`](https://rust-lang.github.io/mdBook/) and hosted on GitHub Pages.
 
 - Live website: [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/)
 - Agent endpoints: [`llms.txt`](https://sogamoso.github.io/slabs-docs/llms.txt) and [`llms-full.txt`](https://sogamoso.github.io/slabs-docs/llms-full.txt)
@@ -29,7 +29,7 @@ All 16 Diataxis pages in `docs/` follow the [Diataxis](https://diataxis.fr/) lay
 | Quadrant | Directory | Topics |
 | --- | --- | --- |
 | Tutorials | `docs/tutorials/` | Building your first Slabs app; live SSE updates with HTMX, Idiomorph, and online presence. |
-| How-to guides | `docs/how-to/` | Atomic transactions, Optimistic Offline Lock, and jobs; auth/CSRF/rate limits; compile-time SQL and PostgreSQL; five Slabs agent skills; incident tracking and performance; `slabs check` (`--changed`, `--explain`), `slabs manifest --diff`, and `slabs dev --ephemeral`; and production deployment with `slabs deploy init` and Litestream. |
+| How-to guides | `docs/how-to/` | Atomic transactions, Optimistic Offline Lock, jobs, per-slab body limits, and streaming blobs; auth/CSRF/rate limits; offline `[sql]` schema validation, compile-time `sqlx::query!`, FTS5 escaping, and the SQLite `DbAdapter` boundary; five Slabs agent skills; incident tracking and performance; `slabs check` (`--changed`, `--explain`), `slabs manifest --diff`, and `slabs dev --ephemeral`; and production deployment with `slabs deploy init`, Litestream, and automatic housekeeping. |
 | Reference | `docs/reference/` | All 16 workspace crates and `AppCtx`, CLI subcommands and environment variables, SQLite system tables, built-in routes, middleware stack, and error codes. |
 | Explanation | `docs/explanation/` | The Slabs doctrine, why Transaction Scripts work for parallel AI agents, SQLite WAL split pools, HTML over the wire, Glossary, and Architecture Decision Records. |
 

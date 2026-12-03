@@ -216,9 +216,11 @@ use std::time::Duration;
 
 let app = SlabsApp::boot(config, &MIGRATOR, collect_slabs(), collect_jobs()).await?;
 let app = app.with_schedules(vec![
-    ScheduleDef::every(Duration::from_secs(3600), "cleanup_expired", json!({})),
+    ScheduleDef::every(Duration::from_secs(3600), "send_daily_digest", json!({})),
 ]);
 ```
+
+You do not need a custom schedule to purge framework system tables. `SlabsApp::serve` spawns an automatic hourly housekeeping task (`AppCtx::spawn_housekeeping_with_shutdown`) that sweeps expired `slabs_sessions`, `slabs_magic_links`, `slabs_cache`, `slabs_idempotency_keys`, completed `slabs_jobs` older than `SLABS_JOB_RETENTION_DAYS` (default `7`; `0` disables), and stale active `slabs_incidents` (`SLABS_INCIDENT_STALE_DAYS`, default `30`). Call `ctx.run_housekeeping_once().await` directly in tests or maintenance scripts when you need an immediate pass.
 
 ## Drain jobs synchronously in tests
 
@@ -403,3 +405,77 @@ async fn handle(
 ```
 
 Pass `""` as the `prefix` argument to `verify_incoming_hmac_sha256` when a provider sends a raw hex digest without `"sha256="`. `claim_idempotency_in_tx` runs `INSERT OR IGNORE INTO slabs_idempotency_keys` on `tx`. It returns `Ok(true)` on the first claim and `Ok(false)` on replays. If `tx` rolls back before commit, the key is released so the provider can retry cleanly.
+
+## Stream large uploads and downloads with per-slab body limits
+
+By default, every route enforces `SLABS_MAX_BODY_BYTES` (`4 MiB`). When a single upload endpoint needs to accept larger files (or a strict JSON route needs a tighter cap), override the limit on that route with `SlabDef::max_body_bytes(limit)` without raising the global body limit across your entire app.
+
+Pair `max_body_bytes` with `Storage::put_stream` (or `Storage::put_scoped_stream`) on uploads and `Storage::get_stream` (or `Storage::get_scoped_stream`) plus `BlobMeta::into_safe_stream_response` on downloads so large payloads never buffer completely in RAM:
+
+```rust
+// slabs/uploads/upload_video.rs
+use axum::{body::Body, extract::State, http::{HeaderMap, StatusCode}, Json};
+use axum_extra::extract::CookieJar;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/uploads/video", handle)
+        .name("uploads.upload_video")
+        .max_body_bytes(50 * 1024 * 1024) // 50 MiB for this route only
+        .summary("Stream a video upload directly to storage")
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    body: Body,
+) -> SlabResult<(StatusCode, Json<BlobMeta>)> {
+    let _session = ctx.auth.require_session(&jar).await?;
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+
+    let meta = ctx
+        .storage
+        .put_scoped_stream("videos", "clip.mp4", content_type, body.into_data_stream())
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(meta)))
+}
+```
+
+On `StorageBackend::Local`, `put_stream` and `put_scoped_stream` write each chunk directly to a temporary file while computing the SHA-256 checksum incrementally. Every chunk checks `Storage::max_blob_bytes` (`SLABS_MAX_BLOB_BYTES`, default `10 MiB`) and deletes the temporary file immediately on size overflow or stream error before aborting.
+
+Serve stored blobs back as an HTTP stream with `get_scoped_stream` and `BlobMeta::into_safe_stream_response`:
+
+```rust
+// slabs/uploads/download_video.rs
+use axum::{extract::{Path, State}, response::Response};
+use axum_extra::extract::CookieJar;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/uploads/video/{blob_id}", handle)
+        .name("uploads.download_video")
+        .summary("Stream a scoped video blob with hardened download headers")
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    Path(blob_id): Path<String>,
+) -> SlabResult<Response> {
+    let _session = ctx.auth.require_session(&jar).await?;
+
+    let (meta, body) = ctx
+        .storage
+        .get_scoped_stream(&blob_id, Some("videos"))
+        .await?
+        .ok_or_else(|| SlabError::not_found("video not found"))?;
+
+    Ok(meta.into_safe_stream_response(body, true))
+}
+```
+
+`into_safe_stream_response` sets `Content-Type`, safe `Content-Disposition` (forcing `attachment` on active types such as SVG or HTML), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Content-Length`. Prefer `get_scoped_stream` over `get_stream` in HTTP handlers so blobs scoped to another subsystem (such as `"bug_report"`) can never be read across scope boundaries.

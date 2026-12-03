@@ -24,7 +24,7 @@ Look at the files `slabs new app` created:
 
 | File | Role |
 | --- | --- |
-| `Cargo.toml` | Declares `slabs-framework = "0.5"` (imported in Rust as `slabs`), `slabs-build = "0.5"`, `axum`, `maud`, `sqlx`, and safety lints including `unsafe_code = "forbid"`. |
+| `Cargo.toml` | Declares `slabs-framework` (imported in Rust as `slabs`), `slabs-build`, `axum`, `maud`, `sqlx`, and safety lints including `unsafe_code = "forbid"`. |
 | `build.rs` | Calls `slabs_build::discover();` so Cargo registers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time. |
 | `src/lib.rs` | Invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, and exports `boot` plus a `#[cfg(test)]` `test_app` helper. |
 | `src/main.rs` | Calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and binds the HTTP server. |
@@ -221,7 +221,7 @@ mod tests {
 
 ## Format, check, and run the server
 
-Format both `src/` and the auto-discovered `slabs/` directory, then run the full 6-step `slabs check` gate (formatting, static `[security]` scan, Clippy, Rustdoc, doctests, and parallel tests):
+Format both `src/` and the auto-discovered `slabs/` directory, then run the full `slabs check` gate (formatting, static `[security]` scan, offline `[sql]` schema validation, Clippy, Rustdoc, doctests, and parallel tests):
 
 ```bash
 slabs fmt

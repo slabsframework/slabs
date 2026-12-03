@@ -6,11 +6,13 @@ This page defines core Slabs terms and records the architecture decisions behind
 
 | Term | Definition |
 | --- | --- |
-| `AppCtx` | Cheap-to-clone runtime state struct passed to every HTTP slab (`State<AppCtx>`) and background job (`AppCtx`). Holds handles to `config`, `db`, `auth`, `jobs`, `mail`, `storage`, `cache`, `realtime`, `webhooks`, `assets`, `rate_limit`, and `audit`. |
+| `AppCtx` | Cheap-to-clone runtime state struct passed to every HTTP slab (`State<AppCtx>`) and background job (`AppCtx`). Holds handles to `config`, `db`, `auth`, `jobs`, `mail`, `storage`, `cache`, `realtime`, `webhooks`, `assets`, `rate_limit`, `audit`, and `incidents`, plus `run_housekeeping_once` and `spawn_housekeeping_with_shutdown`. |
 | `AppEnv` | Deployment environment enum (`Development`, `Test`, `Staging`, `Production`) parsed from `SLABS_ENV`. Controls fail-closed validation, `cookie_secure` defaults, and dev-only routes. |
 | Basecoat UI | MIT-licensed CSS and minimal JS library implementing shadcn visual tokens and component classes for plain server-rendered HTML. |
+| `DbAdapter` | `#[non_exhaustive]` engine adapter enum backing `slabs_db::Db` (`DbAdapter::Sqlite(SqliteAdapter)` in `v0.6.0`), isolating SQLite internals so additional database backends can plug in later without breaking callers. |
 | Discovery (`slabs-build`) | Compile-time scan of `slabs/<feature>/*.rs` and `jobs/*.rs` run from `build.rs` that writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()` and `collect_jobs()`). |
 | `__Host-slabs_session` | Hardened session cookie name used whenever `cookie_secure` is `true` (`Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain`). |
+| Housekeeping | Automatic hourly background task spawned by `SlabsApp::serve` (`AppCtx::spawn_housekeeping_with_shutdown`) that sweeps expired sessions, magic links, cache rows, idempotency keys, old completed jobs (`SLABS_JOB_RETENTION_DAYS`), and stale active incidents (`SLABS_INCIDENT_STALE_DAYS`). |
 | Idiomorph | DOM morphing extension for HTMX (`hx-ext="morph"`, `hx-swap="morph:innerHTML"`) that diffs incoming server HTML against the live DOM without losing input focus or scroll state. |
 | Job | Background transaction script at `jobs/<name>.rs` that exports `pub fn job() -> JobDef`, queues in `slabs_jobs`, and runs on `JobRegistry` workers. |
 | Magic link | Passwordless 6-character alphanumeric sign-in code stored as a keyed HMAC bound to `(email, purpose)` in `slabs_magic_links`, locked out after 5 failed attempts in 15 minutes, and consumed atomically with `DELETE ... RETURNING`. |
@@ -28,11 +30,11 @@ Status is accepted. Parallel contributors and AI agents frequently collide on `r
 
 ### ADR-002. Raw parameterized SQL over an ORM
 
-Status is accepted. ORMs hide N+1 queries, implicit callbacks, and schema drift behind generated structs and traits. Slabs requires raw parameterized SQL via `sqlx::query` and `sqlx::query_as` (with optional compile-time `sqlx::query!` via `slabs db prepare`) and treats `schema.sql` as the single-file schema reference. Every SQL query stays readable inline inside its slab. Contributors bind parameters explicitly and pass FTS5 input through `slabs::db::fts5_query`.
+Status is accepted. ORMs hide N+1 queries, implicit callbacks, and schema drift behind generated structs and traits. Slabs requires raw parameterized SQL via `sqlx::query` and `sqlx::query_as` (with automatic offline `[sql]` schema validation in `slabs check` via `Db::validate_sql`, plus optional compile-time `sqlx::query!` via `slabs db prepare`) and treats `schema.sql` as the single-file schema reference. Every SQL query stays readable inline inside its slab. Contributors bind parameters explicitly and pass FTS5 input through `slabs::db::fts5_query`.
 
-### ADR-003. Split SQLite WAL pools and `BEGIN IMMEDIATE`
+### ADR-003. Split SQLite WAL pools, `BEGIN IMMEDIATE`, and `DbAdapter`
 
-Status is accepted. Shared read/write SQLite pools with deferred transactions fail with `SQLITE_BUSY_SNAPSHOT` under concurrent HTTP load. Slabs opens a 16-connection read-only pool (`reader()`) and a 1-connection writer pool (`writer()`) on file-backed SQLite databases, and runs `BEGIN IMMEDIATE` in `Db::begin()`. For `sqlite::memory:` test databases, `Db::connect` shares one connection so in-memory tables remain visible across calls.
+Status is accepted. Shared read/write SQLite pools with deferred transactions fail with `SQLITE_BUSY_SNAPSHOT` under concurrent HTTP load. Slabs isolates SQLite behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter`, opens a 16-connection read-only pool (`reader()`) and a 1-connection writer pool (`writer()`) on file-backed SQLite databases, and runs `BEGIN IMMEDIATE` in `Db::begin()`. For `sqlite::memory:` test databases, `SqliteAdapter::connect` shares one connection so in-memory tables remain visible across calls. `Db::connect` fails closed on `postgres://` URLs while keeping the adapter seam ready for future database backends.
 
 ### ADR-004. Explicit line-1 guards over implicit auth middleware
 

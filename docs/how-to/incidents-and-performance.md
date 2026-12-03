@@ -1,6 +1,6 @@
 # Track incidents, bug reports, and performance
 
-Slabs captures runtime crashes, dead-letter jobs, slow routes, slow jobs, and user bug reports into one SQLite or PostgreSQL table (`slabs_incidents`) with zero external services. Every record maps 1-to-1 to a single `source_file` (`slabs/<feature>/<action>.rs` or `jobs/<name>.rs`), and every matching `tracing` log event includes a structured `slab_file` field so humans and coding agents jump straight to the owning Transaction Script.
+Slabs captures runtime crashes, dead-letter jobs, slow routes, slow jobs, and user bug reports into one SQLite table (`slabs_incidents`) with zero external services. Every record maps 1-to-1 to a single `source_file` (`slabs/<feature>/<action>.rs` or `jobs/<name>.rs`), and every matching `tracing` log event includes a structured `slab_file` field so humans and coding agents jump straight to the owning Transaction Script.
 
 ## Active failures inbox (`slabs_incidents` / `slabs.incident.v1`)
 
@@ -25,7 +25,7 @@ Deduplication and auto-close rules keep the inbox focused on live failures:
 - Repeating an `open` or `reopened` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without creating duplicate rows or sending repeat webhooks.
 - Repeating a `resolved` incident transitions it to `reopened`, clears `resolved_in_sha`, increments `occurrences`, updates `last_seen_at`, and emits an `incident.reopened` webhook.
 - Querying with `status=active` (the default) returns both `open` and `reopened` rows ordered by `last_seen_at DESC`.
-- Stale auto-close transitions any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`.
+- Stale auto-close runs as part of `SlabsApp::serve`'s automatic hourly housekeeping task (`AppCtx::run_housekeeping_once`), transitioning any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`.
 - Every row stores `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, `repro_hint`, and `recent_occurrences_json`.
 - Structured `tracing` logs tag HTTP failures, panics, slow routes, and job errors with `slab_file = "<source_file>"` so log aggregation and `slabs_incidents` share the same file key.
 

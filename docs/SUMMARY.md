@@ -11,7 +11,7 @@
 
 - [Write an atomic transaction with a background job](how-to/atomic-transactions-and-jobs.md)
 - [Authenticate with sessions, magic links, and Bearer tokens](how-to/authentication-and-rate-limits.md)
-- [Verify raw SQL at compile time and connect PostgreSQL](how-to/compile-time-sql-and-postgres.md)
+- [Verify raw SQL offline, at compile time, and with SQLite](how-to/compile-time-sql-and-postgres.md)
 - [Use Slabs agent skills in your workflow](how-to/agent-skills.md)
 - [Track incidents, bug reports, and performance](how-to/incidents-and-performance.md)
 - [Format, lint, and test Slabs apps in CI](how-to/formatting-linting-ci.md)

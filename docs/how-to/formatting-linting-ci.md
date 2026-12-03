@@ -1,10 +1,10 @@
 # Format, lint, and test Slabs apps in CI
 
-Run formatting, static security scanning, Clippy, Rustdoc, and parallel tests locally and in GitHub Actions without missing auto-discovered slab files.
+Run formatting, static security scanning, offline SQL schema validation, Clippy, Rustdoc, and parallel tests locally and in GitHub Actions without missing auto-discovered slab files.
 
-## Run the 6-step `slabs check` gate
+## Run the `slabs check` gate
 
-In `v0.5.0`, `slabs check` runs the complete verification pipeline in one command:
+In `v0.6.0`, `slabs check` runs the complete verification pipeline in one command:
 
 ```bash
 slabs check
@@ -12,14 +12,16 @@ slabs check
 slabs check --no-docs
 ```
 
-`slabs check` executes six stages in order:
+`slabs check` executes these stages in order:
 
 1. Formatting check (`cargo fmt --all -- --check` plus `rustfmt --edition 2021 --check` across discovered `slabs/` and `jobs/` files).
 2. Static `[security]` scanner across the workspace (auto-discovered through `cargo metadata`).
-3. `cargo clippy --all-targets -- -D warnings`.
-4. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` (unless `--no-docs` is passed).
-5. `cargo test --doc`.
-6. `cargo nextest run` (falling back to `cargo test` when `cargo-nextest` is not installed).
+3. Offline `[sql]` syntax and schema validator (runs automatically whenever `migrations/` or `schema.sql` exists).
+4. Optional SQLite `EXPLAIN QUERY PLAN` check when `--explain` or `--strict-explain` is passed.
+5. `cargo clippy --all-targets -- -D warnings`.
+6. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` (unless `--no-docs` is passed).
+7. `cargo test --doc` (unless `--no-docs` is passed).
+8. `cargo nextest run` (falling back to `cargo test` when `cargo-nextest` is not installed).
 
 ### What the `[security]` static scanner checks
 
@@ -31,6 +33,19 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 - Hardcoded secrets or default keys in source files.
 - `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` (outside `#[cfg(test)]`).
 - Slab files under `slabs/` that have no co-located `#[cfg(test)]` module.
+
+### What the `[sql]` offline schema validator checks
+
+Whenever `migrations/` or `schema.sql` exists, `slabs check` boots an ephemeral in-memory SQLite database with the 12 system tables plus your schema, extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query in `slabs/` and `jobs/` (outside `#[cfg(test)]`), and validates each statement with `Db::validate_sql` without executing it.
+
+- Fails immediately on misspelled tables, unknown columns, invalid SQL syntax, or mismatched `VALUES` counts.
+- Runs by default in full `slabs check`, `slabs check --changed`, and `slabs check --slab <feature>/<action>`.
+- Add `// slabs:allow-sql: <reason>` on the same line or the line above a query to opt out when a query targets a table created only at runtime:
+
+```rust
+// slabs:allow-sql: runtime virtual table populated during import
+let _ = sqlx::query("SELECT id FROM runtime_import_stage WHERE batch_id = ?");
+```
 
 ## Run targeted checks on changed or single slabs
 
@@ -45,7 +60,7 @@ slabs check --changed --base origin/main
 slabs check --slab rooms/create_room
 ```
 
-Targeted mode runs formatting, the `[security]` static scanner, and `cargo-nextest` (or `cargo test`) scoped exclusively to the selected slab(s). That gives humans and parallel AI agents a sub-second feedback loop while iterating. Run the full `slabs check` gate before merging.
+Targeted mode runs formatting, the `[security]` static scanner, offline `[sql]` schema validation (when `migrations/` or `schema.sql` exists), optional `--explain` checks, and `cargo-nextest` (or `cargo test`) scoped exclusively to the selected slab(s). That gives humans and parallel AI agents a sub-second feedback loop while iterating. Run the full `slabs check` gate before merging.
 
 ## Catch full-table scans with `slabs check --explain`
 
@@ -169,7 +184,7 @@ Put your formatting, security scan, Clippy, Tailwind, and `cargo nextest` comman
 @AGENTS.md
 ```
 
-See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the four Slabs skills.
+See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the five Slabs skills.
 
 ## Run isolated tests with `cargo-nextest`
 
