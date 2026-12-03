@@ -1,4 +1,4 @@
-# Verify raw SQL offline, at compile time, and with SQLite
+# Raw SQL, migrations, and schema
 
 Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. `slabs check` validates every static SQL query and its `?` placeholder vs chained `.bind(...)` count offline against your schema automatically. When you also want compile-time Rust type inference on columns, generate offline `.sqlx/` metadata with `slabs db prepare`.
 
@@ -113,7 +113,7 @@ if let Some(expr) = slabs::db::fts5_query(user_input) {
 
 ## Understand the SQLite `DbAdapter` boundary
 
-Slabs `v0.7.0` is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
+Slabs is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
 
 ```rust
 use slabs::db::{Db, DbAdapter, DbEngine};

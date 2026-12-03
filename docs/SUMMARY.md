@@ -29,8 +29,8 @@
 
 # Database
 
-- [SQLite WAL split pools](database/sqlite-wal.md)
 - [Raw SQL, migrations, and schema](database/sql-and-migrations.md)
+- [SQLite WAL split pools](database/sqlite-wal.md)
 
 # Security
 
