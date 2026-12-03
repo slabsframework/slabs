@@ -22,15 +22,15 @@
 - [Server HTML and frontend](basics/html-and-frontend.md)
 - [Real-time SSE and WebSockets](basics/realtime.md)
 
-# Digging Deeper
-
-- [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md)
-- [Incidents and performance](digging-deeper/incidents-and-performance.md)
-
 # Database
 
 - [Raw SQL, migrations, and schema](database/sql-and-migrations.md)
 - [SQLite WAL split pools](database/sqlite-wal.md)
+
+# Digging Deeper
+
+- [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md)
+- [Incidents and performance](digging-deeper/incidents-and-performance.md)
 
 # Security
 

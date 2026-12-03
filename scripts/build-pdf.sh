@@ -282,13 +282,20 @@ print_css = """
   /* Inline code */
   :not(pre) > code {
     font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
-    font-size: 8.6pt !important;
+    font-size: 0.875em !important;
     color: #151B3A !important;
     background: #F3F5F9 !important;
     border: 1px solid #E1E5EE !important;
     border-radius: 3px !important;
-    padding: 0.5pt 3.5pt !important;
+    padding: 0.1em 0.32em !important;
     word-break: break-word !important;
+  }
+
+  :is(h1, h2, h3, h4, h5, h6) :not(pre) > code,
+  :is(h1, h2, h3, h4, h5, h6) > code {
+    font-size: 0.9em !important;
+    font-weight: inherit !important;
+    padding: 0.06em 0.26em !important;
   }
 
   /* Fenced code blocks: light tint, zero horizontal clipping, allow clean flow for long slabs */

@@ -635,8 +635,16 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
   background-color: var(--slabs-code-bg);
   border: 1px solid var(--slabs-border);
   border-radius: 5px;
-  padding: 2px 6px;
-  font-size: 14px;
+  padding: 0.12em 0.36em;
+  font-size: 0.875em;
+}
+
+:is(h1, h2, h3, h4, h5, h6) :not(pre) > code,
+:is(h1, h2, h3, h4, h5, h6) > code {
+  font-size: 0.9em;
+  font-weight: inherit;
+  padding: 0.08em 0.28em;
+  border-radius: 6px;
 }
 
 pre {

@@ -69,13 +69,13 @@ emit_section "The Basics" \
     "basics/html-and-frontend.md" \
     "basics/realtime.md"
 
-emit_section "Digging Deeper" \
-    "digging-deeper/transactions-and-jobs.md" \
-    "digging-deeper/incidents-and-performance.md"
-
 emit_section "Database" \
     "database/sql-and-migrations.md" \
     "database/sqlite-wal.md"
+
+emit_section "Digging Deeper" \
+    "digging-deeper/transactions-and-jobs.md" \
+    "digging-deeper/incidents-and-performance.md"
 
 emit_section "Security" \
     "security/authentication.md"
