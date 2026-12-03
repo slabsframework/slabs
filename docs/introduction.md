@@ -137,6 +137,6 @@ Point your coding agent directly at the plain-text index, the single-file Markdo
   <div class="slabs-actions">
     <a class="slabs-btn" href="llms.txt">llms.txt</a>
     <a class="slabs-btn" href="llms-full.txt">llms-full.txt</a>
-    <a class="slabs-btn" href="raw/explanation/doctrine.md">raw/doctrine.md</a>
+    <a class="slabs-btn" href="https://sogamoso.github.io/slabs-docs/raw/explanation/doctrine.md">raw/doctrine.md</a>
   </div>
 </div>
