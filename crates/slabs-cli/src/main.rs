@@ -29,9 +29,10 @@
 //! - `slabs deploy init --target <kamal|fly|vps>`: generate zero-downtime `SQLite` + `Litestream`
 //!   deployment templates for `Kamal` 2, `Fly.io`, or a bare Linux VPS with `Caddy` and hardened
 //!   `systemd`.
-//! - `slabs db migrate --database-url <url>`: apply SQL migrations in `<app_dir>/migrations` for
-//!   `SQLite`.
-//! - `slabs db dump-schema --database-url <url>`: write the live schema to `<app_dir>/schema.sql`.
+//! - `slabs db migrate --database-url <url> [--no-dump]`: apply SQL migrations in
+//!   `<app_dir>/migrations` for `SQLite` and refresh `<app_dir>/schema.sql` locally.
+//! - `slabs db dump-schema [--database-url <url>]`: write `<app_dir>/schema.sql` deterministically
+//!   from `<app_dir>/migrations` (or from a live `SQLite` database when `--database-url` is given).
 //! - `slabs db seed --database-url <url> [--file <path>]`: execute an idempotent SQL seed file
 //!   (defaults to `<app_dir>/seeds.sql`) against `SQLite`.
 //! - `slabs db prepare [--database-url <url>] [--package <name>]`: generate offline `.sqlx/` query
@@ -357,11 +358,15 @@ enum DbAction {
     Migrate {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
+        /// Skip automatic regeneration of `<app_dir>/schema.sql` after applying migrations
+        #[arg(long)]
+        no_dump: bool,
     },
-    /// Dump the live `SQLite` database schema into `<app_dir>/schema.sql`
+    /// Dump the `SQLite` schema into `<app_dir>/schema.sql` (deterministically from `migrations/` by default)
     DumpSchema {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
+        /// Optional live `SQLite` database URL (when omitted and `<app_dir>/migrations` has `.sql` files, dumps deterministically from an ephemeral migrated in-memory database)
+        #[arg(long)]
+        database_url: Option<String>,
     },
     /// Apply an idempotent SQL seed script (defaults to `<app_dir>/seeds.sql`)
     Seed {
@@ -448,7 +453,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Db { action } => match action {
-            DbAction::Migrate { database_url } => {
+            DbAction::Migrate {
+                database_url,
+                no_dump,
+            } => {
                 let migrations_dir = cli.app_dir.join("migrations");
                 match DbEngine::detect(&database_url) {
                     DbEngine::Sqlite => {
@@ -458,6 +466,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "SQLite migrations applied from {}",
                             migrations_dir.display()
                         );
+                        if !no_dump && !is_deployed_slabs_env() {
+                            let schema_sql = dump_schema_from_migrations(&cli.app_dir).await?;
+                            let target = cli.app_dir.join("schema.sql");
+                            fs::write(&target, schema_sql)?;
+                            println!("Updated schema snapshot: {}", target.display());
+                        }
                     }
                     DbEngine::Postgres => {
                         return Err(
@@ -468,17 +482,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             DbAction::DumpSchema { database_url } => {
-                let schema_sql = match DbEngine::detect(&database_url) {
-                    DbEngine::Sqlite => {
-                        let db = Db::connect(&database_url).await?;
-                        db.dump_schema_sql().await?
-                    }
-                    DbEngine::Postgres => {
-                        return Err(
-                            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
-                                .into(),
-                        );
-                    }
+                let schema_sql = if let Some(url) = database_url {
+                    dump_schema_from_url(&url).await?
+                } else if dir_has_sql_files(&cli.app_dir.join("migrations")) {
+                    dump_schema_from_migrations(&cli.app_dir).await?
+                } else {
+                    let fallback_url = match std::env::var("DATABASE_URL") {
+                        Ok(url) if !url.trim().is_empty() => url,
+                        _ => {
+                            let pkg = infer_package_name(&cli.app_dir)?;
+                            format!("sqlite://{pkg}.db?mode=rwc")
+                        }
+                    };
+                    dump_schema_from_url(&fallback_url).await?
                 };
                 let target = cli.app_dir.join("schema.sql");
                 fs::write(&target, schema_sql)?;
@@ -2966,6 +2982,7 @@ struct SqlSchemaReport {
     queries_checked: usize,
     files_checked: usize,
     findings: Vec<SqlSchemaFinding>,
+    schema_drift: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4077,6 +4094,33 @@ fn has_sql_schema(app_dir: &Path, files: &[PathBuf]) -> bool {
         || !group_files_by_schema_root(app_dir, files).is_empty()
 }
 
+fn is_deployed_slabs_env() -> bool {
+    std::env::var("SLABS_ENV").is_ok_and(|env| {
+        let lower = env.trim().to_ascii_lowercase();
+        lower == "staging" || lower == "production"
+    })
+}
+
+async fn dump_schema_from_migrations(app_dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let migrations_dir = app_dir.join("migrations");
+    let db = Db::connect("sqlite::memory:").await?;
+    db.migrate_dir(&migrations_dir).await?;
+    Ok(db.dump_schema_sql().await?)
+}
+
+async fn dump_schema_from_url(database_url: &str) -> Result<String, Box<dyn std::error::Error>> {
+    match DbEngine::detect(database_url) {
+        DbEngine::Sqlite => {
+            let db = Db::connect(database_url).await?;
+            Ok(db.dump_schema_sql().await?)
+        }
+        DbEngine::Postgres => Err(
+            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+                .into(),
+        ),
+    }
+}
+
 async fn open_in_memory_schema_db(root: &Path) -> Result<Option<Db>, Box<dyn std::error::Error>> {
     let migrations_dir = root.join("migrations");
     let schema_path = root.join("schema.sql");
@@ -4099,12 +4143,27 @@ async fn evaluate_sql_schema_check(
     files: &[PathBuf],
 ) -> Result<SqlSchemaReport, Box<dyn std::error::Error>> {
     let mut report = SqlSchemaReport::default();
-    let grouped = group_files_by_schema_root(app_dir, files);
+    let mut grouped = group_files_by_schema_root(app_dir, files);
+    if grouped.is_empty() && files.is_empty() {
+        for root in candidate_schema_roots(app_dir) {
+            grouped.entry(root).or_default();
+        }
+    }
 
     for (root, root_files) in grouped {
         let Some(db) = open_in_memory_schema_db(&root).await? else {
             continue;
         };
+
+        let migrations_dir = root.join("migrations");
+        let schema_path = root.join("schema.sql");
+        if dir_has_sql_files(&migrations_dir) && schema_path.is_file() {
+            let expected = db.dump_schema_sql().await?;
+            let actual = fs::read_to_string(&schema_path)?;
+            if expected.replace("\r\n", "\n").trim() != actual.replace("\r\n", "\n").trim() {
+                report.schema_drift.push(schema_path);
+            }
+        }
 
         for file in root_files {
             let content = fs::read_to_string(&file)?;
@@ -4165,19 +4224,23 @@ async fn run_sql_schema_check(
         );
     }
 
+    for drifted in &report.schema_drift {
+        println!(
+            "  [SCHEMA] {}: out of date with migrations/ (run `slabs db dump-schema` to refresh)",
+            drifted.display()
+        );
+    }
+
+    let total_errors = report.findings.len() + report.schema_drift.len();
     println!(
         "[sql] Validated {} query(ies) across {} file(s): {} error(s)",
-        report.queries_checked,
-        report.files_checked,
-        report.findings.len()
+        report.queries_checked, report.files_checked, total_errors
     );
 
-    if !report.findings.is_empty() {
-        return Err(format!(
-            "[sql] offline schema validation failed with {} error(s)",
-            report.findings.len()
-        )
-        .into());
+    if total_errors > 0 {
+        return Err(
+            format!("[sql] offline schema validation failed with {total_errors} error(s)").into(),
+        );
     }
 
     Ok(())
@@ -4359,11 +4422,7 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             "not present at workspace root (expected inside individual app directories)",
         );
     } else {
-        record(
-            "FAIL",
-            "schema.sql",
-            "missing; run `slabs db dump-schema --database-url ...`",
-        );
+        record("FAIL", "schema.sql", "missing; run `slabs db dump-schema`");
     }
 
     // 4. .dockerignore present
@@ -7815,11 +7874,14 @@ List `migrations/` and read `schema.sql`. Do not modify an already-applied migra
 
 Run `slabs new migration <description>` to create `migrations/<YYYYMMDDHHMMSS>_<description>.sql` (UTC timestamps prevent collisions between parallel agents). Avoid colliding with the 12 framework system tables (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`).
 
-## 4. Apply and dump `schema.sql`
+## 4. Apply migrations and refresh `schema.sql`
+
+`slabs db migrate` refreshes `schema.sql` automatically from `migrations/` in local development (pass `--no-dump` or set `SLABS_ENV=staging|production` to skip). You can also regenerate `schema.sql` deterministically offline from `migrations/` without a live database:
 
 ```bash
 slabs db migrate --database-url sqlite://dev.db?mode=rwc
-slabs db dump-schema --database-url sqlite://dev.db?mode=rwc
+# Or regenerate schema.sql deterministically offline from migrations/:
+slabs db dump-schema
 ```
 
 ## 5. Refresh compile-time SQLx cache (if used)
@@ -9984,5 +10046,176 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dump_schema_from_migrations_is_deterministic_without_live_db() {
+        let tmp = temp_test_dir("dump_schema_deterministic");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            "CREATE TABLE projects (\n    id TEXT PRIMARY KEY NOT NULL,\n    name TEXT NOT NULL\n);\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0002_add_idx.sql"),
+            "CREATE INDEX idx_projects_name ON projects(name);\n",
+        )
+        .unwrap();
+
+        let first = dump_schema_from_migrations(&tmp).await.unwrap();
+        let second = dump_schema_from_migrations(&tmp).await.unwrap();
+
+        assert_eq!(
+            first, second,
+            "schema dump from migrations must be deterministic"
+        );
+        assert!(first.contains("CREATE TABLE projects"));
+        assert!(first.contains("CREATE INDEX idx_projects_name ON projects(name);"));
+        assert!(!first.contains("CREATE TABLE slabs_jobs"));
+        assert!(!first.contains("_sqlx_migrations"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sql_schema_check_detects_drifted_schema_sql_and_passes_when_synced() {
+        let tmp = temp_test_dir("sql_schema_drift");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/items")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"schema_drift_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            "CREATE TABLE items (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL);\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("schema.sql"),
+            "-- stale snapshot\nCREATE TABLE items (id TEXT PRIMARY KEY NOT NULL);\n",
+        )
+        .unwrap();
+
+        let slab_file = tmp.join("slabs/items/list.rs");
+        fs::write(
+            &slab_file,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("SELECT id, title FROM items WHERE id = ?");
+}
+"#,
+        )
+        .unwrap();
+
+        let drifted_report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&slab_file))
+            .await
+            .unwrap();
+        assert!(
+            drifted_report.findings.is_empty(),
+            "valid SQL should have no findings: {:?}",
+            drifted_report.findings
+        );
+        assert_eq!(drifted_report.schema_drift, vec![tmp.join("schema.sql")]);
+        assert!(
+            run_sql_schema_check(&tmp, std::slice::from_ref(&slab_file))
+                .await
+                .is_err(),
+            "stale schema.sql must fail run_sql_schema_check"
+        );
+
+        // Sync schema.sql deterministically from migrations/ (CRLF line endings should also match)
+        let synced = dump_schema_from_migrations(&tmp).await.unwrap();
+        fs::write(tmp.join("schema.sql"), synced.replace('\n', "\r\n")).unwrap();
+
+        let synced_report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&slab_file))
+            .await
+            .unwrap();
+        assert!(
+            synced_report.findings.is_empty(),
+            "valid SQL should have no findings: {:?}",
+            synced_report.findings
+        );
+        assert!(
+            synced_report.schema_drift.is_empty(),
+            "synced schema.sql must have no drift: {:?}",
+            synced_report.schema_drift
+        );
+        assert!(
+            run_sql_schema_check(&tmp, std::slice::from_ref(&slab_file))
+                .await
+                .is_ok(),
+            "synced schema.sql must pass run_sql_schema_check"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn db_migrate_and_dump_schema_cli_flags_parse() {
+        let migrate_default = Cli::try_parse_from([
+            "slabs",
+            "db",
+            "migrate",
+            "--database-url",
+            "sqlite://dev.db",
+        ])
+        .unwrap();
+        assert!(matches!(
+            migrate_default.command,
+            Commands::Db {
+                action: DbAction::Migrate {
+                    ref database_url,
+                    no_dump: false,
+                }
+            } if database_url == "sqlite://dev.db"
+        ));
+
+        let migrate_no_dump = Cli::try_parse_from([
+            "slabs",
+            "db",
+            "migrate",
+            "--database-url",
+            "sqlite://dev.db",
+            "--no-dump",
+        ])
+        .unwrap();
+        assert!(matches!(
+            migrate_no_dump.command,
+            Commands::Db {
+                action: DbAction::Migrate {
+                    ref database_url,
+                    no_dump: true,
+                }
+            } if database_url == "sqlite://dev.db"
+        ));
+
+        let dump_default = Cli::try_parse_from(["slabs", "db", "dump-schema"]).unwrap();
+        assert!(matches!(
+            dump_default.command,
+            Commands::Db {
+                action: DbAction::DumpSchema { database_url: None }
+            }
+        ));
+
+        let dump_explicit = Cli::try_parse_from([
+            "slabs",
+            "db",
+            "dump-schema",
+            "--database-url",
+            "sqlite://live.db",
+        ])
+        .unwrap();
+        assert!(matches!(
+            dump_explicit.command,
+            Commands::Db {
+                action: DbAction::DumpSchema {
+                    database_url: Some(ref url),
+                }
+            } if url == "sqlite://live.db"
+        ));
     }
 }
