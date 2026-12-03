@@ -224,30 +224,48 @@ pre,
 .menu-bar .left-buttons {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+}
+
+.menu-bar .left-buttons #mdbook-sidebar-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 6px;
+  margin: 0;
+  line-height: 1;
+}
+
+.menu-bar .left-buttons #mdbook-sidebar-toggle i,
+.menu-bar .left-buttons #mdbook-sidebar-toggle svg {
+  display: block;
+  line-height: 1;
 }
 
 .slabs-brand-link {
   display: inline-flex;
   align-items: center;
-  padding: 2px 6px 2px 2px;
+  height: 30px;
+  padding: 0 4px 0 0;
   text-decoration: none !important;
   flex-shrink: 0;
 }
 
 .slabs-brand-full {
   display: block;
-  height: 22px;
+  height: 20px;
   width: auto;
 }
 
 .slabs-brand-mark {
   display: none;
-  height: 22px;
+  height: 20px;
   width: auto;
 }
 
-#git-edit-button {
+#git-edit-button,
+#print-button {
   display: none !important;
 }
 
@@ -255,6 +273,40 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.menu-bar .right-buttons #git-repository-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  width: 30px;
+  padding: 0;
+  line-height: 1;
+}
+
+.slabs-topbar-controls .slabs-search-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  margin: 0;
+  border-radius: 6px;
+  border: 1px solid var(--slabs-border);
+  background: var(--slabs-surface);
+  color: var(--fg);
+  line-height: 1;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.slabs-topbar-controls .slabs-search-toggle:hover,
+.slabs-topbar-controls .slabs-search-toggle:focus-visible {
+  background: var(--slabs-surface-hover);
+  border-color: var(--slabs-accent);
+  color: var(--slabs-heading);
+  outline: none;
 }
 
 .slabs-topbar-controls {

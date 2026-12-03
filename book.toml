@@ -1,5 +1,5 @@
 [book]
-title = "Documentation"
+title = "Docs & Guides"
 description = "Documentation for Slabs, a batteries-included Rust web framework built for parallel AI agents and humans."
 authors = ["Sebastian Sogamoso"]
 language = "en"

@@ -103,13 +103,31 @@ fi
 
 ABS_BOOK_DIR="$(cd "$BOOK_DIR" && pwd)"
 LATEST_VER="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' versions.json | head -n 1)"
-VERSIONS="$(awk '/"versions"/,/\]/' versions.json | grep -o '"v[0-9][^"]*"' | tr -d '"')"
+VERSIONS="$(awk '/"versions"/,/\]/' versions.json | grep -o '"[^"]*"' | tr -d '"' | grep -v '^versions$')"
+
+normalize_book_toml() {
+    toml_file="$1"
+    site_url="$2"
+    sed \
+        -e "s|site-url = \"/slabs-docs/\"|site-url = \"$site_url\"|" \
+        -e 's|^title = "Slabs Documentation"$|title = "Docs \& Guides"|' \
+        -e 's|^title = "Documentation"$|title = "Docs \& Guides"|' \
+        -e '/^edit-url-template = /d' \
+        "$toml_file" > "$toml_file.tmp"
+    mv "$toml_file.tmp" "$toml_file"
+
+    if ! grep -q '\[output\.html\.playground\]' "$toml_file"; then
+        printf '\n[output.html.playground]\nrunnable = false\n' >> "$toml_file"
+    fi
+}
 
 build_version() {
     ver="$1"
+    dest_dir="$2"
+    site_url="$3"
     tmp_dir="$(mktemp -d)"
 
-    if [ "$ver" = "$LATEST_VER" ]; then
+    if [ "$ver" = "main" ]; then
         cp book.toml "$tmp_dir/book.toml"
         cp -R docs "$tmp_dir/docs"
         cp -R theme "$tmp_dir/theme"
@@ -120,47 +138,63 @@ build_version() {
         if ! git rev-parse -q --verify "refs/tags/$ver" >/dev/null 2>&1; then
             git fetch --quiet --no-recurse-submodules origin "refs/tags/$ver:refs/tags/$ver" 2>/dev/null || true
         fi
-        if ! git rev-parse -q --verify "refs/tags/$ver" >/dev/null 2>&1; then
+        if git rev-parse -q --verify "refs/tags/$ver" >/dev/null 2>&1; then
+            git archive "$ver" | tar -x -C "$tmp_dir"
+            rm -rf "$tmp_dir/theme"
+            cp -R theme "$tmp_dir/theme"
+            mkdir -p "$tmp_dir/docs/assets"
+            cp -f docs/assets/slabs-logo.svg docs/assets/slabs-mark.svg "$tmp_dir/docs/assets/"
+        elif [ "$ver" = "$LATEST_VER" ]; then
+            cp book.toml "$tmp_dir/book.toml"
+            cp -R docs "$tmp_dir/docs"
+            cp -R theme "$tmp_dir/theme"
+            if [ -d scripts ]; then
+                cp -R scripts "$tmp_dir/scripts"
+            fi
+        else
             echo "Warning: git tag $ver not found; skipping archived version." >&2
             rm -rf "$tmp_dir"
             return 0
         fi
-        git archive "$ver" | tar -x -C "$tmp_dir"
-        rm -rf "$tmp_dir/theme"
-        cp -R theme "$tmp_dir/theme"
-        mkdir -p "$tmp_dir/docs/assets"
-        cp -f docs/assets/slabs-logo.svg docs/assets/slabs-mark.svg "$tmp_dir/docs/assets/"
     fi
 
-    sed \
-        -e "s|site-url = \"/slabs-docs/\"|site-url = \"/slabs-docs/$ver/\"|" \
-        -e 's|^title = "Slabs Documentation"$|title = "Documentation"|' \
-        -e '/^edit-url-template = /d' \
-        "$tmp_dir/book.toml" > "$tmp_dir/book.toml.tmp"
-    mv "$tmp_dir/book.toml.tmp" "$tmp_dir/book.toml"
+    normalize_book_toml "$tmp_dir/book.toml" "$site_url"
 
-    if ! grep -q '\[output\.html\.playground\]' "$tmp_dir/book.toml"; then
-        printf '\n[output.html.playground]\nrunnable = false\n' >> "$tmp_dir/book.toml"
+    if [ "$dest_dir" != "$ABS_BOOK_DIR" ]; then
+        rm -rf "$dest_dir"
     fi
-
-    rm -rf "$ABS_BOOK_DIR/$ver"
-    "$MDBOOK_BIN" build "$tmp_dir" -d "$ABS_BOOK_DIR/$ver"
+    "$MDBOOK_BIN" build "$tmp_dir" -d "$dest_dir"
 
     if [ -f "$tmp_dir/scripts/build-llms.sh" ]; then
-        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_DOCS_BASE_URL="$BASE_URL/$ver" sh scripts/build-llms.sh "$ABS_BOOK_DIR/$ver")
+        target_base="$BASE_URL"
+        if [ "$dest_dir" != "$ABS_BOOK_DIR" ]; then
+            target_base="$BASE_URL/$ver"
+        fi
+        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_DOCS_BASE_URL="$target_base" sh scripts/build-llms.sh "$dest_dir")
     else
-        mkdir -p "$ABS_BOOK_DIR/$ver/raw"
+        mkdir -p "$dest_dir/raw"
         for item in introduction.md getting-started basics database security operations reference tutorials how-to explanation; do
             if [ -e "$tmp_dir/docs/$item" ]; then
-                cp -R "$tmp_dir/docs/$item" "$ABS_BOOK_DIR/$ver/raw/"
+                cp -R "$tmp_dir/docs/$item" "$dest_dir/raw/"
             fi
         done
     fi
 
     rm -rf "$tmp_dir"
-    echo "Built versioned documentation snapshot at $ABS_BOOK_DIR/$ver/"
+    echo "Built documentation snapshot ($ver) at $dest_dir/"
 }
 
+# Keep root `/` pinned to the latest released tag (with current theme), while `/main/` always reflects main.
+if [ -n "$LATEST_VER" ]; then
+    if ! git rev-parse -q --verify "refs/tags/$LATEST_VER" >/dev/null 2>&1; then
+        git fetch --quiet --no-recurse-submodules origin "refs/tags/$LATEST_VER:refs/tags/$LATEST_VER" 2>/dev/null || true
+    fi
+    if git rev-parse -q --verify "refs/tags/$LATEST_VER" >/dev/null 2>&1; then
+        build_version "$LATEST_VER" "$ABS_BOOK_DIR" "/slabs-docs/"
+        cp "versions.json" "$ABS_BOOK_DIR/versions.json"
+    fi
+fi
+
 for ver in $VERSIONS; do
-    build_version "$ver"
+    build_version "$ver" "$ABS_BOOK_DIR/$ver" "/slabs-docs/$ver/"
 done

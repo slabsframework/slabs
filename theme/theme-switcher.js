@@ -3,7 +3,7 @@
 (function () {
   var DEFAULT_VERSIONS = {
     latest: "v0.8.0",
-    versions: ["v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
+    versions: ["main", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
   };
   var HOMEPAGE_URL = "https://sogamoso.github.io/slabs-website/";
   var DOCS_REPO_URL = "https://github.com/sogamoso/slabs-docs";
@@ -71,7 +71,7 @@
       relPath = path.slice(DOCS_SITE_PREFIX.length) || "/";
     }
 
-    var match = relPath.match(/^\/(v\d+\.\d+\.\d+(?:-[^/]+)?)(\/.*|$)/);
+    var match = relPath.match(/^\/(main|v\d+\.\d+\.\d+(?:-[^/]+)?)(\/.*|$)/);
     var currentVersion = match ? match[1] : null;
     var pagePath = match ? match[2] || "/" : relPath;
     var versionRoot = (basePrefix || "") + (currentVersion ? "/" + currentVersion : "");
@@ -216,9 +216,11 @@
     banner.className = "slabs-version-banner";
     banner.setAttribute("role", "note");
 
-    var text = document.createTextNode(
-      "You are reading documentation for Slabs " + loc.currentVersion + ". "
-    );
+    var msg =
+      loc.currentVersion === "main"
+        ? "You are reading unreleased documentation from main. "
+        : "You are reading documentation for Slabs " + loc.currentVersion + ". ";
+    var text = document.createTextNode(msg);
     var link = document.createElement("a");
     link.href = (loc.basePrefix || "") + "/";
     link.textContent = "Switch to " + latest + " (latest).";
@@ -374,11 +376,13 @@
   }
 
   function init() {
-    // Remove mdBook's multi-theme picker and edit pencil button from the DOM.
-    ["mdbook-theme-toggle", "mdbook-theme-list", "git-edit-button"].forEach(function (id) {
-      var el = document.getElementById(id);
-      if (el) el.remove();
-    });
+    // Remove mdBook's multi-theme picker, edit pencil button, and top-bar print icon from the DOM.
+    ["mdbook-theme-toggle", "mdbook-theme-list", "git-edit-button", "print-button"].forEach(
+      function (id) {
+        var el = document.getElementById(id);
+        if (el) el.remove();
+      }
+    );
 
     var loc = detectLocation();
     mountBrandLogo(loc);
@@ -388,6 +392,13 @@
       var controls = document.createElement("div");
       controls.id = "slabs-topbar-controls";
       controls.className = "slabs-topbar-controls";
+
+      // Move mdBook's search icon to the left of the version selector on the right side.
+      var searchToggle = document.getElementById("mdbook-search-toggle");
+      if (searchToggle) {
+        searchToggle.classList.add("slabs-search-toggle");
+        controls.appendChild(searchToggle);
+      }
 
       var versionSelect = document.createElement("select");
       versionSelect.id = "slabs-version-select";
