@@ -137,7 +137,12 @@
     link.appendChild(fullLogo);
     link.appendChild(markLogo);
 
-    leftButtons.insertBefore(link, leftButtons.firstChild);
+    var sidebarToggle = document.getElementById("mdbook-sidebar-toggle");
+    if (sidebarToggle && sidebarToggle.parentNode === leftButtons) {
+      leftButtons.insertBefore(link, sidebarToggle.nextSibling);
+    } else {
+      leftButtons.appendChild(link);
+    }
   }
 
   function createThemeToggle() {
