@@ -6,8 +6,9 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 1. **One use case per file.** Put every HTTP endpoint in `slabs/<feature>/<action>.rs` (exporting `pub fn slab() -> SlabDef` with `SlabDef::{get, post, put, patch, delete}`) and every background job in `jobs/<name>.rs` (exporting `pub fn job() -> JobDef` whose handler has signature `async fn run(ctx: AppCtx, payload: serde_json::Value) -> SlabResult<()>`). Each slab owns its request and response structs, validation, raw SQL, transaction boundary, side effects, and co-located `#[cfg(test)] mod tests`.
 2. **No shared MVC layers.** Never create `models/`, `controllers/`, `repositories/`, `services/`, or a central `routes.rs`. Never edit `src/lib.rs` to wire up a new endpoint or job. `slabs_build::discover()` in `build.rs` scans `slabs/` and `jobs/` at compile time and generates `$OUT_DIR/discovered_slabs.rs`, included via `slabs::discover_slabs!()`.
-3. **Duplicate small code over shared abstractions.** Repeat small SQL queries or input and output structs across slabs instead of introducing shared helper traits or DTO modules that couple unrelated features. Parallel agents must be able to author dozens of slabs simultaneously without merge conflicts.
+3. **Duplicate small code, not security invariants.** Repeat small read queries or DTOs across slabs instead of introducing shared helper traits or DTO modules that couple unrelated features. Never duplicate security invariants, rate limits, or multi-step write state machines across sibling API and HTML form slabs: either handle content negotiation in one slab or extract feature-local helpers in `slabs/<feature>/_helpers.rs`.
 4. **Ignore helper files with a leading `_`.** `slabs-build` skips `mod.rs`, any file starting with `_`, and any directory starting with `.` or `_`.
+5. **Auto-discovered schedules & timestamped migrations.** Export optional `pub fn schedule() -> ScheduleDef` directly inside `jobs/<name>.rs` (`collect_schedules()`) rather than editing `src/lib.rs`. Create migrations with `slabs new migration <name>` (UTC `YYYYMMDDHHMMSS_<name>.sql` prefixes) so parallel agents never collide. Keep compiled `assets/styles/app.css` gitignored.
 
 ## Agent skills in this repository
 
@@ -21,15 +22,15 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (and `sl
 
 ## Database and transaction rules
 
-1. **Read `schema.sql` first.** `schema.sql` is the single-file ground truth for every table, column, and index in an app. Refresh it after migrations with `slabs db dump-schema`.
-2. **Use parameterized SQL only.** Use `sqlx::query` / `sqlx::query_as` (or compile-time checked `sqlx::query!` / `sqlx::query_as!` after running `slabs db prepare`). Never interpolate untrusted input into SQL strings with `format!(` or `+`. Escape FTS5 search input with `slabs::db::fts5_query`.
-3. **Use the right SQLite WAL pool.** `AppCtx.db` is SQLite (`slabs_db::Db`); `slabs_db::PgDb` provides standalone PostgreSQL pools and migrations. File-backed SQLite databases open two pools:
+1. **Read `schema.sql` first.** `schema.sql` is the single-file domain ground truth for every application table, column, index, and trigger (FTS5 shadow tables and `slabs_*` system tables are stripped automatically). Refresh it after migrations with `slabs db dump-schema`.
+2. **Use parameterized SQL only.** Use `sqlx::query` / `sqlx::query_as`. `slabs check` validates every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` statement and chained `?`/`.bind(...)` count offline against `migrations/` or `schema.sql` (opt out only when strictly needed with `// slabs:allow-sql: <reason>`). Never interpolate untrusted input into SQL strings with `format!(` or `+`. Escape FTS5 search input with `slabs::db::fts5_query`.
+3. **Use the right SQLite WAL pool.** `AppCtx.db` is SQLite (`slabs_db::Db`) behind an explicit `DbAdapter` boundary (`SqliteAdapter`). File-backed SQLite databases open two pools:
    - `ctx.db.reader()` is a 16-connection `read_only(true)` pool for concurrent `SELECT` queries.
    - `ctx.db.writer()` (alias `ctx.db.pool()`) is the 1-connection writer pool for single-statement writes.
    - `ctx.db.begin().await?` opens a `BEGIN IMMEDIATE` transaction on the writer pool to prevent `SQLITE_BUSY_SNAPSHOT` write-upgrade deadlocks.
    - In-memory test databases (`sqlite::memory:`) share one connection across both pools automatically.
 4. **Commit side effects atomically.** Enqueue background jobs inside the domain transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`, queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`, and write audit entries with `ctx.audit.record_in_tx(&mut tx, ...)`. `ctx.mail.send(...)` writes outside your transaction, so enqueue a job inside `tx` when email delivery must be atomic with a database write.
-5. **System tables managed by Slabs.** Slabs creates and migrates 12 tables on boot: `slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, and `slabs_incidents`. User accounts live in the application's own `users` table.
+5. **System tables & automatic housekeeping.** Slabs creates and migrates 12 tables on boot (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`) and automatically sweeps expired sessions, magic links, cache entries, idempotency keys, old completed jobs (`SLABS_JOB_RETENTION_DAYS`, default `7`), and stale incidents (`SLABS_INCIDENT_STALE_DAYS`, default `30`) hourly in `SlabsApp::serve`. User accounts live in the application's own `users` table.
 6. **Verify query plans and guard concurrent form edits.** Use `Db::explain_query_plan` inside co-located tests or run `slabs check --explain` (and `--strict-explain` in CI) to catch accidental SQLite `SCAN` full table scans (annotate intentional scans with `// slabs:allow-scan: <reason>`). For shared form edits where stale writes could clobber concurrent changes, use the opt-in **Optimistic Offline Lock** pattern (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` `409 Conflict` when `rows_affected() == 0`); skip it for append-only rows, hot counters, or CRDT collaborative documents.
 
 ## HTTP, auth, and security rules
@@ -87,14 +88,30 @@ mise exec -- cargo fmt --all
 mise exec -- cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" mise exec -- cargo doc --workspace --no-deps
 
-# Create a new starter app, slab, bug-report slab, background job, or deployment template
+# Create a new starter app, slab, bug-report slab, background job, migration, or deployment template
 mise exec -- cargo run -p slabs-cli -- new app my_app
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new slab rooms rename_room --method patch --path /api/rooms/{room_id}
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new bug-report
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new job cleanup_sessions
-mise exec -- cargo run -p slabs-cli -- --app-dir my_app deploy init --target kamal --db sqlite
+mise exec -- cargo run -p slabs-cli -- --app-dir my_app new migration add_tags
+mise exec -- cargo run -p slabs-cli -- --app-dir my_app deploy init --target kamal
 
 # Inspect active production incidents (`open` and `reopened`) and per-route latency percentiles
 mise exec -- cargo run -p slabs-cli -- incidents list --url http://127.0.0.1:3000
 mise exec -- cargo run -p slabs-cli -- incidents perf --url http://127.0.0.1:3000
 ```
+
+## Release protocol (every release)
+
+Every framework release must be verified and dogfooded across all three repositories before calling it done:
+
+1. **`sogamoso/slabs` (framework & crates.io):**
+   - Bump `[workspace.package].version` and internal `slabs-*` versions in `Cargo.toml`.
+   - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo nextest run --workspace`, and `cargo test --workspace --doc`.
+   - Commit, tag `vX.Y.Z`, push `main` and the tag, and publish the GitHub Release (which triggers CI and the idempotent topological publish to crates.io).
+2. **`sogamoso/slabs-docs` (documentation site):**
+   - Update affected docs pages, rebuild with `mise exec -- mdbook build && sh scripts/build-llms.sh book`, verify 0 broken internal links, commit, and push to deploy GitHub Pages.
+3. **`sogamoso/slabs-examples` (mandatory dogfooding):**
+   - Upgrade `campfire`, `fizzy`, and `writebook` to the new release (crates.io `version = "X.Y.Z"` once live, or `tag = "vX.Y.Z"` until crates.io finishes publishing).
+   - Adopt new framework capabilities and guardrails in the example apps (for example, regenerating `schema.sql`, using new APIs, removing obsolete workarounds).
+   - Run the new `slabs check --no-docs --strict-explain` against the full `slabs-examples` workspace, verify all tests and Clippy pass, commit, push, and confirm CI is green.

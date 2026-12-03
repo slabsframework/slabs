@@ -13,8 +13,10 @@
 //! - `slabs new bug-report [--feature <feature>] [--name <name>]`: create an editable, zero-JS
 //!   multipart bug-report slab (`slabs/<feature>/<name>.rs`) without editing any shared file.
 //! - `slabs new job <name>`: create `jobs/<name>.rs` without editing any shared file.
+//! - `slabs new migration <name>`: create a UTC-timestamped `migrations/<YYYYMMDDHHMMSS>_<slug>.sql`
+//!   migration without editing any shared file.
 //! - `slabs fmt [--check]`: format the crate and every `.rs` file in `slabs/` and `jobs/`.
-//! - `slabs check [--workspace] [--no-docs] [--changed [--base <ref>]] [--slab <feature>/<action>] [--explain] [--strict-explain]`:
+//! - `slabs check [--workspace] [--no-docs] [--changed [--base <ref>]] [--slab <feature>/<action>] [--explain] [--strict-explain] [--verbose]`:
 //!   run the full CI suite (formatting, static `[security]` scan, offline `[sql]` schema
 //!   validation, optional `SQLite` `EXPLAIN QUERY PLAN` check, Clippy with `-D warnings`, Rustdoc
 //!   with `-D warnings`, doctests, and `cargo nextest` or `cargo test`), or run sub-second
@@ -125,6 +127,9 @@ enum Commands {
         /// Fail `slabs check` on unannotated full-table `SCAN`s (implies `--explain`)
         #[arg(long)]
         strict_explain: bool,
+        /// Show every `[WARN ]` finding individually instead of grouping repeated warning rules
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Generate or diff a deterministic route, auth, table, and job contract manifest
     Manifest {
@@ -233,6 +238,11 @@ enum NewKind {
     },
     /// Create `jobs/<name>.rs` without editing shared files
     Job { name: String },
+    /// Create a UTC-timestamped SQL migration `migrations/<YYYYMMDDHHMMSS>_<slug>.sql` without editing shared files
+    Migration {
+        /// Descriptive migration name (for example `add_card_labels`)
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -432,6 +442,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fs::write(&target, template)?;
                 println!("Created job: {}", target.display());
             }
+            NewKind::Migration { name } => {
+                let target = scaffold_migration(&cli.app_dir, &name)?;
+                println!("Created migration: {}", target.display());
+            }
         },
         Commands::Db { action } => match action {
             DbAction::Migrate { database_url } => {
@@ -546,6 +560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             slab,
             explain,
             strict_explain,
+            verbose,
         } => {
             if slab.is_some() && (changed || base.is_some()) {
                 return Err("cannot combine `--slab` with `--changed` or `--base`".into());
@@ -569,6 +584,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 no_docs,
                 target,
                 explain: explain_mode,
+                verbose,
             };
             run_check(&cli.app_dir, &opts).await?;
         }
@@ -1348,6 +1364,109 @@ mod tests {{
     )
 }
 
+fn format_utc_timestamp_secs(epoch_secs: u64) -> String {
+    let days = epoch_secs / 86_400;
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian UTC for Unix epoch >= 0).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + u64::from(month <= 2);
+
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}")
+}
+
+fn slugify_migration_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+    {
+        return Err(format!(
+            "invalid migration name `{raw}`: use ASCII letters, digits, underscores, hyphens, or spaces"
+        ));
+    }
+
+    let mut slug = String::new();
+    let mut prev_underscore = true;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore {
+            slug.push('_');
+            prev_underscore = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+
+    if slug.is_empty() {
+        return Err(format!(
+            "invalid migration name `{raw}`: must contain at least one letter or digit"
+        ));
+    }
+    Ok(slug)
+}
+
+fn next_unique_migration_timestamp(
+    migrations_dir: &Path,
+    now_secs: u64,
+) -> Result<String, std::io::Error> {
+    let mut existing_prefixes = BTreeSet::new();
+    if migrations_dir.is_dir() {
+        for entry in fs::read_dir(migrations_dir)? {
+            let entry = entry?;
+            if let Some(file_name) = entry.file_name().to_str() {
+                if file_name.len() >= 14
+                    && file_name.as_bytes()[..14].iter().all(u8::is_ascii_digit)
+                {
+                    existing_prefixes.insert(file_name[..14].to_string());
+                }
+            }
+        }
+    }
+
+    let mut secs = now_secs;
+    loop {
+        let ts = format_utc_timestamp_secs(secs);
+        if !existing_prefixes.contains(&ts) {
+            return Ok(ts);
+        }
+        secs = secs.saturating_add(1);
+    }
+}
+
+fn scaffold_migration(app_dir: &Path, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let slug = slugify_migration_name(name)?;
+    let migrations_dir = app_dir.join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let timestamp = next_unique_migration_timestamp(&migrations_dir, now_secs)?;
+    let target = migrations_dir.join(format!("{timestamp}_{slug}.sql"));
+    let template = format!(
+        "-- Migration: {slug}\n-- Design for expand-and-contract rollbacks; after applying run `slabs db dump-schema`.\n\n"
+    );
+    fs::write(&target, template)?;
+    Ok(target)
+}
+
 fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     validate_app_name(name)?;
     if dir.exists() && fs::read_dir(dir)?.next().is_some() {
@@ -1410,7 +1529,8 @@ slabs::discover_slabs!();
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn boot(config: slabs::AppConfig) -> slabs::SlabResult<SlabsApp> {{
-    SlabsApp::boot(config, &MIGRATOR, collect_slabs(), collect_jobs()).await
+    let app = SlabsApp::boot(config, &MIGRATOR, collect_slabs(), collect_jobs()).await?;
+    Ok(app.with_schedules(collect_schedules()))
 }}
 
 #[cfg(test)]
@@ -1707,16 +1827,27 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 ARG TARGETARCH
 ARG LITESTREAM_VERSION=v0.3.13
+ARG TAILWIND_VERSION=v4.1.4
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev curl ca-certificates tar gzip \
     && rm -rf /var/lib/apt/lists/* \
     && ARCH="${{TARGETARCH:-amd64}}" \
     && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${{LITESTREAM_VERSION}}/litestream-${{LITESTREAM_VERSION}}-linux-${{ARCH}}.tar.gz" \
       | tar -xz -C /usr/local/bin litestream \
-    && chmod +x /usr/local/bin/litestream
+    && chmod +x /usr/local/bin/litestream \
+    && case "${{ARCH}}" in \
+         amd64) TW_ARCH="x64" ;; \
+         arm64) TW_ARCH="arm64" ;; \
+         *) TW_ARCH="${{ARCH}}" ;; \
+       esac \
+    && curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${{TAILWIND_VERSION}}/tailwindcss-linux-${{TW_ARCH}}" \
+      -o /usr/local/bin/tailwindcss \
+    && chmod +x /usr/local/bin/tailwindcss
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
+RUN mkdir -p /app/assets/styles \
+    && /usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify
 RUN cargo build --release --locked \
     && strip /app/target/release/{name}
 
@@ -1783,6 +1914,8 @@ exec /usr/local/bin/{name}
 "#
     );
 
+    let gitignore =
+        "/target\n.env\n.env.*\n*.db\n*.db-wal\n*.db-shm\nstorage/\nassets/styles/app.css\n";
     let dockerignore = ".git\ntarget\n.env\n.env.*\n*.db\n*.db-wal\n*.db-shm\nstorage/\n";
 
     let litestream_yml = format!(
@@ -1861,6 +1994,7 @@ jobs:
     let entrypoint_path = dir.join("docker-entrypoint.sh");
     fs::write(&entrypoint_path, entrypoint_sh)?;
     set_executable_if_unix(&entrypoint_path)?;
+    fs::write(dir.join(".gitignore"), gitignore)?;
     fs::write(dir.join(".dockerignore"), dockerignore)?;
     fs::write(dir.join("litestream.yml"), litestream_yml)?;
     fs::write(dir.join(".github/workflows/ci.yml"), ci_yml)?;
@@ -2197,6 +2331,7 @@ struct CheckOptions {
     no_docs: bool,
     target: CheckTarget,
     explain: ExplainMode,
+    verbose: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2438,11 +2573,41 @@ async fn has_cargo_nextest() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn slab_source_has_colocated_test(content: &str) -> bool {
+    let code_lines = strip_rust_file_code_lines(content);
+    let has_cfg_test = code_lines.iter().any(|l| l.contains("#[cfg(test)]"));
+    if !has_cfg_test {
+        return false;
+    }
+    let test_lines = compute_cfg_test_lines(content);
+    code_lines
+        .iter()
+        .zip(test_lines.iter())
+        .any(|(code, &in_test)| {
+            in_test
+                && (code.contains("#[test]")
+                    || code.contains("#[tokio::test]")
+                    || code.contains("#[tokio::test("))
+        })
+}
+
+fn find_untested_selected_slabs(slabs: &[SelectedSlab]) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut untested = Vec::new();
+    for slab in slabs {
+        let content = fs::read_to_string(&slab.file)?;
+        if !slab_source_has_colocated_test(&content) {
+            untested.push(slab.file.clone());
+        }
+    }
+    Ok(untested)
+}
+
 async fn run_selective_slabs_check(
     app_dir: &Path,
     is_workspace: bool,
     slabs: &[SelectedSlab],
     explain: ExplainMode,
+    verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let manifest_path = app_dir.join("Cargo.toml");
     let files: Vec<PathBuf> = slabs.iter().map(|s| s.file.clone()).collect();
@@ -2477,7 +2642,7 @@ async fn run_selective_slabs_check(
             &mut report,
         )?;
     }
-    print_security_report(&report);
+    print_security_report(&report, verbose);
     if report.error_count() > 0 {
         return Err(format!(
             "[security] static analyzer failed with {} error(s) and {} warning(s)",
@@ -2502,6 +2667,21 @@ async fn run_selective_slabs_check(
         step += 1;
     }
 
+    // Require every targeted slab to contain at least one co-located test before invoking tests
+    let untested = find_untested_selected_slabs(slabs)?;
+    if !untested.is_empty() {
+        let listed = untested
+            .iter()
+            .map(|p| format!("  - {}", p.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "selective check failed: {} targeted slab(s) lack a co-located test (`#[cfg(test)]` with at least one `#[test]` or `#[tokio::test]`):\n{listed}",
+            untested.len()
+        )
+        .into());
+    }
+
     // 3/4. Targeted tests
     let pairs: Vec<(String, String)> = slabs
         .iter()
@@ -2519,7 +2699,7 @@ async fn run_selective_slabs_check(
     if has_cargo_nextest().await {
         println!("[{step}/{total_steps}] Running targeted nextest: `{filter_expr}`...");
         let mut test_cmd = Command::new("cargo");
-        test_cmd.args(["nextest", "run"]);
+        test_cmd.args(["nextest", "run", "--no-tests=fail"]);
         if manifest_path.exists() {
             test_cmd.arg("--manifest-path").arg(&manifest_path);
         }
@@ -2574,8 +2754,14 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
         CheckTarget::Slab(spec) => {
             let (feature, action) = parse_slab_selector(spec)?;
             let selected = locate_single_slab(app_dir, is_workspace, &feature, &action)?;
-            return run_selective_slabs_check(app_dir, is_workspace, &[selected], opts.explain)
-                .await;
+            return run_selective_slabs_check(
+                app_dir,
+                is_workspace,
+                &[selected],
+                opts.explain,
+                opts.verbose,
+            )
+            .await;
         }
         CheckTarget::Changed { base } => {
             let (repo_root, rel_paths) = collect_git_changed_paths(app_dir, base.as_deref())?;
@@ -2589,8 +2775,14 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
                         "[check --changed] Only {} slab file(s) changed; running selective verification.",
                         slabs.len()
                     );
-                    return run_selective_slabs_check(app_dir, is_workspace, &slabs, opts.explain)
-                        .await;
+                    return run_selective_slabs_check(
+                        app_dir,
+                        is_workspace,
+                        &slabs,
+                        opts.explain,
+                        opts.verbose,
+                    )
+                    .await;
                 }
                 ChangedSelection::SharedFilesChanged(shared) => {
                     let preview: Vec<String> = shared
@@ -2646,7 +2838,7 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
     // 2. Static security scan
     println!("[{step}/{total_steps}] [security] Running static security analyzer...");
     let report = scan_security(app_dir, is_workspace)?;
-    print_security_report(&report);
+    print_security_report(&report, opts.verbose);
     if report.error_count() > 0 {
         return Err(format!(
             "[security] static analyzer failed with {} error(s) and {} warning(s)",
@@ -2758,6 +2950,7 @@ struct ExtractedSqlQuery {
     sql: String,
     allow_scan: bool,
     allow_sql: bool,
+    chained_binds: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3010,6 +3203,305 @@ fn line_has_allow_scan(lines: &[&str], line_no_1based: usize) -> bool {
     line_has_marker(lines, line_no_1based, "// slabs:allow-scan:")
 }
 
+fn skip_balanced_parens(chars: &[char], open_idx: usize) -> Option<usize> {
+    if open_idx >= chars.len() || chars[open_idx] != '(' {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut string_escaped = false;
+    let mut raw_string_hashes: Option<usize> = None;
+
+    while i < chars.len() && depth > 0 {
+        let ch = chars[i];
+
+        if block_comment_depth > 0 {
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(hashes) = raw_string_hashes {
+            if ch == '"' {
+                let mut matched = 0usize;
+                while matched < hashes
+                    && i + 1 + matched < chars.len()
+                    && chars[i + 1 + matched] == '#'
+                {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    raw_string_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            if string_escaped {
+                string_escaped = false;
+            } else if ch == '\\' {
+                string_escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        if ch == '\'' {
+            if i + 2 < chars.len() && chars[i + 1] == '\\' {
+                if let Some(end) = chars[i + 2..].iter().position(|&c| c == '\'') {
+                    if end <= 6 {
+                        i += end + 3;
+                        continue;
+                    }
+                }
+            } else if i + 2 < chars.len() && chars[i + 2] == '\'' && chars[i + 1] != '\n' {
+                i += 3;
+                continue;
+            }
+        }
+
+        if ch == 'r'
+            && (i == 0
+                || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != '_')
+                || (chars[i - 1] == 'b'
+                    && (i == 1 || (!chars[i - 2].is_alphanumeric() && chars[i - 2] != '_'))))
+        {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                raw_string_hashes = Some(hashes);
+                i = j + 1;
+                continue;
+            }
+        }
+
+        if ch == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if depth == 0 {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn count_sql_placeholders(sql: &str) -> Option<usize> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0usize;
+    let mut positional_count = 0usize;
+    let mut max_numbered: Option<usize> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        // Single-quoted SQL literal `'...'` (with `''` escapes)
+        if ch == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Double-quoted SQL identifier `"..."` (with `""` escapes)
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Backtick-quoted SQL identifier `` `...` ``
+        if ch == '`' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '`' {
+                    if i + 1 < chars.len() && chars[i + 1] == '`' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment `-- ...\n`
+        if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment `/* ... */`
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Named parameters (`:name`, `@name`, `$name` / `$1`), skipping `::` casts
+        if matches!(ch, ':' | '@' | '$') {
+            if ch == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
+                i += 2;
+                continue;
+            }
+            if i + 1 < chars.len()
+                && (chars[i + 1].is_ascii_alphabetic()
+                    || chars[i + 1] == '_'
+                    || (ch == '$' && chars[i + 1].is_ascii_digit()))
+            {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Positional `?` or numbered `?1`, `?2`, ...
+        if ch == '?' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let digits: String = chars[i + 1..j].iter().collect();
+                let idx = digits.parse::<usize>().ok()?;
+                if idx == 0 {
+                    return None;
+                }
+                max_numbered = Some(max_numbered.map_or(idx, |m| m.max(idx)));
+                i = j;
+            } else {
+                positional_count += 1;
+                i += 1;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    match (max_numbered, positional_count) {
+        (Some(_), n) if n > 0 => None,
+        (Some(max_idx), 0) => Some(max_idx),
+        (None, count) => Some(count),
+        _ => None,
+    }
+}
+
+fn count_chained_binds(chars: &[char], query_call_end_idx: usize) -> Option<usize> {
+    let mut pos = query_call_end_idx;
+    let mut bind_count = 0usize;
+
+    loop {
+        pos = skip_rust_ws_and_comments(chars, pos);
+        if pos >= chars.len() || chars[pos] != '.' {
+            return None;
+        }
+        pos = skip_rust_ws_and_comments(chars, pos + 1);
+        let ident_start = pos;
+        while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+            pos += 1;
+        }
+        if pos == ident_start {
+            return None;
+        }
+        let method: String = chars[ident_start..pos].iter().collect();
+        if matches!(
+            method.as_str(),
+            "if" | "match" | "for" | "while" | "bind_all" | "bind_with"
+        ) {
+            return None;
+        }
+
+        pos = skip_turbofish(chars, pos);
+        pos = skip_rust_ws_and_comments(chars, pos);
+        if pos >= chars.len() || chars[pos] != '(' {
+            return None;
+        }
+        pos = skip_balanced_parens(chars, pos)?;
+
+        if method == "bind" {
+            bind_count += 1;
+        } else if matches!(
+            method.as_str(),
+            "fetch_one" | "fetch_optional" | "fetch_all" | "fetch" | "fetch_many" | "execute"
+        ) {
+            return Some(bind_count);
+        }
+    }
+}
+
 fn line_has_allow_sql(lines: &[&str], line_no_1based: usize) -> bool {
     line_has_marker(lines, line_no_1based, "// slabs:allow-sql:")
 }
@@ -3199,11 +3691,28 @@ fn extract_sql_queries_from_source(
                                 || line_has_allow_scan(&lines, literal_line);
                             let allow_sql = line_has_allow_sql(&lines, call_line)
                                 || line_has_allow_sql(&lines, literal_line);
+                            let after_lit = skip_rust_ws_and_comments(&chars, end_pos);
+                            let after_comma = if after_lit < chars.len() && chars[after_lit] == ','
+                            {
+                                skip_rust_ws_and_comments(&chars, after_lit + 1)
+                            } else {
+                                after_lit
+                            };
+                            let chained_binds = if !pat.ends_with('!')
+                                && pat.starts_with("sqlx::query")
+                                && after_comma < chars.len()
+                                && chars[after_comma] == ')'
+                            {
+                                count_chained_binds(&chars, after_comma + 1)
+                            } else {
+                                None
+                            };
                             out.push(ExtractedSqlQuery {
                                 line: call_line,
                                 sql,
                                 allow_scan,
                                 allow_sql,
+                                chained_binds,
                             });
                             line_no += chars[i..end_pos].iter().filter(|&&c| c == '\n').count();
                             i = end_pos;
@@ -3619,6 +4128,21 @@ async fn evaluate_sql_schema_check(
                         query_snippet: truncate_str(sql, 96),
                     });
                 }
+
+                if let (Some(expected), Some(actual)) =
+                    (count_sql_placeholders(sql), extracted.chained_binds)
+                {
+                    if expected != actual {
+                        report.findings.push(SqlSchemaFinding {
+                            file: file.clone(),
+                            line: extracted.line,
+                            error: format!(
+                                "SQL query has {expected} placeholder(s) (`?`) but {actual} chained `.bind(...)` call(s)"
+                            ),
+                            query_snippet: truncate_str(sql, 96),
+                        });
+                    }
+                }
             }
         }
     }
@@ -3926,7 +4450,7 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 report.files_scanned
             ),
         );
-        print_security_report(&report);
+        print_security_report(&report, false);
     } else if warnings > 0 {
         record(
             "WARN",
@@ -3936,7 +4460,7 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 report.files_scanned
             ),
         );
-        print_security_report(&report);
+        print_security_report(&report, false);
     } else {
         record(
             "PASS",
@@ -4009,26 +4533,92 @@ impl SecurityReport {
     }
 }
 
-fn print_security_report(report: &SecurityReport) {
-    for finding in &report.findings {
-        let tag = match finding.severity {
-            Severity::Error => "ERROR",
-            Severity::Warning => "WARN ",
-        };
-        println!(
-            "  [{tag}] ({}) {}:{}: {}",
+fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
+    let mut out = String::new();
+
+    for finding in report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+    {
+        let _ = writeln!(
+            out,
+            "  [ERR  ] ({}) {}:{}: {}",
             finding.rule,
             finding.file.display(),
             finding.line,
             finding.message
         );
     }
-    println!(
+
+    if verbose {
+        for finding in report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+        {
+            let _ = writeln!(
+                out,
+                "  [WARN ] ({}) {}:{}: {}",
+                finding.rule,
+                finding.file.display(),
+                finding.line,
+                finding.message
+            );
+        }
+    } else {
+        let mut warnings_by_rule: BTreeMap<&'static str, Vec<&SecurityFinding>> = BTreeMap::new();
+        for finding in report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+        {
+            warnings_by_rule
+                .entry(finding.rule)
+                .or_default()
+                .push(finding);
+        }
+
+        for (rule, list) in warnings_by_rule {
+            if list.len() <= 3 {
+                for finding in list {
+                    let _ = writeln!(
+                        out,
+                        "  [WARN ] ({}) {}:{}: {}",
+                        finding.rule,
+                        finding.file.display(),
+                        finding.line,
+                        finding.message
+                    );
+                }
+            } else {
+                let examples = list
+                    .iter()
+                    .take(3)
+                    .map(|f| format!("{}:{}", f.file.display(), f.line))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    out,
+                    "  [WARN ] ({rule}) {} finding(s) (e.g. {examples}; pass --verbose to list all)",
+                    list.len()
+                );
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
         "[security] Scanned {} file(s): {} error(s), {} warning(s).",
         report.files_scanned,
         report.error_count(),
         report.warning_count()
     );
+    out
+}
+
+fn print_security_report(report: &SecurityReport, verbose: bool) {
+    print!("{}", format_security_report(report, verbose));
 }
 
 fn scan_security(
@@ -4413,7 +5003,82 @@ fn scan_rust_file(
         }
     }
 
+    // Rule 14: IDOR ownership heuristic (`possible-idor`) on authenticated parameterized slabs
+    if area == FileArea::Slabs && !lines.iter().any(|l| l.contains("// slabs:allow-unscoped:")) {
+        let route_calls = extract_call_first_string_arg(
+            &content,
+            &[
+                "SlabDef::get",
+                "SlabDef::post",
+                "SlabDef::put",
+                "SlabDef::patch",
+                "SlabDef::delete",
+            ],
+        );
+        let has_param_route = route_calls.iter().any(|(_, p)| route_has_path_param(p));
+        if has_param_route {
+            let non_test_code = non_test_code_string(&content);
+            let has_user_auth =
+                non_test_code.contains("require_session") || non_test_code.contains("require_auth");
+            let has_admin_auth = non_test_code.contains("require_admin");
+            if has_user_auth && !has_admin_auth {
+                let sql_queries = extract_sql_queries_from_source(&content, false);
+                if !sql_queries.is_empty() {
+                    let (reads, writes) = extract_tables_from_sql_queries(&sql_queries);
+                    let touches_domain_table = reads.iter().chain(writes.iter()).any(|table| {
+                        !table.eq_ignore_ascii_case("users")
+                            && !table.to_ascii_lowercase().starts_with("slabs_")
+                    });
+                    let has_scoping_ident = sql_queries
+                        .iter()
+                        .any(|q| sql_mentions_scoping_ident(&q.sql));
+                    if touches_domain_table && !has_scoping_ident {
+                        report.findings.push(SecurityFinding {
+                            severity: Severity::Warning,
+                            rule: "possible-idor",
+                            file: path.to_path_buf(),
+                            line: sql_queries[0].line,
+                            message: "parameterized route queries a domain table without visible ownership/tenant scoping (for example `user_id`, `account_id`, `owner_id`, or `memberships`); verify access control or add `// slabs:allow-unscoped: <reason>`".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+fn route_has_path_param(route_path: &str) -> bool {
+    if let Some(open) = route_path.find('{') {
+        if let Some(close) = route_path[open + 1..].find('}') {
+            return close > 0;
+        }
+    }
+    false
+}
+
+fn sql_mentions_scoping_ident(sql: &str) -> bool {
+    const SCOPING_IDENTS: &[&str] = &[
+        "user_id",
+        "account_id",
+        "owner_id",
+        "creator_id",
+        "author_id",
+        "assignee_id",
+        "member_id",
+        "memberships",
+        "accesses",
+        "upload_owners",
+    ];
+    tokenize_sql_words(sql).into_iter().any(|token| {
+        token.split('.').any(|segment| {
+            let clean = segment
+                .trim_matches(|c| c == '"' || c == '`')
+                .to_ascii_lowercase();
+            SCOPING_IDENTS.contains(&clean.as_str())
+        })
+    })
 }
 
 fn is_auth_or_web_slab(path: &Path) -> bool {
@@ -5204,8 +5869,12 @@ async fn run_dev_ephemeral(
     let secret_key = ephemeral_secret_key();
     let db_url = format!("sqlite://{}?mode=rwc", sandbox.db_path.display());
 
-    // Best-effort CSS build before starting the app
-    let _ = run_tailwind(app_dir, false).await;
+    // Best-effort CSS build before starting the app when compiled CSS is missing (e.g. gitignored)
+    if app_dir.join("assets/input.css").is_file()
+        && !app_dir.join("assets/styles/app.css").is_file()
+    {
+        let _ = run_tailwind(app_dir, false).await;
+    }
 
     println!("SLABS_EPHEMERAL_URL=http://{bind_addr}");
     println!("SLABS_EPHEMERAL_DB={}", sandbox.db_path.display());
@@ -7094,7 +7763,7 @@ Use Axum 0.8 path syntax: `{id}` for parameters and `{*path}` for wildcards. Nev
 Structure the file from top to bottom:
 
 1. `pub fn slab() -> SlabDef` with `.name("<feature>.<action>")` and `.summary("...")`.
-2. Local `Input` and `Output` structs (owned by this file; duplicate small structs instead of extracting shared DTO modules).
+2. Local `Input` and `Output` structs: duplicate small read queries and DTOs freely across slabs instead of creating shared `models/` or `services/` abstractions, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
 3. `async fn handle(...)`:
    - Put authentication and rate-limit guards on line 1 (`ctx.auth.require_session(&jar).await?`, `require_admin`, `require_auth`, `require_write_auth`, and `ctx.rate_limit.check(&key, limit, window_secs)?` on auth or expensive routes).
    - Verify resource ownership or role permissions against `session.user_id` before reading private data or mutating rows.
@@ -7135,7 +7804,7 @@ Follow every step in order so `migrations/`, `schema.sql`, and any `.sqlx/` cach
 
 ## 1. Check existing migrations
 
-List `migrations/` and read `schema.sql` to see the next sequential number. Do not modify an already-applied migration file; create a new numbered file.
+List `migrations/` and read `schema.sql`. Do not modify an already-applied migration file; generate a new UTC-timestamped file with `slabs new migration <description>`.
 
 ## 2. Design for expand-and-contract rollbacks
 
@@ -7144,7 +7813,7 @@ List `migrations/` and read `schema.sql` to see the next sequential number. Do n
 
 ## 3. Write the migration SQL
 
-Create `migrations/<NNNN>_<description>.sql` (for example `migrations/0002_add_card_labels.sql`). Avoid colliding with the 12 framework system tables (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`).
+Run `slabs new migration <description>` to create `migrations/<YYYYMMDDHHMMSS>_<description>.sql` (UTC timestamps prevent collisions between parallel agents). Avoid colliding with the 12 framework system tables (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`).
 
 ## 4. Apply and dump `schema.sql`
 
@@ -7180,6 +7849,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - No `models/`, `controllers/`, `repositories/`, `services/`, or central `routes.rs` directories were added.
 - `src/lib.rs` was not edited to register routes or jobs, and `test_app()` is gated behind `#[cfg(test)]`.
 - Helper files inside `slabs/` or `jobs/` start with `_`.
+- Duplicate small read queries and DTOs freely across slabs, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
 - Every route path uses Axum 0.8 `{param}` and `{*wildcard}` syntax.
 
 ## Database and transactions
@@ -7885,11 +8555,20 @@ ENV SLABS_ENV=development
 
         let lib_rs = fs::read_to_string(app_dir.join("src/lib.rs")).unwrap();
         assert!(lib_rs.contains("#[cfg(test)]\npub async fn test_app()"));
+        assert!(lib_rs.contains(".with_schedules(collect_schedules())"));
+
+        let gitignore = fs::read_to_string(app_dir.join(".gitignore")).unwrap();
+        assert!(gitignore.contains("assets/styles/app.css"));
 
         let dockerfile = fs::read_to_string(app_dir.join("Dockerfile")).unwrap();
         assert!(dockerfile.contains("lukemathwalker/cargo-chef:latest-rust-1-slim"));
         assert!(dockerfile.contains("cargo build --release --locked"));
         assert!(dockerfile.contains("LITESTREAM_VERSION=v0.3.13"));
+        assert!(dockerfile.contains("ARG TAILWIND_VERSION=v4.1.4"));
+        assert!(dockerfile.contains("tailwindcss-linux-${TW_ARCH}"));
+        assert!(dockerfile.contains(
+            "/usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify"
+        ));
         assert!(dockerfile.contains("ENV SLABS_ENV=production"));
         assert!(dockerfile.contains("ENV SLABS_COOKIE_SECURE=true"));
         assert!(dockerfile.contains("ENV SLABS_TRUST_PROXY=true"));
@@ -7926,11 +8605,17 @@ ENV SLABS_ENV=development
         let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(ci.contains("permissions:\n  contents: read"));
 
-        assert!(app_dir.join(".claude/skills/add-slab/SKILL.md").exists());
+        let add_slab_skill =
+            fs::read_to_string(app_dir.join(".claude/skills/add-slab/SKILL.md")).unwrap();
+        assert!(add_slab_skill.contains("slabs/<feature>/_helpers.rs"));
+        assert!(add_slab_skill.contains("security invariants"));
         assert!(app_dir
             .join(".claude/skills/add-migration/SKILL.md")
             .exists());
-        assert!(app_dir.join(".claude/skills/review-slab/SKILL.md").exists());
+        let review_slab_skill =
+            fs::read_to_string(app_dir.join(".claude/skills/review-slab/SKILL.md")).unwrap();
+        assert!(review_slab_skill.contains("slabs/<feature>/_helpers.rs"));
+        assert!(review_slab_skill.contains("security invariants"));
         assert!(app_dir.join(".claude/skills/deploy-app/SKILL.md").exists());
         assert!(app_dir
             .join(".claude/skills/fix-incident/SKILL.md")
@@ -8804,5 +9489,500 @@ mod tests {}
 
         let _ = fs::remove_dir_all(&sandbox_dir_2);
         let _ = fs::remove_dir_all(&app_dir);
+    }
+
+    #[test]
+    fn scaffolds_timestamped_migrations_with_unique_utc_prefixes() {
+        assert_eq!(format_utc_timestamp_secs(0), "19700101000000");
+        assert_eq!(format_utc_timestamp_secs(1_709_251_199), "20240229235959");
+        assert_eq!(format_utc_timestamp_secs(1_709_251_200), "20240301000000");
+
+        let parsed = Cli::try_parse_from(["slabs", "new", "migration", "add-card-labels"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::New {
+                kind: NewKind::Migration { ref name }
+            } if name == "add-card-labels"
+        ));
+
+        let tmp = temp_test_dir("timestamped_migrations");
+        let first = scaffold_migration(&tmp, "Add Card Labels").unwrap();
+        let second = scaffold_migration(&tmp, "add_card_labels").unwrap();
+        let third = scaffold_migration(&tmp, "add-board-tags").unwrap();
+
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+
+        let name1 = first.file_name().unwrap().to_str().unwrap();
+        let name2 = second.file_name().unwrap().to_str().unwrap();
+        let name3 = third.file_name().unwrap().to_str().unwrap();
+
+        for (fname, expected_suffix) in [
+            (name1, "_add_card_labels.sql"),
+            (name2, "_add_card_labels.sql"),
+            (name3, "_add_board_tags.sql"),
+        ] {
+            assert!(
+                fname.ends_with(expected_suffix),
+                "unexpected migration filename: {fname}"
+            );
+            let prefix = &fname[..fname.len() - expected_suffix.len()];
+            assert_eq!(prefix.len(), 14, "expected 14-digit UTC prefix: {fname}");
+            assert!(
+                prefix.bytes().all(|b| b.is_ascii_digit()),
+                "prefix must be all digits: {fname}"
+            );
+        }
+
+        // Rapid back-to-back calls must produce strictly increasing 14-digit timestamps
+        assert!(name1[..14] < name2[..14]);
+        assert!(name2[..14] < name3[..14]);
+
+        // Deterministic +1s bump check against an existing prefix
+        let migrations_dir = tmp.join("migrations");
+        let existing_ts = format_utc_timestamp_secs(1_709_251_199);
+        fs::write(migrations_dir.join(format!("{existing_ts}_seed.sql")), "").unwrap();
+        let next_ts = next_unique_migration_timestamp(&migrations_dir, 1_709_251_199).unwrap();
+        assert_eq!(next_ts, "20240301000000");
+
+        assert!(scaffold_migration(&tmp, "../evil").is_err());
+        assert!(scaffold_migration(&tmp, "   ").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_untested_selected_slabs_catches_untested_and_passes_tested_slabs() {
+        let tmp = temp_test_dir("untested_slabs");
+        fs::create_dir_all(tmp.join("slabs/cards")).unwrap();
+
+        let no_cfg = tmp.join("slabs/cards/no_tests.rs");
+        fs::write(
+            &no_cfg,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/api/cards", handle) }
+async fn handle() {}
+"#,
+        )
+        .unwrap();
+
+        let empty_cfg = tmp.join("slabs/cards/empty_mod.rs");
+        fs::write(
+            &empty_cfg,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/api/cards/empty", handle) }
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    // #[tokio::test]
+    // async fn commented_out() {}
+}
+"#,
+        )
+        .unwrap();
+
+        let tokio_tested = tmp.join("slabs/cards/tokio_tested.rs");
+        fs::write(
+            &tokio_tested,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/api/cards/ok", handle) }
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn works() {}
+}
+"#,
+        )
+        .unwrap();
+
+        let sync_tested = tmp.join("slabs/cards/sync_tested.rs");
+        fs::write(
+            &sync_tested,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/api/cards/sync", handle) }
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works_sync() {}
+}
+"#,
+        )
+        .unwrap();
+
+        let make_selected = |action: &str, file: PathBuf| SelectedSlab {
+            feature: "cards".to_string(),
+            action: action.to_string(),
+            file,
+            crate_dir: tmp.clone(),
+        };
+
+        let untested = find_untested_selected_slabs(&[
+            make_selected("no_tests", no_cfg.clone()),
+            make_selected("empty_mod", empty_cfg.clone()),
+            make_selected("tokio_tested", tokio_tested),
+            make_selected("sync_tested", sync_tested),
+        ])
+        .unwrap();
+
+        assert_eq!(untested, vec![no_cfg, empty_cfg]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn formats_compact_and_verbose_security_reports_and_parses_verbose_flag() {
+        let short_v = Cli::try_parse_from(["slabs", "check", "-v"]).unwrap();
+        assert!(matches!(
+            short_v.command,
+            Commands::Check { verbose: true, .. }
+        ));
+        let long_v = Cli::try_parse_from(["slabs", "check", "--verbose"]).unwrap();
+        assert!(matches!(
+            long_v.command,
+            Commands::Check { verbose: true, .. }
+        ));
+
+        let mut report = SecurityReport {
+            files_scanned: 7,
+            findings: vec![
+                SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "panic-hazard",
+                    file: PathBuf::from("slabs/a/err1.rs"),
+                    line: 10,
+                    message: "avoid unwrap".to_string(),
+                },
+                SecurityFinding {
+                    severity: Severity::Warning,
+                    rule: "missing-test",
+                    file: PathBuf::from("slabs/a/w1.rs"),
+                    line: 1,
+                    message: "missing test".to_string(),
+                },
+                SecurityFinding {
+                    severity: Severity::Warning,
+                    rule: "missing-test",
+                    file: PathBuf::from("slabs/a/w2.rs"),
+                    line: 1,
+                    message: "missing test".to_string(),
+                },
+            ],
+        };
+        for idx in 1..=5 {
+            report.findings.push(SecurityFinding {
+                severity: Severity::Warning,
+                rule: "possible-idor",
+                file: PathBuf::from(format!("slabs/cards/c{idx}.rs")),
+                line: idx * 10,
+                message: "possible idor".to_string(),
+            });
+        }
+
+        let compact = format_security_report(&report, false);
+        // Errors are always printed in full
+        assert!(compact.contains("  [ERR  ] (panic-hazard) slabs/a/err1.rs:10: avoid unwrap"));
+        // <= 3 warnings per rule are printed individually
+        assert!(compact.contains("  [WARN ] (missing-test) slabs/a/w1.rs:1: missing test"));
+        assert!(compact.contains("  [WARN ] (missing-test) slabs/a/w2.rs:1: missing test"));
+        // > 3 warnings per rule are grouped into ONE compact line
+        assert!(compact.contains(
+            "  [WARN ] (possible-idor) 5 finding(s) (e.g. slabs/cards/c1.rs:10, slabs/cards/c2.rs:20, slabs/cards/c3.rs:30; pass --verbose to list all)"
+        ));
+        assert!(!compact.contains("slabs/cards/c4.rs:40"));
+        assert!(!compact.contains("slabs/cards/c5.rs:50"));
+
+        let verbose = format_security_report(&report, true);
+        assert!(verbose.contains("  [ERR  ] (panic-hazard) slabs/a/err1.rs:10: avoid unwrap"));
+        assert!(verbose.contains("  [WARN ] (possible-idor) slabs/cards/c4.rs:40: possible idor"));
+        assert!(verbose.contains("  [WARN ] (possible-idor) slabs/cards/c5.rs:50: possible idor"));
+        assert!(!verbose.contains("pass --verbose to list all"));
+    }
+
+    #[tokio::test]
+    async fn sql_placeholder_vs_bind_check_catches_mismatches_and_avoids_false_positives() {
+        assert_eq!(
+            count_sql_placeholders("SELECT * FROM items WHERE id = ? AND title = '?'"),
+            Some(1)
+        );
+        assert_eq!(
+            count_sql_placeholders(
+                "SELECT 'it''s ?' AS label, \"col?\" FROM items WHERE id = ? -- ?\n/* ? */"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            count_sql_placeholders(
+                "SELECT * FROM items WHERE id = ?1 OR parent_id = ?1 OR title = ?2"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            count_sql_placeholders("SELECT * FROM items WHERE id = ?1 AND title = ?"),
+            None
+        );
+        assert_eq!(
+            count_sql_placeholders("SELECT * FROM items WHERE id = :id"),
+            None
+        );
+        assert_eq!(
+            count_sql_placeholders("SELECT * FROM items WHERE id = @id"),
+            None
+        );
+        assert_eq!(
+            count_sql_placeholders("SELECT * FROM items WHERE id = $1"),
+            None
+        );
+
+        let tmp = temp_test_dir("sql_bind_mismatch");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/items")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"bind_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            "CREATE TABLE items (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);\n",
+        )
+        .unwrap();
+
+        let ok_file = tmp.join("slabs/items/ok.rs");
+        fs::write(
+            &ok_file,
+            r#"
+async fn handle(ctx: AppCtx, id: String, title: String, filter: bool) {
+    let _ = sqlx::query("SELECT id FROM items WHERE id = ? AND title = '?'")
+        .bind(&id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+
+    let _ = sqlx::query_as::<_, (String,)>("SELECT id FROM items WHERE id = ? AND title = ?")
+        .bind(&id)
+        .bind(&title)
+        .fetch_one(ctx.db.reader())
+        .await;
+
+    // Variable-held query with conditional .bind() must be skipped (0 false positives)
+    let mut q = sqlx::query("SELECT id FROM items WHERE id = ? AND title = ?").bind(&id);
+    if filter {
+        q = q.bind(&title);
+    }
+    let _ = q.fetch_all(ctx.db.reader()).await;
+
+    // Explicit opt-out suppresses bind mismatch
+    // slabs:allow-sql: custom bind wrapper
+    let _ = sqlx::query("SELECT id FROM items WHERE id = ? AND title = ?")
+        .bind(&id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+}
+"#,
+        )
+        .unwrap();
+
+        let ok_report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&ok_file))
+            .await
+            .unwrap();
+        assert!(
+            ok_report.findings.is_empty(),
+            "valid / variable-held / opted-out queries must pass: {:?}",
+            ok_report.findings
+        );
+
+        let bad_file = tmp.join("slabs/items/bad.rs");
+        fs::write(
+            &bad_file,
+            r#"
+async fn handle(ctx: AppCtx, id: String, title: String) {
+    let _ = sqlx::query("SELECT id FROM items WHERE id = ? AND title = ?")
+        .bind(&id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+
+    let _ = sqlx::query("DELETE FROM items WHERE id = ?")
+        .bind(&id)
+        .bind(&title)
+        .execute(ctx.db.writer())
+        .await;
+}
+"#,
+        )
+        .unwrap();
+
+        let bad_report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&bad_file))
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_report.findings.len(),
+            2,
+            "expected 2 bind-count mismatch errors: {:?}",
+            bad_report.findings
+        );
+        assert!(
+            bad_report.findings[0].error.contains(
+                "SQL query has 2 placeholder(s) (`?`) but 1 chained `.bind(...)` call(s)"
+            ),
+            "unexpected error 0: {}",
+            bad_report.findings[0].error
+        );
+        assert!(
+            bad_report.findings[1].error.contains(
+                "SQL query has 1 placeholder(s) (`?`) but 2 chained `.bind(...)` call(s)"
+            ),
+            "unexpected error 1: {}",
+            bad_report.findings[1].error
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn possible_idor_heuristic_flags_unscoped_and_ignores_scoped_admin_or_annotated() {
+        let tmp = temp_test_dir("idor_heuristic");
+        fs::create_dir_all(tmp.join("slabs/cards")).unwrap();
+
+        let unscoped = tmp.join("slabs/cards/show_card.rs");
+        fs::write(
+            &unscoped,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/cards/{id}", handle)
+}
+async fn handle(ctx: AppCtx, jar: CookieJar, id: String) {
+    let _session = ctx.auth.require_session(&jar).await;
+    let _ = sqlx::query("SELECT * FROM cards WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+
+        let mut report = SecurityReport::default();
+        scan_rust_file(&unscoped, FileArea::Slabs, None, &mut report).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Warning && f.rule == "possible-idor"),
+            "expected possible-idor warning: {:?}",
+            report.findings
+        );
+
+        // Scoped by account_id
+        let scoped = tmp.join("slabs/cards/show_scoped.rs");
+        fs::write(
+            &scoped,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/cards/{id}", handle)
+}
+async fn handle(ctx: AppCtx, jar: CookieJar, id: String) {
+    let session = ctx.auth.require_session(&jar).await;
+    let _ = sqlx::query("SELECT * FROM cards WHERE id = ? AND account_id = ?")
+        .bind(&id)
+        .bind(&session.user_id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut scoped_report = SecurityReport::default();
+        scan_rust_file(&scoped, FileArea::Slabs, None, &mut scoped_report).unwrap();
+        assert!(
+            !scoped_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "possible-idor"),
+            "scoped query must not trigger possible-idor: {:?}",
+            scoped_report.findings
+        );
+
+        // Admin route
+        let admin = tmp.join("slabs/cards/admin_show.rs");
+        fs::write(
+            &admin,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/cards/{id}", handle)
+}
+async fn handle(ctx: AppCtx, jar: CookieJar, id: String) {
+    let _admin = ctx.auth.require_admin(&jar).await;
+    let _ = sqlx::query("SELECT * FROM cards WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut admin_report = SecurityReport::default();
+        scan_rust_file(&admin, FileArea::Slabs, None, &mut admin_report).unwrap();
+        assert!(
+            !admin_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "possible-idor"),
+            "require_admin route must not trigger possible-idor: {:?}",
+            admin_report.findings
+        );
+
+        // Suppressed with // slabs:allow-unscoped:
+        let annotated = tmp.join("slabs/cards/public_show.rs");
+        fs::write(
+            &annotated,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/cards/{id}", handle)
+}
+async fn handle(ctx: AppCtx, jar: CookieJar, id: String) {
+    let _session = ctx.auth.require_session(&jar).await;
+    // slabs:allow-unscoped: public card lookup
+    let _ = sqlx::query("SELECT * FROM cards WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(ctx.db.reader())
+        .await;
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut annotated_report = SecurityReport::default();
+        scan_rust_file(&annotated, FileArea::Slabs, None, &mut annotated_report).unwrap();
+        assert!(
+            !annotated_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "possible-idor"),
+            "annotated slab must not trigger possible-idor: {:?}",
+            annotated_report.findings
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
