@@ -32,4 +32,4 @@ Everything else, including small read queries, query projections, form DTOs, and
 
 - You write explicit SQL and local `FromRow` structs instead of calling `User::find(id)`. In return, every query is visible, tunable, and verified by co-located tests.
 - Because `cargo fmt` skips files included from `OUT_DIR`, teams and CI pipelines must run `slabs fmt` (or `slabs check`) alongside `cargo fmt`.
-- Because slabs query tables directly, update `schema.sql` with `slabs db dump-schema` after every migration so every contributor reads accurate column names.
+- Because slabs query tables directly, `slabs db migrate` refreshes `schema.sql` automatically in development and `slabs check` fails if `schema.sql` drifts out of sync with `migrations/`.

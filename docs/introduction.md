@@ -1,7 +1,7 @@
 <div class="slabs-hero">
   <img src="assets/slabs-logo.svg" alt="Slabs" height="54" class="slabs-hero-wordmark" />
   <div class="slabs-badges">
-    <span class="slabs-badge slabs-badge-accent">v0.7.0</span>
+    <span class="slabs-badge slabs-badge-accent">v0.7.1</span>
     <span class="slabs-badge slabs-badge-blue">slabs-framework</span>
     <span class="slabs-badge">MIT License</span>
     <span class="slabs-badge">Rust 1.85+</span>

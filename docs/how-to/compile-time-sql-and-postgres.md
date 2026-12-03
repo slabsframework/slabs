@@ -36,7 +36,7 @@ slabs new migration add_card_labels
 # Creates migrations/<YYYYMMDDHHMMSS>_add_card_labels.sql (bumps +1s on collision)
 ```
 
-After running `slabs db migrate`, refresh `schema.sql` with `slabs db dump-schema`. `Db::dump_schema_sql()` writes clean domain-only DDL: it strips SQLite FTS5 internal shadow tables (`*_config`, `*_content`, `*_data`, `*_docsize`, `*_idx`) and omits `slabs_*` system tables and `idx_slabs_*` indexes, appending a concise 2-line footer listing the managed system tables so agents read only application schema. Call `Db::dump_full_schema_sql()` in Rust when you need the full DDL including `slabs_*` system tables.
+`slabs db migrate` automatically refreshes `schema.sql` after applying local migrations (pass `--no-dump` or set `SLABS_ENV=production` to skip). You can also run `slabs db dump-schema` standalone with no database file: when `--database-url` is omitted, it migrates an ephemeral `sqlite::memory:` database from `migrations/` and writes deterministic domain-only DDL via `Db::dump_schema_sql()` (stripping SQLite FTS5 internal shadow tables and summarizing `slabs_*` system tables in a 2-line footer). `slabs check` verifies `schema.sql` against `migrations/` on every run and fails with `[SCHEMA]` if it has drifted. Call `Db::dump_full_schema_sql()` in Rust when you need the full DDL including `slabs_*` system tables.
 
 ## Enable compile-time SQL checks with `slabs db prepare`
 

@@ -59,7 +59,6 @@ Apply the migration to a local SQLite database and write the clean domain-only s
 
 ```bash
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db migrate
-DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db dump-schema
 ```
 
 Open `schema.sql`. It contains your `notes` table and indexes plus a concise 2-line footer listing the twelve managed `slabs_*` system tables (FTS5 shadow tables and `slabs_*` DDL are stripped automatically by `Db::dump_schema_sql()`). Read `schema.sql` before writing any new SQL query.
