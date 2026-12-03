@@ -8,7 +8,7 @@
     <span class="slabs-badge">Zero Node</span>
   </div>
   <p class="slabs-hero-lead">Everything you need to build and ship web apps in Rust.</p>
-  <p>Every HTTP endpoint in Slabs is one self-contained file with raw SQL, explicit transactions, and compile-time discovery. Humans and parallel AI agents can ship twenty endpoints at once with zero merge conflicts.</p>
+  <p>Slabs is a full-stack Rust web framework where every route lives in one self-contained file, from auth guards and raw SQL transactions to server-rendered HTML, JSON APIs, or Markdown. With compile-time discovery, humans and parallel AI agents can ship twenty endpoints at once with zero merge conflicts.</p>
   <div class="slabs-actions">
     <a class="slabs-btn slabs-btn-primary" href="tutorials/first-slabs-app.html">Build your first app</a>
     <a class="slabs-btn" href="explanation/doctrine.html">Read the doctrine</a>
