@@ -42,9 +42,9 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs incidents resolve <id>` | `--sha <git_sha>`, `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Mark an incident `resolved` via `POST /_slabs/incidents/{id}/resolve` with an optional deployed commit SHA. |
 | `slabs incidents perf` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Print per-route `p50`/`p95`/`p99` latency percentiles, job queue stats, and active incident count from `GET /_slabs/metrics`. |
 
-## Harness engineering CLI contracts
+## Local verification CLI contracts
 
-The zero-dependency Harness Engineering tools operate directly on the local repository without external services:
+The local verification commands operate directly on the repository without external services:
 
 - `slabs check` (including `--changed [--base <ref>]` and `--slab <feature>/<action>`) runs automatic offline `[sql]` validation whenever `migrations/` or `schema.sql` exists, preparing every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query in `slabs/` and `jobs/` via `Db::validate_sql` against an ephemeral in-memory SQLite database and failing on definite `?` placeholder vs chained `.bind(...)` count mismatches. Add `// slabs:allow-sql: <reason>` on the same line or directly above a query to opt out.
 - `slabs check` flags authenticated non-admin slabs with `{param}` paths that query domain tables without visible ownership or tenant scoping (`possible-idor` warning; add `// slabs:allow-unscoped: <reason>` to opt out). Warning rules with more than 3 findings collapse into one summary line by default; pass `--verbose` or `-v` to print every warning while errors always print in full.
