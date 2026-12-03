@@ -4,7 +4,7 @@
 
 # Getting Started
 
-- [Build your first app](getting-started/first-app.md)
+- [Anatomy of a Slabs application](getting-started/anatomy.md)
 - [Configuration](getting-started/configuration.md)
 - [Agentic development](getting-started/agent-skills.md)
 - [Development and CI](getting-started/development.md)

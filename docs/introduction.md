@@ -27,7 +27,7 @@ slabs dev
 
 ## Navigating the documentation
 
-- **Getting Started:** [Build your first app](getting-started/first-app.md), [Configuration](getting-started/configuration.md), [Agentic development](getting-started/agent-skills.md), [Development and CI](getting-started/development.md), and [Deployment](getting-started/deployment.md).
+- **Getting Started:** [Anatomy of a Slabs application](getting-started/anatomy.md), [Configuration](getting-started/configuration.md), [Agentic development](getting-started/agent-skills.md), [Development and CI](getting-started/development.md), and [Deployment](getting-started/deployment.md).
 - **Architectural Principles:** [The eight principles](architecture/principles.md), [Directory structure](architecture/directory-structure.md), and [Request lifecycle](architecture/request-lifecycle.md).
 - **The Basics:** [Routing and slabs](basics/routing-and-slabs.md), [Server HTML and frontend](basics/html-and-frontend.md), and [Real-time SSE and WebSockets](basics/realtime.md).
 - **Digging Deeper:** [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md) and [Incidents and performance](digging-deeper/incidents-and-performance.md).

@@ -53,7 +53,7 @@ emit_section() {
 
 emit_section "Getting Started" \
     "introduction.md" \
-    "getting-started/first-app.md" \
+    "getting-started/anatomy.md" \
     "getting-started/configuration.md" \
     "getting-started/agent-skills.md" \
     "getting-started/development.md" \
@@ -74,8 +74,8 @@ emit_section "Digging Deeper" \
     "digging-deeper/incidents-and-performance.md"
 
 emit_section "Database" \
-    "database/sqlite-wal.md" \
-    "database/sql-and-migrations.md"
+    "database/sql-and-migrations.md" \
+    "database/sqlite-wal.md"
 
 emit_section "Security" \
     "security/authentication.md"

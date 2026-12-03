@@ -12,6 +12,7 @@ create-missing = false
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "coal"
+hash-files = false
 additional-css = ["theme/custom.css"]
 additional-js = ["theme/theme-switcher.js"]
 git-repository-url = "https://github.com/sogamoso/slabs-docs"
@@ -27,12 +28,13 @@ use-boolean-and = true
 runnable = false
 
 [output.html.redirect]
+"/getting-started/first-app.html" = "anatomy.html"
 "/getting-started/principles.html" = "../architecture/principles.html"
 "/getting-started/directory-structure.html" = "../architecture/directory-structure.html"
 "/database/transactions-and-jobs.html" = "../digging-deeper/transactions-and-jobs.html"
 "/operations/agent-skills.html" = "../getting-started/agent-skills.html"
 "/operations/incidents-and-performance.html" = "../digging-deeper/incidents-and-performance.html"
-"/tutorials/first-slabs-app.html" = "../getting-started/first-app.html"
+"/tutorials/first-slabs-app.html" = "../tutorials/create-a-store.html"
 "/tutorials/realtime-htmx-sse.html" = "../basics/realtime.html"
 "/explanation/doctrine.html" = "../architecture/principles.html"
 "/explanation/principles.html" = "../architecture/principles.html"
