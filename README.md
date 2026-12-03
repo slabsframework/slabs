@@ -6,7 +6,7 @@
 
 # Documentation
 
-Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework, version `v0.8.0`, built with [mdBook](https://rust-lang.github.io/mdBook/) and deployed to GitHub Pages.
+Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework, version `v0.9.0`, built with [mdBook](https://rust-lang.github.io/mdBook/) and deployed to GitHub Pages.
 
 - Documentation site lives at [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/).
 - Project homepage lives at [sogamoso.github.io/slabs-website](https://sogamoso.github.io/slabs-website/).
@@ -49,7 +49,7 @@ Pages in `docs/` are grouped into six topic sections:
 - `/llms.txt` lists every documentation page with its raw Markdown URL.
 - `/llms-full.txt` concatenates the full documentation into one file.
 - `/raw/<section>/<slug>.md` contains the raw Markdown source for every page.
-- `/versions.json` and `/<version>/` serve archived snapshots (`v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.0`), while `/` serves the latest release.
+- `/versions.json` and `/<version>/` serve archived snapshots (`v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.0`), `/main/` reflects the `main` branch, and `/` serves the latest release.
 
 ## Deployment and contributing
 

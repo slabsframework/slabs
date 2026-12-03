@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.8.0`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.9.0`.
 
 ## CLI global options
 
@@ -27,8 +27,8 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs new migration <name>` | None | Create a UTC-timestamped SQL migration `migrations/<YYYYMMDDHHMMSS>_<slug>.sql` (bumping by +1s on collision) without editing any existing file so parallel agents never collide on sequential numbers. |
 | `slabs fmt` | `--check` | Run `cargo fmt` on the crate and `rustfmt --edition 2021` on every `.rs` file in `slabs/` and `jobs/`. With `--check`, exits non-zero if any file needs formatting. |
 | `slabs check` | `--workspace`, `--no-docs`, `--changed`, `--base <ref>`, `--slab <feature>/<action>`, `--explain`, `--strict-explain`, `--verbose` / `-v` | Run the full CI suite (formatting, `[security]` static analyzer including `possible-idor`, automatic offline `[sql]` syntax, schema, and `?`/`.bind(...)` count validation when `migrations/` or `schema.sql` exists, optional `--explain` / `--strict-explain`, Clippy `-D warnings`, Rustdoc `-D warnings`, doctests, and `cargo nextest` or `cargo test`). Warning rules with more than 3 findings collapse into one summary line unless `--verbose` / `-v` is passed; all errors print in full. `--changed [--base <ref>]` and `--slab <feature>/<action>` run targeted formatting, `[security]`, `[sql]`, optional `[explain]`, reject any targeted slab lacking a co-located `#[cfg(test)]` test, and invoke `cargo nextest run --no-tests=fail`. `[sql]` prepares every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query via `Db::validate_sql` and checks `?` placeholder vs chained `.bind(...)` counts (`// slabs:allow-sql: <reason>` opts out). `--explain` and `--strict-explain` run SQLite `EXPLAIN QUERY PLAN` on static read queries (`// slabs:allow-scan: <reason>` opts out). |
-| `slabs manifest` | `--json`, `--write <path>`, `--diff <snapshot_or_git_ref>` | Emit a deterministic route, auth guard, SQL table, job, and test contract summary for `--app-dir`. `--write <path>` saves a snapshot file. `--diff <snapshot_or_git_ref>` compares against a snapshot or git ref and flags removed routes and `[SECURITY]` auth guard downgrades. |
-| `slabs doctor` | None | Check the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, and the `[security]` static scan summary. |
+| `slabs manifest` | `--json`, `--write <path>`, `--diff <snapshot_or_git_ref>`, `--fail-on-auth-downgrade` | Emit a deterministic route, auth guard, SQL table, job, and test contract summary for `--app-dir`. `--write <path>` saves a snapshot file. `--diff <snapshot_or_git_ref>` compares against a snapshot or git ref and flags removed routes and `[SECURITY]` auth guard downgrades. Pass `--fail-on-auth-downgrade` with `--diff` to exit non-zero on any auth downgrade or newly enabled `skip_csrf`. |
+| `slabs doctor` | None | Check the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, unknown `SLABS_*` env vars, `AGENTS.md` offline-docs discovery, and the `[security]` static scan summary. |
 | `slabs deploy init` | `--target <kamal\|fly\|vps>`, `--app <name>`, `--force` | Generate single-writer SQLite and Litestream deployment templates (`config/deploy.yml` for Kamal 2 with `boot.limit: 1` and `kamal-proxy` buffering, `fly.toml` for Fly.io with `strategy = "immediate"`, or `deploy/Caddyfile` plus a hardened `systemd` unit for a bare Linux VPS). |
 | `slabs docs path` | None | Print the path to the offline Markdown documentation directory bundled inside the `slabs-framework` version pinned in `Cargo.lock`. |
 | `slabs docs list` | None | List all bundled offline Markdown documentation topics for the installed `slabs-framework` version. |
@@ -50,11 +50,36 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 The local verification commands operate directly on the repository without external services:
 
 - `slabs check` (including `--changed [--base <ref>]` and `--slab <feature>/<action>`) runs automatic offline `[sql]` validation whenever `migrations/` or `schema.sql` exists, preparing every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query in `slabs/` and `jobs/` via `Db::validate_sql` against an ephemeral in-memory SQLite database and failing on definite `?` placeholder vs chained `.bind(...)` count mismatches. Add `// slabs:allow-sql: <reason>` on the same line or directly above a query to opt out.
-- `slabs check` flags authenticated non-admin slabs with `{param}` paths that query domain tables without visible ownership or tenant scoping (`possible-idor` warning; add `// slabs:allow-unscoped: <reason>` to opt out). Warning rules with more than 3 findings collapse into one summary line by default; pass `--verbose` or `-v` to print every warning while errors always print in full.
+- `slabs check` enforces that every slab either calls an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) or declares `.public()` on `SlabDef` (`missing-auth-guard` hard error; `// slabs:allow-public: <reason>` also opts out), and flags authenticated non-admin slabs with `{param}` paths that query domain tables without visible ownership or tenant scoping (`possible-idor` warning; add `// slabs:allow-unscoped: <reason>` to opt out). Warning rules with more than 3 findings collapse into one summary line by default; pass `--verbose` or `-v` to print every warning while errors always print in full.
 - `slabs check --changed [--base <ref>]` and `slabs check --slab <feature>/<action>` limit formatting, `[security]` scanning, `[sql]` validation, optional `--explain` checks, and `cargo-nextest` execution to modified or named slab files. Targeted runs fail if any selected slab lacks a co-located `#[cfg(test)]` test and pass `--no-tests=fail` to `cargo nextest`.
 - `slabs check --explain` (warning mode) and `slabs check --strict-explain` (non-zero exit on violation) boot an in-memory SQLite database from `migrations/` or `schema.sql`, run `EXPLAIN QUERY PLAN` on static `SELECT` and `WITH` queries extracted from `slabs/` and `jobs/`, and flag unintended full-table `SCAN`s. Add `// slabs:allow-scan: <reason>` immediately above an intentional scan to suppress the finding.
-- `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]` extracts a deterministic route, auth guard, table, job, and test manifest. `--diff` flags removed routes and marks auth guard downgrades with `[SECURITY]`.
+- `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>] [--fail-on-auth-downgrade]` extracts a deterministic route, auth guard, table, job, and test manifest. `--diff` flags removed routes and marks auth guard downgrades with `[SECURITY]`, and `--fail-on-auth-downgrade` exits non-zero when any `[SECURITY]` downgrade appears.
 - `slabs dev --ephemeral` binds `127.0.0.1:0` against a throwaway SQLite database seeded from `seeds.sql`, prints `SLABS_EPHEMERAL_URL=http://127.0.0.1:<port>` to stdout, and removes temporary files on exit.
+
+## Configure app policy in Rust vs. environment variables
+
+Slabs splits configuration into two buckets without adding YAML or TOML config files:
+
+1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+2. **Application policy lives in typed Rust in `src/main.rs`** using `AppConfig::with_*` builders on top of `AppConfig::from_env(...)` (while still letting operators override individual values with env vars during incidents):
+
+```rust
+let config = slabs::AppConfig::from_env("campfire")
+    .with_job_concurrency(8)
+    .with_job_retention_days(14)
+    .with_max_body_bytes(8 * 1024 * 1024)
+    .with_slow_request_ms(300)
+    .with_trust_proxy(true);
+```
+
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, and `with_webhooks_allow_local`.
+
+### Unknown `SLABS_*` environment variable detection
+
+`AppConfig::from_env` checks every `SLABS_*` variable in the process environment against `AppConfig::KNOWN_SLABS_ENV_VARS` to catch misspelled variables (such as `SLABS_TRUST_PROXIES=true` or `SLABS_MAX_BODY_SIZE`):
+
+- In `development` and `test`, unknown `SLABS_*` variables log a warning via `tracing::warn!` and show `[WARN]` in `slabs doctor`.
+- In `staging` and `production`, `AppConfig::validate()` fails closed at boot and `slabs doctor` exits with `[FAIL]`.
 
 ## Runtime environment variables
 

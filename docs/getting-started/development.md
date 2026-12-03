@@ -4,7 +4,7 @@ Run formatting, static security scanning, offline SQL schema validation, Clippy,
 
 ## Run the `slabs check` gate
 
-In `v0.7.0`, `slabs check` runs the complete verification pipeline in one command:
+In `v0.9.0`, `slabs check` runs the complete verification pipeline in one command:
 
 ```bash
 slabs check
@@ -34,6 +34,7 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 - `unsafe` blocks or missing `unsafe_code = "forbid"` in `Cargo.toml`.
 - Hardcoded secrets or default keys in source files.
 - `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` (outside `#[cfg(test)]`).
+- Slab files under `slabs/` that neither call an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) nor explicitly opt out with `.public()` (`missing-auth-guard` hard error; `// slabs:allow-public: <reason>` also opts out).
 - Slab files under `slabs/` that have no co-located `#[cfg(test)]` module.
 - `possible-idor` warnings on authenticated non-admin slabs (`require_session` or `require_auth`, without `require_admin`) whose route contains a `{param}` path parameter and queries a domain table without visible ownership or tenant scoping (such as `user_id`, `account_id`, `owner_id`, or `memberships`). Verify access control, or add `// slabs:allow-unscoped: <reason>` to opt out for intentionally public or workspace-wide lookups.
 
@@ -105,9 +106,11 @@ slabs manifest --write slabs-manifest.json
 # Diff the current app contract against a saved snapshot or git ref
 slabs manifest --diff slabs-manifest.json
 slabs manifest --diff origin/main
+# Fail CI if any route weakens its auth guard or newly enables skip_csrf
+slabs manifest --diff origin/main --fail-on-auth-downgrade
 ```
 
-In pull requests and CI, `slabs manifest --diff <snapshot_or_git_ref>` flags removed routes and marks authentication guard downgrades (for example changing `require_admin` to `require_session`, or dropping a guard altogether) with `[SECURITY]` so reviewers catch breaking API changes and auth regressions before merge.
+In pull requests and CI, `slabs manifest --diff <snapshot_or_git_ref>` flags removed routes and marks authentication guard downgrades (for example changing `require_admin` to `require_session`, or dropping a guard altogether) with `[SECURITY]` so reviewers catch breaking API changes and auth regressions before merge. Pass `--fail-on-auth-downgrade` to fail the command automatically whenever any `[SECURITY]` downgrade is present.
 
 ## Verify full-stack flows in parallel with `slabs dev --ephemeral`
 
@@ -127,7 +130,7 @@ Before deploying or opening a pull request, run `slabs doctor`:
 slabs doctor
 ```
 
-`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, and prints a summary of the `[security]` static scan.
+`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, and prints a summary of the `[security]` static scan.
 
 ## Format both `src/` and auto-discovered `slabs/` and `jobs/`
 

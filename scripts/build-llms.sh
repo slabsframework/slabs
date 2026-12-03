@@ -22,7 +22,7 @@ LLMS_FULL="$BOOK_DIR/llms-full.txt"
 cat <<EOF > "$LLMS_TXT"
 # Slabs Documentation
 
-> MIT-licensed, batteries-included Rust web framework (v0.8.0) built for parallel AI agents and humans.
+> MIT-licensed, batteries-included Rust web framework (v0.9.0) built for parallel AI agents and humans.
 
 - Site: $BASE_URL/
 - Homepage: https://sogamoso.github.io/slabs-website/
