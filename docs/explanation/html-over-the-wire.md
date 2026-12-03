@@ -34,4 +34,7 @@ Direct URLs, browser back/forward buttons, and search engine crawlers work clean
 
 ## Serving AI agents alongside browsers
 
-Because routes return typed responses from self-contained slabs, exposing plain Markdown (`/raw/{section}/{slug}`) or `/llms.txt` alongside HTML pages takes a small sibling slab reading the same SQLite tables with zero client-side JavaScript overhead.
+Choose the representation that matches the application type rather than duplicating routes under parallel `/raw/...` URLs:
+
+- **Public content and documentation sites:** Serve `/llms.txt` as an index and use HTTP content negotiation on the same URL. When a client sends `Accept: text/markdown`, return `Content-Type: text/markdown; charset=utf-8` with `Vary: Accept` from the same slab so visibility checks and URLs never drift.
+- **Authenticated interactive applications:** Expose typed JSON REST slabs authenticated with scoped Bearer tokens (`ctx.auth.require_auth` / `require_write_auth`) alongside an OpenAPI 3.1 contract (`/_slabs/openapi.json`) instead of asking agents to scrape HTML or Markdown.
