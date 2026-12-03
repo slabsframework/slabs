@@ -13,14 +13,23 @@ description = "HTTP router, AppCtx, SlabDef, JobDef, ScheduleDef, background job
 
 [dependencies]
 axum.workspace = true
+axum-extra.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
 http.workspace = true
+maud.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 slabs-assets.workspace = true
 slabs-auth.workspace = true
 slabs-cache.workspace = true
 slabs-core.workspace = true
 slabs-db.workspace = true
+slabs-html.workspace = true
 slabs-jobs.workspace = true
 slabs-mail.workspace = true
 slabs-realtime.workspace = true
@@ -29,6 +38,11 @@ slabs-webhooks.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+sqlx.workspace = true
+tower.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

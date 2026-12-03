@@ -16,6 +16,7 @@ default = []
 images = ["dep:image"]
 
 [dependencies]
+axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true
@@ -29,9 +30,6 @@ slabs-core.workspace = true
 slabs-db.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-axum.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

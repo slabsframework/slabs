@@ -15,7 +15,9 @@
 //! - **Loaded once into memory**: [`Assets::from_dir`] recursively reads all files into an `Arc<BTreeMap<String, AssetEntry>>`. Disk changes are not visible until you build a new [`Assets`] instance.
 //! - **Missing root is safe**: passing a non-existent directory to [`Assets::from_dir`] returns an empty store.
 //! - **Normalized paths**: logical paths always use forward slashes (`/`), and [`Assets::url`] and [`Assets::get`] strip leading `/` characters.
-//! - **Dot-prefixed paths are skipped**: any file whose relative path starts with `.` (such as `.DS_Store` or files under `.git/`) is ignored.
+//! - **Dot-prefixed paths are skipped**: any file or directory whose name starts with `.` (such as `.DS_Store`, `.git/`, or `styles/.env`) is ignored before recursing.
+//! - **Symlinks are skipped**: symbolic links (both files and directories) are ignored using `symlink_metadata` so asset loading cannot escape the asset root.
+//! - **Bounded memory**: single files larger than [`MAX_ASSET_FILE_BYTES`] (10 MiB) and files that would push total loaded bytes past [`MAX_ASSETS_TOTAL_BYTES`] (128 MiB) are skipped.
 //! - **Deterministic discovery**: [`Assets::stylesheet_urls`] returns sorted URLs for `.css` files under `styles/`, and [`Assets::behavior_urls`] returns sorted URLs for `.js` files under `behaviors/` (case-insensitive extensions).
 //! - **Exact hash verification**: [`Assets::get`] returns `None` unless both `logical_path` and the 12-character `hash` match the loaded entry.
 //!
@@ -45,6 +47,12 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Maximum allowed size in bytes for a single static asset (10 MiB).
+pub const MAX_ASSET_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum allowed total size in bytes across all static assets loaded into memory (128 MiB).
+pub const MAX_ASSETS_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 
 /// Single static asset loaded into memory with its SHA-256 prefix and MIME type.
 #[derive(Debug, Clone)]
@@ -85,12 +93,26 @@ impl Assets {
 
     /// Recursively reads files under `root`, computes 12-character SHA-256 hex prefixes, and caches bytes in memory.
     ///
-    /// Skips files whose relative path starts with `.`. Returns an empty store if `root` is not a directory.
+    /// Skips symlinks, dot-prefixed files and directories (at any depth), files larger than
+    /// [`MAX_ASSET_FILE_BYTES`] (10 MiB), and files that would exceed [`MAX_ASSETS_TOTAL_BYTES`]
+    /// (128 MiB). Returns an empty store if `root` is not a directory.
     #[must_use]
     pub fn from_dir(root: &Path) -> Self {
+        Self::from_dir_with_limits(root, MAX_ASSET_FILE_BYTES, MAX_ASSETS_TOTAL_BYTES)
+    }
+
+    fn from_dir_with_limits(root: &Path, max_file_bytes: usize, max_total_bytes: usize) -> Self {
         let mut entries = BTreeMap::new();
+        let mut total_bytes = 0usize;
         if root.is_dir() {
-            collect_recursive(root, root, &mut entries);
+            collect_recursive(
+                root,
+                root,
+                &mut entries,
+                &mut total_bytes,
+                max_file_bytes,
+                max_total_bytes,
+            );
         }
         Self {
             entries: Arc::new(entries),
@@ -151,7 +173,14 @@ impl Assets {
     }
 }
 
-fn collect_recursive(root: &Path, current: &Path, out: &mut BTreeMap<String, AssetEntry>) {
+fn collect_recursive(
+    root: &Path,
+    current: &Path,
+    out: &mut BTreeMap<String, AssetEntry>,
+    total_bytes: &mut usize,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+) {
     let Ok(read_dir) = fs::read_dir(current) else {
         return;
     };
@@ -159,19 +188,54 @@ fn collect_recursive(root: &Path, current: &Path, out: &mut BTreeMap<String, Ass
     paths.sort();
 
     for path in paths {
-        if path.is_dir() {
-            collect_recursive(root, &path, out);
-        } else if path.is_file() {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_dir() {
+            collect_recursive(
+                root,
+                &path,
+                out,
+                total_bytes,
+                max_file_bytes,
+                max_total_bytes,
+            );
+        } else if file_type.is_file() {
+            let Ok(file_len) = usize::try_from(meta.len()) else {
+                continue;
+            };
+            if file_len > max_file_bytes || total_bytes.saturating_add(file_len) > max_total_bytes {
+                continue;
+            }
+
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
             let logical_path = rel.to_string_lossy().replace('\\', "/");
-            if logical_path.starts_with('.') {
+            if logical_path.split('/').any(|seg| seg.starts_with('.')) {
                 continue;
             }
             let Ok(raw) = fs::read(&path) else {
                 continue;
             };
+            if raw.len() > max_file_bytes || total_bytes.saturating_add(raw.len()) > max_total_bytes
+            {
+                continue;
+            }
+            *total_bytes += raw.len();
+
             let mut hasher = Sha256::new();
             hasher.update(&raw);
             let hash = hex::encode(hasher.finalize())[..12].to_string();
@@ -189,5 +253,87 @@ fn collect_recursive(root: &Path, current: &Path, out: &mut BTreeMap<String, Ass
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slabs_assets_test_{label}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn skips_nested_dotfiles_and_dot_directories() {
+        let dir = make_temp_dir("dotfiles");
+        fs::create_dir_all(dir.join("styles")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("styles/app.css"), "body{}").unwrap();
+        fs::write(dir.join("styles/.env"), "SECRET=123").unwrap();
+        fs::write(dir.join(".git/config"), "[core]").unwrap();
+        fs::write(dir.join(".DS_Store"), "junk").unwrap();
+
+        let assets = Assets::from_dir(&dir);
+        assert!(assets.url("styles/app.css").starts_with("/assets/"));
+        assert!(!assets.url("styles/app.css").contains("/missing/"));
+        assert_eq!(assets.url("styles/.env"), "/assets/missing/styles/.env");
+        assert_eq!(assets.url(".git/config"), "/assets/missing/.git/config");
+        assert_eq!(assets.url(".DS_Store"), "/assets/missing/.DS_Store");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlinked_files_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_temp_dir("symlinks");
+        let outside = make_temp_dir("outside");
+        fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/leak.css"), "body{}").unwrap();
+        fs::write(dir.join("ok.txt"), "hello").unwrap();
+
+        symlink(outside.join("secret.txt"), dir.join("linked.txt")).unwrap();
+        symlink(outside.join("sub"), dir.join("linked_dir")).unwrap();
+
+        let assets = Assets::from_dir(&dir);
+        assert!(!assets.url("ok.txt").contains("/missing/"));
+        assert_eq!(assets.url("linked.txt"), "/assets/missing/linked.txt");
+        assert_eq!(
+            assets.url("linked_dir/leak.css"),
+            "/assets/missing/linked_dir/leak.css"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn enforces_per_file_and_total_size_caps() {
+        let dir = make_temp_dir("caps");
+        fs::write(dir.join("a.txt"), vec![b'a'; 60]).unwrap();
+        fs::write(dir.join("b.txt"), vec![b'b'; 60]).unwrap();
+        fs::write(dir.join("too_big.txt"), vec![b'x'; 200]).unwrap();
+
+        // Cap: 100 bytes per file, 100 bytes total -> only a.txt loads, b.txt exceeds total, too_big exceeds per-file.
+        let assets = Assets::from_dir_with_limits(&dir, 100, 100);
+        assert!(!assets.url("a.txt").contains("/missing/"));
+        assert_eq!(assets.url("b.txt"), "/assets/missing/b.txt");
+        assert_eq!(assets.url("too_big.txt"), "/assets/missing/too_big.txt");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

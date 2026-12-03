@@ -8,7 +8,7 @@
 //! - [`id::new`]: generates lowercase, time-sortable prefixed ULIDs such as `msg_01j...`.
 //! - [`SlabError`] and [`SlabResult`]: explicit error enum returned by every transaction script and background job.
 //! - [`Validate`]: multi-field procedural validation builder returning [`SlabError::ValidationErrors`].
-//! - [`AppConfig`]: runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests.
+//! - [`AppEnv`] and [`AppConfig`]: deployment environment and runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests and [`AppConfig::validate`] for fail-closed staging/production startup checks.
 //! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`, plus `OpenAPI` 3.1.0 export via [`AppManifest::to_openapi_3_1`].
 //!
 //! # HTTP status mapping
@@ -33,16 +33,30 @@
 //!
 //! [`AppConfig::from_env`] reads these variables and falls back to local development defaults derived from `app_name`:
 //!
+//! - `SLABS_ENV`: deployment environment (`development`, `test`, `staging`, `production`). Defaults to `development`.
 //! - `SLABS_BIND`: bind address. Defaults to `"127.0.0.1:3000"`.
 //! - `DATABASE_URL`: database connection string. Defaults to `"sqlite://{app_name}.db?mode=rwc"`.
-//! - `SLABS_SECRET_KEY`: signing key for cookies, tokens, and HMAC digests. Defaults to a development-only string.
+//! - `SLABS_SECRET_KEY`: signing key for cookies, tokens, and HMAC digests. Generates an ephemeral 32-byte key in dev/test; required (>= 32 bytes) in staging/production.
 //! - `SLABS_STORAGE_DIR`: local blob directory. Defaults to `"./storage/{app_name}"`.
 //! - `SLABS_ASSETS_DIR`: static assets directory. Defaults to `"./assets"` when present, otherwise `"./examples/{app_name}/assets"`.
 //! - `SLABS_JOB_POLL_MS`: background worker poll interval in milliseconds. Defaults to `500`.
 //! - `SLABS_JOB_CONCURRENCY`: maximum concurrent background jobs. Defaults to `4`.
-//! - `SLABS_COOKIE_SECURE`: enables the `Secure` cookie attribute when `"1"` or `"true"` (case-insensitive). Defaults to `false`.
+//! - `SLABS_COOKIE_SECURE`: enables the `Secure` cookie attribute when `"1"` or `"true"`. Defaults to `true` in staging/production and `false` in dev/test.
 //! - `SLABS_WEBHOOKS_LIVE`: enables live outbound webhook HTTP requests when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_WEBHOOKS_ALLOW_LOCAL`: permits webhooks to target loopback addresses when `"1"` or `"true"`. Defaults to `false`.
+//! - `SLABS_CORS_ORIGINS`: comma-separated list of allowed CORS origins. Defaults to empty.
+//! - `SLABS_TRUST_PROXY`: trusts reverse-proxy forwarding headers when `"1"` or `"true"`. Defaults to `false`.
+//! - `SLABS_METRICS_TOKEN`: optional bearer token guarding `/_slabs/metrics`.
+//! - `SLABS_MAX_BODY_BYTES`: maximum HTTP request body size in bytes. Defaults to `4 MiB`.
+//! - `SLABS_MAX_BLOB_BYTES`: maximum blob upload size in bytes. Defaults to `10 MiB`.
+//! - `SLABS_CSRF_ENFORCE`: enforces CSRF origin checks on cookie-authenticated mutations. Defaults to `true`.
+//! - `SLABS_SLOW_REQUEST_MS`: HTTP latency threshold in milliseconds for recording `slow_request` incidents. Defaults to `500`.
+//! - `SLABS_SLOW_JOB_MS`: background job latency threshold in milliseconds for recording `slow_job` incidents. Defaults to `5000`.
+//! - `SLABS_GIT_SHA`: optional deployment commit SHA attached to recorded runtime incidents.
+//! - `SLABS_INCIDENT_WEBHOOK_URL`: optional outbound webhook URL notified when a new or re-opened runtime incident is recorded or resolved.
+//! - `SLABS_INCIDENT_WEBHOOK_SECRET`: optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`X-Slabs-Signature: sha256=<hex>`).
+//! - `SLABS_BUG_REPORTER`: enables the built-in user bug reporter endpoint (`POST /_slabs/bug-reports`) and widget helper when `"1"` or `"true"`. Defaults to `true` in `Development` and `Staging`, and `false` in `Production` and `Test`.
+//! - `SLABS_BUG_REPORTER_ANONYMOUS`: allows unauthenticated callers to submit bug reports when `"1"` or `"true"`. Defaults to `false`.
 //!
 //! # Invariants
 //!
@@ -338,11 +352,13 @@ impl Validate {
 
     /// Requires the trimmed `value` to look like an email address.
     ///
-    /// Checks that the trimmed string is non-empty, contains no whitespace, and has a
-    /// non-empty local part before `@` and a domain containing `.` after `@`.
+    /// Rejects ASCII control characters, whitespace, values longer than 254 bytes, and
+    /// requires a non-empty local part before `@` and a domain containing `.` after `@`.
     pub fn email(&mut self, field: impl Into<String>, value: &str) -> &mut Self {
         let trimmed = value.trim();
         let valid = !trimmed.is_empty()
+            && trimmed.len() <= 254
+            && !has_ascii_control(value)
             && !trimmed.chars().any(char::is_whitespace)
             && trimmed.split_once('@').is_some_and(|(local, domain)| {
                 !local.is_empty()
@@ -358,12 +374,18 @@ impl Validate {
         self
     }
 
-    /// Requires the trimmed `value` to start with `http://` or `https://` followed by a host.
+    /// Requires the trimmed `value` to parse as an `http://` or `https://` URL with a host.
+    ///
+    /// Rejects ASCII control characters, whitespace, and values longer than 2048 bytes.
     pub fn url(&mut self, field: impl Into<String>, value: &str) -> &mut Self {
         let trimmed = value.trim();
-        let valid = !trimmed.chars().any(char::is_whitespace)
-            && ((trimmed.starts_with("http://") && trimmed.len() > "http://".len())
-                || (trimmed.starts_with("https://") && trimmed.len() > "https://".len()));
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 2048
+            && !has_ascii_control(value)
+            && !trimmed.chars().any(char::is_whitespace)
+            && url::Url::parse(trimmed).is_ok_and(|parsed| {
+                matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+            });
         if !valid {
             self.push(field, "must start with http:// or https://");
         }
@@ -422,9 +444,113 @@ impl Validate {
     }
 }
 
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn parse_bool_env(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn redact_database_url(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        if parsed.password().is_some() {
+            const SENTINEL: &str = "__SLABS_REDACTED_PW__";
+            if parsed.set_password(Some(SENTINEL)).is_ok() {
+                return parsed.as_str().replace(SENTINEL, "[REDACTED]");
+            }
+        }
+        return raw.to_owned();
+    }
+    if let Some(scheme_end) = raw.find("://") {
+        let rest = &raw[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                let prefix_end = scheme_end + 3 + colon_pos + 1;
+                let suffix_start = scheme_end + 3 + at_pos;
+                return format!("{}[REDACTED]{}", &raw[..prefix_end], &raw[suffix_start..]);
+            }
+        }
+    }
+    raw.to_owned()
+}
+
+/// Deployment environment controlling security defaults and fail-closed startup checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppEnv {
+    /// Local development environment (`"dev"` / `"development"`).
+    Development,
+    /// Automated test environment (`"test"`).
+    Test,
+    /// Staging or review environment (`"staging"` / `"review"`).
+    Staging,
+    /// Production environment (`"prod"` / `"production"`).
+    Production,
+}
+
+impl AppEnv {
+    /// Parses a deployment environment string (case-insensitive, trimmed).
+    ///
+    /// Maps `"dev"` / `"development"` to [`AppEnv::Development`], `"test"` to [`AppEnv::Test`],
+    /// `"staging"` / `"review"` to [`AppEnv::Staging`], and `"prod"` / `"production"` to
+    /// [`AppEnv::Production`]. Unrecognized values default to [`AppEnv::Development`].
+    #[must_use]
+    pub fn parse_env(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "test" => Self::Test,
+            "staging" | "review" => Self::Staging,
+            "prod" | "production" => Self::Production,
+            _ => Self::Development,
+        }
+    }
+
+    /// Reads the deployment environment from `SLABS_ENV`, defaulting to [`AppEnv::Development`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        std::env::var("SLABS_ENV").map_or(Self::Development, |v| Self::parse_env(&v))
+    }
+
+    /// Returns `true` for [`AppEnv::Staging`] and [`AppEnv::Production`].
+    #[must_use]
+    pub fn is_prod_like(self) -> bool {
+        matches!(self, Self::Staging | Self::Production)
+    }
+
+    /// Returns `true` for [`AppEnv::Development`] and [`AppEnv::Test`].
+    #[must_use]
+    pub fn is_dev_or_test(self) -> bool {
+        matches!(self, Self::Development | Self::Test)
+    }
+
+    /// Returns the canonical lowercase string name of this environment.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Test => "test",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+}
+
 /// Runtime configuration loaded from `SLABS_*` and `DATABASE_URL` environment variables.
 #[derive(Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppConfig {
+    /// Deployment environment (`SLABS_ENV`, default [`AppEnv::Development`]).
+    pub env: AppEnv,
     /// Application name used for default database filenames, storage directories, and manifests.
     pub app_name: String,
     /// Socket address to bind the HTTP server to (`SLABS_BIND`, default `"127.0.0.1:3000"`).
@@ -432,6 +558,7 @@ pub struct AppConfig {
     /// Connection string for the primary database (`DATABASE_URL`, default `"sqlite://{app_name}.db?mode=rwc"`).
     pub database_url: String,
     /// Secret key for signing cookies, tokens, and HMAC digests (`SLABS_SECRET_KEY`).
+    #[serde(default, skip_serializing)]
     pub secret_key: String,
     /// Directory where uploaded blobs and local storage files are written (`SLABS_STORAGE_DIR`).
     pub storage_dir: PathBuf,
@@ -441,21 +568,57 @@ pub struct AppConfig {
     pub job_poll_interval_ms: u64,
     /// Maximum number of background jobs executed concurrently (`SLABS_JOB_CONCURRENCY`, default `4`).
     pub job_concurrency: usize,
-    /// Sets the `Secure` attribute on session cookies when `true` (`SLABS_COOKIE_SECURE`, default `false`).
+    /// Sets the `Secure` attribute on session cookies when `true` (`SLABS_COOKIE_SECURE`, default `env.is_prod_like()`).
     pub cookie_secure: bool,
     /// Enables live HTTP delivery for outbound webhooks when `true` (`SLABS_WEBHOOKS_LIVE`, default `false`).
     pub webhooks_live: bool,
     /// Allows outbound webhooks to target loopback addresses when `true` (`SLABS_WEBHOOKS_ALLOW_LOCAL`, default `false`).
     pub webhooks_allow_local: bool,
+    /// Allowed CORS origins loaded from comma-separated `SLABS_CORS_ORIGINS`.
+    pub cors_origins: Vec<String>,
+    /// Whether to trust reverse-proxy forwarding headers (`SLABS_TRUST_PROXY`, default `false`).
+    pub trust_proxy: bool,
+    /// Optional bearer token protecting the metrics endpoint (`SLABS_METRICS_TOKEN`).
+    #[serde(default, skip_serializing)]
+    pub metrics_token: Option<String>,
+    /// Maximum HTTP request body size in bytes (`SLABS_MAX_BODY_BYTES`, default `4 MiB`).
+    pub max_body_bytes: usize,
+    /// Maximum blob upload size in bytes (`SLABS_MAX_BLOB_BYTES`, default `10 MiB`).
+    pub max_blob_bytes: usize,
+    /// Enforces CSRF checks on cookie-authenticated mutations (`SLABS_CSRF_ENFORCE`, default `true`).
+    pub csrf_enforce: bool,
+    /// HTTP request latency threshold in milliseconds for slow-request incident capture (`SLABS_SLOW_REQUEST_MS`, default `500`).
+    pub slow_request_ms: u64,
+    /// Background job execution latency threshold in milliseconds for slow-job incident capture (`SLABS_SLOW_JOB_MS`, default `5_000`).
+    pub slow_job_ms: u64,
+    /// Optional Git commit SHA of the running build attached to runtime incidents (`SLABS_GIT_SHA`).
+    pub git_sha: Option<String>,
+    /// Optional webhook URL notified when a runtime incident is opened, re-opened, or resolved (`SLABS_INCIDENT_WEBHOOK_URL`).
+    #[serde(default, skip_serializing)]
+    pub incident_webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`SLABS_INCIDENT_WEBHOOK_SECRET`).
+    #[serde(default, skip_serializing)]
+    pub incident_webhook_secret: Option<String>,
+    /// Enables the built-in user bug reporter endpoint and widget (`SLABS_BUG_REPORTER`, defaults to `true` in development/staging and `false` in production/test).
+    pub bug_reporter_enabled: bool,
+    /// Allows unauthenticated users to submit bug reports (`SLABS_BUG_REPORTER_ANONYMOUS`, default `false`).
+    pub bug_reporter_allow_anonymous: bool,
 }
 
 impl fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_db_url = redact_database_url(&self.database_url);
+        let redacted_metrics_token = self.metrics_token.as_ref().map(|_| "[REDACTED]");
+        let redacted_incident_webhook_url =
+            self.incident_webhook_url.as_ref().map(|_| "[CONFIGURED]");
+        let redacted_incident_webhook_secret =
+            self.incident_webhook_secret.as_ref().map(|_| "[REDACTED]");
         f.debug_struct("AppConfig")
+            .field("env", &self.env)
             .field("app_name", &self.app_name)
             .field("bind_addr", &self.bind_addr)
-            .field("database_url", &self.database_url)
-            .field("secret_key", &"<redacted>")
+            .field("database_url", &redacted_db_url)
+            .field("secret_key", &"[REDACTED]")
             .field("storage_dir", &self.storage_dir)
             .field("assets_dir", &self.assets_dir)
             .field("job_poll_interval_ms", &self.job_poll_interval_ms)
@@ -463,25 +626,94 @@ impl fmt::Debug for AppConfig {
             .field("cookie_secure", &self.cookie_secure)
             .field("webhooks_live", &self.webhooks_live)
             .field("webhooks_allow_local", &self.webhooks_allow_local)
+            .field("cors_origins", &self.cors_origins)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("metrics_token", &redacted_metrics_token)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_blob_bytes", &self.max_blob_bytes)
+            .field("csrf_enforce", &self.csrf_enforce)
+            .field("slow_request_ms", &self.slow_request_ms)
+            .field("slow_job_ms", &self.slow_job_ms)
+            .field("git_sha", &self.git_sha)
+            .field("incident_webhook_url", &redacted_incident_webhook_url)
+            .field("incident_webhook_secret", &redacted_incident_webhook_secret)
+            .field("bug_reporter_enabled", &self.bug_reporter_enabled)
+            .field(
+                "bug_reporter_allow_anonymous",
+                &self.bug_reporter_allow_anonymous,
+            )
             .finish()
     }
 }
 
 impl AppConfig {
+    /// Legacy development fallback secret rejected by [`AppConfig::validate`] in staging and production.
+    pub const DEV_SECRET_FALLBACK_SENTINEL: &str =
+        "dev-only-change-me-in-production-slabs-secret-key";
+
     /// Loads configuration from `SLABS_*` and `DATABASE_URL` environment variables.
     ///
     /// Falls back to local development defaults derived from `app_name` when variables are unset.
-    /// Invalid numeric values for `SLABS_JOB_POLL_MS` or `SLABS_JOB_CONCURRENCY` also fall back to defaults.
+    /// When `SLABS_SECRET_KEY` is unset in development or test, generates a random ephemeral
+    /// 32-byte hex key and logs a warning; in staging or production it leaves `secret_key` empty
+    /// so [`AppConfig::validate`] fails closed.
     #[must_use]
     pub fn from_env(app_name: impl Into<String>) -> Self {
         let app_name = app_name.into();
+        let env = AppEnv::from_env();
+        let secret_key = match std::env::var("SLABS_SECRET_KEY") {
+            Ok(val) if !val.trim().is_empty() => val,
+            _ if env.is_dev_or_test() => {
+                use rand_core::RngCore as _;
+                let mut bytes = [0u8; 32];
+                rand_core::OsRng.fill_bytes(&mut bytes);
+                tracing::warn!(
+                    env = env.as_str(),
+                    "SLABS_SECRET_KEY is not set; generated an ephemeral random secret key for this process"
+                );
+                hex::encode(bytes)
+            }
+            _ => String::new(),
+        };
+
+        let cors_origins = std::env::var("SLABS_CORS_ORIGINS").map_or_else(
+            |_| Vec::new(),
+            |raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            },
+        );
+
+        let metrics_token = std::env::var("SLABS_METRICS_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let git_sha = std::env::var("SLABS_GIT_SHA")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let incident_webhook_url = std::env::var("SLABS_INCIDENT_WEBHOOK_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let incident_webhook_secret = std::env::var("SLABS_INCIDENT_WEBHOOK_SECRET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
         Self {
+            env,
             app_name: app_name.clone(),
             bind_addr: std::env::var("SLABS_BIND").unwrap_or_else(|_| "127.0.0.1:3000".into()),
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| format!("sqlite://{app_name}.db?mode=rwc")),
-            secret_key: std::env::var("SLABS_SECRET_KEY")
-                .unwrap_or_else(|_| "dev-only-change-me-in-production-slabs-secret-key".into()),
+            secret_key,
             storage_dir: std::env::var("SLABS_STORAGE_DIR").map_or_else(
                 |_| PathBuf::from(format!("./storage/{app_name}")),
                 PathBuf::from,
@@ -505,19 +737,44 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4),
-            cookie_secure: std::env::var("SLABS_COOKIE_SECURE")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-            webhooks_live: std::env::var("SLABS_WEBHOOKS_LIVE")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-            webhooks_allow_local: std::env::var("SLABS_WEBHOOKS_ALLOW_LOCAL")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            cookie_secure: parse_bool_env("SLABS_COOKIE_SECURE")
+                .unwrap_or_else(|| env.is_prod_like()),
+            webhooks_live: parse_bool_env("SLABS_WEBHOOKS_LIVE").unwrap_or(false),
+            webhooks_allow_local: parse_bool_env("SLABS_WEBHOOKS_ALLOW_LOCAL").unwrap_or(false),
+            cors_origins,
+            trust_proxy: parse_bool_env("SLABS_TRUST_PROXY").unwrap_or(false),
+            metrics_token,
+            max_body_bytes: std::env::var("SLABS_MAX_BODY_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4 * 1024 * 1024),
+            max_blob_bytes: std::env::var("SLABS_MAX_BLOB_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10 * 1024 * 1024),
+            csrf_enforce: parse_bool_env("SLABS_CSRF_ENFORCE").unwrap_or(true),
+            slow_request_ms: std::env::var("SLABS_SLOW_REQUEST_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(500),
+            slow_job_ms: std::env::var("SLABS_SLOW_JOB_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5_000),
+            git_sha,
+            incident_webhook_url,
+            incident_webhook_secret,
+            bug_reporter_enabled: parse_bool_env("SLABS_BUG_REPORTER")
+                .unwrap_or(matches!(env, AppEnv::Development | AppEnv::Staging)),
+            bug_reporter_allow_anonymous: parse_bool_env("SLABS_BUG_REPORTER_ANONYMOUS")
+                .unwrap_or(false),
         }
     }
 
     /// Builds an isolated configuration for parallel tests.
     ///
-    /// Uses `database_url = "sqlite::memory:"`, `bind_addr = "127.0.0.1:0"`, a 50ms job poll interval,
-    /// and disables `cookie_secure`, `webhooks_live`, and `webhooks_allow_local`.
+    /// Uses `env = AppEnv::Test`, `database_url = "sqlite::memory:"`, `bind_addr = "127.0.0.1:0"`,
+    /// a 50ms job poll interval, and disables `cookie_secure`, `webhooks_live`, and `webhooks_allow_local`.
     #[must_use]
     pub fn for_test(app_name: impl Into<String>, storage_dir: PathBuf) -> Self {
         let app_name = app_name.into();
@@ -527,10 +784,11 @@ impl AppConfig {
             PathBuf::from(format!("./examples/{app_name}/assets"))
         };
         Self {
+            env: AppEnv::Test,
             app_name,
             bind_addr: "127.0.0.1:0".into(),
             database_url: "sqlite::memory:".into(),
-            secret_key: "test-secret-key-for-isolated-slabs-tests".into(),
+            secret_key: "test-only-slabs-secret-key-at-least-32-bytes-long!".into(),
             storage_dir,
             assets_dir,
             job_poll_interval_ms: 50,
@@ -538,7 +796,37 @@ impl AppConfig {
             cookie_secure: false,
             webhooks_live: false,
             webhooks_allow_local: false,
+            cors_origins: Vec::new(),
+            trust_proxy: false,
+            metrics_token: None,
+            max_body_bytes: 4 * 1024 * 1024,
+            max_blob_bytes: 10 * 1024 * 1024,
+            csrf_enforce: true,
+            slow_request_ms: 500,
+            slow_job_ms: 5_000,
+            git_sha: None,
+            incident_webhook_url: None,
+            incident_webhook_secret: None,
+            bug_reporter_enabled: false,
+            bug_reporter_allow_anonymous: false,
         }
+    }
+
+    /// Validates configuration invariants, failing closed in staging and production environments.
+    ///
+    /// Rejects missing, short (`< 32` bytes), or sentinel `SLABS_SECRET_KEY` values when
+    /// `self.env.is_prod_like()` is `true`.
+    pub fn validate(&self) -> SlabResult<()> {
+        if self.env.is_prod_like() {
+            let trimmed = self.secret_key.trim();
+            if trimmed.len() < 32 || trimmed == Self::DEV_SECRET_FALLBACK_SENTINEL {
+                return Err(SlabError::internal(format!(
+                    "invalid SLABS_SECRET_KEY for {} environment: set SLABS_SECRET_KEY to a unique secret of at least 32 bytes",
+                    self.env.as_str()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -736,18 +1024,18 @@ pub mod position {
     }
 }
 
-/// Compute a lowercase SHA-256 hex digest over NUL-separated string parts.
+/// Compute a lowercase SHA-256 hex digest over length-prefixed string parts.
 ///
+/// Each part is hashed with its 64-bit little-endian byte length prefix followed by its UTF-8
+/// bytes, preventing delimiter-collision attacks even when parts contain NUL bytes.
 /// Use this for content fingerprints, optimistic concurrency checks (`If-Match`), and cache keys.
 #[must_use]
 pub fn fingerprint(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
-    for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
-            hasher.update([0u8]);
-        }
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
     hex::encode(hasher.finalize())
@@ -776,18 +1064,134 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_distinguishes_part_boundaries() {
+    fn fingerprint_distinguishes_part_boundaries_and_embedded_nuls() {
         assert_ne!(fingerprint(&["ab", "c"]), fingerprint(&["a", "bc"]));
+        assert_ne!(fingerprint(&["a\0b", "c"]), fingerprint(&["a", "b\0c"]));
+        assert_ne!(fingerprint(&["a", ""]), fingerprint(&["a"]));
         assert_eq!(fingerprint(&["a", "b"]).len(), 64);
     }
 
     #[test]
-    fn app_config_debug_redacts_secret_key() {
+    fn app_env_parses_and_classifies_modes() {
+        assert_eq!(AppEnv::parse_env("dev"), AppEnv::Development);
+        assert_eq!(AppEnv::parse_env("Development"), AppEnv::Development);
+        assert_eq!(AppEnv::parse_env("test"), AppEnv::Test);
+        assert_eq!(AppEnv::parse_env("staging"), AppEnv::Staging);
+        assert_eq!(AppEnv::parse_env("REVIEW"), AppEnv::Staging);
+        assert_eq!(AppEnv::parse_env("prod"), AppEnv::Production);
+        assert_eq!(AppEnv::parse_env("  Production "), AppEnv::Production);
+        assert_eq!(AppEnv::parse_env("unknown"), AppEnv::Development);
+
+        assert!(AppEnv::Development.is_dev_or_test());
+        assert!(!AppEnv::Development.is_prod_like());
+        assert_eq!(AppEnv::Development.as_str(), "development");
+
+        assert!(AppEnv::Test.is_dev_or_test());
+        assert!(!AppEnv::Test.is_prod_like());
+        assert_eq!(AppEnv::Test.as_str(), "test");
+
+        assert!(AppEnv::Staging.is_prod_like());
+        assert!(!AppEnv::Staging.is_dev_or_test());
+        assert_eq!(AppEnv::Staging.as_str(), "staging");
+
+        assert!(AppEnv::Production.is_prod_like());
+        assert!(!AppEnv::Production.is_dev_or_test());
+        assert_eq!(AppEnv::Production.as_str(), "production");
+    }
+
+    #[test]
+    fn app_config_validate_fails_closed_in_prod_like_envs() {
+        let mut cfg = AppConfig::for_test("demo", PathBuf::from("./tmp"));
+        assert!(cfg.validate().is_ok());
+
+        // Short or empty secret allowed in dev/test
+        cfg.env = AppEnv::Development;
+        cfg.secret_key = String::new();
+        assert!(cfg.validate().is_ok());
+
+        // Staging/Production reject empty, short, and sentinel secrets
+        for prod_env in [AppEnv::Staging, AppEnv::Production] {
+            cfg.env = prod_env;
+            cfg.secret_key = String::new();
+            assert!(cfg.validate().is_err());
+
+            cfg.secret_key = "too-short-secret-key".into();
+            assert!(cfg.validate().is_err());
+
+            cfg.secret_key = AppConfig::DEV_SECRET_FALLBACK_SENTINEL.into();
+            assert!(cfg.validate().is_err());
+
+            cfg.secret_key = "a".repeat(32);
+            assert!(cfg.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn app_config_debug_and_serde_redact_secrets_and_db_passwords() {
         let mut config = AppConfig::for_test("demo", PathBuf::from("./tmp"));
-        config.secret_key = "super-secret-signing-key".into();
+        assert_eq!(config.slow_request_ms, 500);
+        assert_eq!(config.slow_job_ms, 5_000);
+        assert!(config.git_sha.is_none());
+        assert!(config.incident_webhook_url.is_none());
+        assert!(config.incident_webhook_secret.is_none());
+        assert!(!config.bug_reporter_enabled);
+        assert!(!config.bug_reporter_allow_anonymous);
+
+        config.secret_key = "super-secret-signing-key-value-32-bytes!".into();
+        config.metrics_token = Some("metrics-bearer-secret".into());
+        config.database_url = "postgres://app_user:db_super_secret@db.internal:5432/slabs".into();
+        config.incident_webhook_url =
+            Some("https://hooks.example.com/incidents?token=topsecret123".into());
+        config.incident_webhook_secret = Some("whsec_super_secret_hmac_key".into());
+
         let rendered = format!("{config:?}");
-        assert!(!rendered.contains("super-secret-signing-key"));
-        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("super-secret-signing-key-value-32-bytes!"));
+        assert!(!rendered.contains("metrics-bearer-secret"));
+        assert!(!rendered.contains("db_super_secret"));
+        assert!(!rendered.contains("topsecret123"));
+        assert!(!rendered.contains("whsec_super_secret_hmac_key"));
+        assert!(rendered.contains("postgres://app_user:[REDACTED]@db.internal:5432/slabs"));
+        assert!(rendered.contains("metrics_token: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("incident_webhook_url: Some(\"[CONFIGURED]\")"));
+        assert!(rendered.contains("incident_webhook_secret: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("secret_key: \"[REDACTED]\""));
+
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized.get("secret_key").is_none());
+        assert!(serialized.get("metrics_token").is_none());
+        assert!(serialized.get("incident_webhook_url").is_none());
+        assert!(serialized.get("incident_webhook_secret").is_none());
+    }
+
+    #[test]
+    fn validate_rejects_control_chars_oversized_inputs_and_invalid_urls() {
+        let mut v = Validate::new();
+        let long_email = format!("{}@example.com", "a".repeat(250));
+        let long_url = format!("https://example.com/{}", "a".repeat(2040));
+
+        v.email("email_crlf", "alice@example.com\r\nBcc: evil@example.com")
+            .email("email_nul", "alice\0@example.com")
+            .email("email_del", "alice\x7f@example.com")
+            .email("email_long", &long_email)
+            .url("url_ctrl", "https://example.com/\x07path")
+            .url("url_crlf", "https://example.com/\r\n")
+            .url("url_no_host", "https://:8080/path")
+            .url("url_query_only", "https://?query=1")
+            .url("url_javascript", "javascript:alert(1)")
+            .url("url_long", &long_url)
+            .url("url_valid", "https://example.com:8443/path?a=1#frag");
+
+        assert!(v.errors().contains_key("email_crlf"));
+        assert!(v.errors().contains_key("email_nul"));
+        assert!(v.errors().contains_key("email_del"));
+        assert!(v.errors().contains_key("email_long"));
+        assert!(v.errors().contains_key("url_ctrl"));
+        assert!(v.errors().contains_key("url_crlf"));
+        assert!(v.errors().contains_key("url_no_host"));
+        assert!(v.errors().contains_key("url_query_only"));
+        assert!(v.errors().contains_key("url_javascript"));
+        assert!(v.errors().contains_key("url_long"));
+        assert!(!v.errors().contains_key("url_valid"));
     }
 
     #[test]

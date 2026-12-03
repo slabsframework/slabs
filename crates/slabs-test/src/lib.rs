@@ -87,6 +87,12 @@ impl TestApp {
     ) -> Self {
         let temp_dir = std::env::temp_dir().join(format!("slabs_test_{}", id::new("dir")));
         std::fs::create_dir_all(&temp_dir).expect("failed to create test storage dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("failed to set test storage dir permissions");
+        }
 
         let config = AppConfig::for_test(app_name, temp_dir.clone());
         let ctx = AppCtx::connect(config)
@@ -337,7 +343,9 @@ impl TestResponse {
         for value in self.headers.get_all(header::SET_COOKIE) {
             if let Ok(s) = value.to_str() {
                 if let Some(pair) = s.split(';').next() {
-                    if pair.starts_with("slabs_session=") {
+                    if pair.starts_with("slabs_session=")
+                        || pair.starts_with("__Host-slabs_session=")
+                    {
                         return Some(pair.to_string());
                     }
                 }

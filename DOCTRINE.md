@@ -1,0 +1,103 @@
+# The Slabs Doctrine
+
+Slabs is a Rust web framework designed around a single observation: the abstractions that help humans navigate an MVC codebase in an IDE are the exact abstractions that slow down parallel AI agents and create merge conflicts.
+
+When ten contributors (human or AI) add ten endpoints to a conventional web app, they all edit `routes.rs`, `models/mod.rs`, `services/mod.rs`, and shared DTO files. They guess which callbacks fire on `save()`, hunt across six directories to trace one HTTP request, and spend more time resolving git conflicts than shipping behavior.
+
+Slabs takes the opposite path. Every design choice in the framework optimizes for local reasoning, compile-time verification, raw SQL clarity, and zero-conflict parallel authoring.
+
+## 1. One use case is one self-contained slab
+
+Every HTTP endpoint lives in its own file at `slabs/<feature>/<action>.rs` (for example `slabs/cards/create_card.rs`). Every background job lives in its own file at `jobs/<name>.rs`.
+
+One file holds the complete vertical slice of a single Transaction Script:
+
+- Route declaration (`pub fn slab() -> SlabDef`)
+- Request `Input` and response `Output` structs
+- Line-1 authentication, authorization, and rate-limit guards
+- Input validation
+- Raw SQL queries and explicit transaction boundary
+- Outbox side effects (`enqueue_in_tx`, `dispatch_in_tx`, `audit.record_in_tx`)
+- Co-located `#[cfg(test)] mod tests`
+
+Slabs forbids `models/`, `controllers/`, `repositories/`, and `services/` layers. Duplicating a five-line struct or a three-line `SELECT` across two slabs costs almost nothing and keeps every file independent. Coupling twenty endpoints through a shared helper trait saves ten lines once and causes merge conflicts forever.
+
+An agent reading `slabs/cards/create_card.rs` sees 100% of the code that runs when `POST /api/boards/{board_id}/cards` arrives.
+
+## 2. Compile-time discovery replaces central registries
+
+Slabs has no `routes.rs` and no manual job registry.
+
+A three-line `build.rs` calls `slabs_build::discover()`, which walks `slabs/<feature>/*.rs` and `jobs/*.rs` at build time and writes `$OUT_DIR/discovered_slabs.rs`. `src/lib.rs` includes that file once with `slabs::discover_slabs!()` and passes `collect_slabs()` and `collect_jobs()` to `SlabsApp::boot(...)`.
+
+- Creating a new endpoint touches zero existing files.
+- Deleting an endpoint removes one file cleanly, with no dead route entries or orphaned helpers left behind.
+- Helper files inside `slabs/` or `jobs/` start with `_` (such as `_layout.rs`), which `slabs-build` skips automatically.
+- Multiple slabs may register different HTTP verbs on the same path; `slabs-http` merges them into one Axum 0.8 `MethodRouter`.
+
+Twenty parallel agents can open twenty pull requests adding twenty slabs and merge all twenty without a single line of conflict.
+
+## 3. Raw SQL is the clearest query language for agents
+
+ORMs invent a second query language with lazy-loading traps, N+1 queries, hidden `JOIN` rewrites, and version-specific macro quirks. SQL has been stable for forty years and every model knows it fluently.
+
+In Slabs:
+
+- `schema.sql` is the single-file ground truth for every table, column, constraint, and index in the application. Reading one file tells an agent the entire data model.
+- Every query uses parameterized SQL via `sqlx::query` or `sqlx::query_as` (with optional offline compile-time checking via `slabs db prepare` and `sqlx::query!`).
+- File-backed SQLite opens two pools on WAL mode: a 16-connection read-only pool (`ctx.db.reader()`) for concurrent `SELECT` traffic, and a 1-connection writer pool (`ctx.db.writer()`).
+- Multi-step writes open `let mut tx = ctx.db.begin().await?;`, which executes `BEGIN IMMEDIATE` on the writer pool so concurrent transactions never deadlock on a deferred write upgrade (`SQLITE_BUSY_SNAPSHOT`).
+- Full-text search uses SQLite FTS5 sanitized through `slabs::db::fts5_query`.
+- Co-located tests can run `Db::explain_query_plan` to assert indexed lookups (`USING INDEX`) and catch accidental full table scans (`SCAN`) before deploy.
+- Applications that outgrow single-node SQLite can switch to PostgreSQL via `slabs_db::PgDb` and the same raw SQL migration workflow (`slabs db migrate` and `slabs db dump-schema`).
+
+## 4. Explicit code beats hidden callbacks and replay magic
+
+Hidden lifecycle hooks (`before_save`, `after_commit`) hide side effects far from the code that triggers them. Implicit durable-workflow replay engines go even further: they require deterministic replay across code versions, break in-flight executions when a developer reorders a branch or updates a dependency, trap ordinary clock or HTTP calls inside special wrapper APIs, and bury live business state inside opaque event logs.
+
+Slabs rejects both hidden model callbacks and implicit workflow replay DSLs.
+
+- **Explicit guards on line 1:** Every protected handler starts with `ctx.auth.require_session(&jar).await?` (or `require_admin`, `require_auth`, `require_write_auth`), an ownership check against `session.user_id`, and `ctx.rate_limit.check(...)` where needed.
+- **Explicit state machines in SQL:** Multi-step processes store their current state in a normal database column (`status = 'pending' | 'charged' | 'shipped' | 'failed'`) updated inside `BEGIN IMMEDIATE` transactions.
+- **Transactional job chaining:** When step 1 finishes, it updates the row state and calls `ctx.jobs.enqueue_in_tx(&mut tx, "step_2", payload).await?` inside the same SQL transaction. If the transaction rolls back, the job is never queued. If the worker crashes, the durable `slabs_jobs` table retries with exponential backoff and moves exhausted jobs to a dead-letter state.
+- **Inspectable with one `SELECT`:** Any operator or agent can inspect the state of every in-flight workflow by querying normal tables and `slabs_jobs`, and deploying new code never breaks an opaque replay history.
+
+## 5. Make invalid states fail at compile time or boot time
+
+Security and correctness belong in automated gates, not in tribal memory.
+
+- **Compile-time safety:** Every crate and generated app sets `unsafe_code = "forbid"`. Core crates enforce `missing_docs`, `missing_debug_implementations`, `unreachable_pub`, `rust_2018_idioms`, and `clippy::pedantic`. Maud compiles HTML templates at build time and escapes interpolated strings automatically.
+- **Fail-closed boot validation:** `AppEnv` (`Development`, `Staging`, `Production`, configured via `SLABS_ENV`) rejects unsafe production settings before binding a socket. In `staging` and `production`, `SLABS_SECRET_KEY` must be at least 32 random bytes and cannot use a development placeholder. Cross-origin CORS (`SLABS_CORS_ORIGINS`) and proxy header trust (`SLABS_TRUST_PROXY`) stay disabled unless explicitly configured.
+- **Static security scanning in `slabs check`:** Every `slabs check` run formats the crate plus discovered `slabs/` and `jobs/` files, runs a `[security]` static analyzer (flagging interpolated SQL in `sqlx::query*`, unannotated `PreEscaped(`, `unsafe` blocks or missing `unsafe_code = "forbid"`, hardcoded secrets, `.unwrap()`/`.expect(` in `slabs/` and `jobs/`, and slabs missing co-located tests), runs Clippy with `-D warnings`, builds Rustdoc with `-D warnings`, and executes doctests and parallel tests.
+- **Environment diagnostics in `slabs doctor`:** One command checks the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY` rules, and the security scan summary before you deploy.
+
+## 6. Every slab tests itself in isolation
+
+Tests live in `#[cfg(test)] mod tests` at the bottom of the same file as the slab they verify.
+
+Calling `crate::test_app().await` (gated behind `#[cfg(test)]` in `src/lib.rs`) boots a complete application instance backed by an isolated in-memory SQLite database (`sqlite::memory:`) with all system and application migrations applied and an ephemeral temp storage directory.
+
+- Tests share zero mutable database state.
+- `cargo nextest run` runs hundreds of slab tests in parallel across all CPU cores in a few seconds.
+- When an agent edits `slabs/cards/create_card.rs`, the test suite for that behavior is already open in the same file, so there is no excuse to skip writing or updating assertions.
+
+## 7. Standard web platform over JavaScript build chains
+
+Most web applications do not need a 500-megabyte `node_modules` tree, a bundler, a client-side router, and a JSON serialization layer duplicating server state.
+
+Slabs renders HTML on the server and ships zero Node.js or npm tooling:
+
+- **Typed server HTML:** `maud!` templates and `html::document(...)` render valid HTML5 in Rust. Untrusted Markdown passes through `html::render_markdown(&text)`, which strips raw HTML tags and unsafe URL schemes so user input cannot inject scripts or HTMX/Alpine attributes.
+- **Vendored MIT frontend primitives:** `/_slabs/vendor/` bundles Basecoat UI (shadcn design tokens and component classes for plain HTML), HTMX 2, HTMX SSE, Idiomorph (`hx-ext="morph"`), and Alpine.js 3 directly in the binary.
+- **Native browser capabilities:** Modals use `<dialog>`, menus use `popover`, page transitions use `@view-transition { navigation: auto; }`, and real-time updates stream over Server-Sent Events and WebSockets (`slabs-realtime` with `Presence` tracking).
+- **Standalone CSS compilation:** `slabs css` and `slabs dev` invoke the single standalone `tailwindcss` v4 binary against `@source "../slabs"`, with zero npm packages.
+
+## 8. Single binary, boring infrastructure, zero-downtime deploys, and fast rollbacks
+
+A Slabs application compiles to one native binary with static assets content-hashed under `/assets/{hash}/{*path}` and SQL migrations embedded via `sqlx::migrate!("./migrations")`.
+
+- **Reproducible container builds:** `slabs new app` generates a multi-stage `cargo-chef` `Dockerfile` (`cargo build --release --locked`), a `.dockerignore`, a non-root `slabs` runtime user (`uid 10001`), read-only `/app/assets`, and pinned Litestream (`v0.3.13`) continuous SQLite WAL replication to S3-compatible object storage.
+- **Readiness, incident tracking, and per-route performance built in:** `GET /health/ready` verifies database connectivity for load balancers and container orchestrators. `slabs_incidents` captures deduplicated runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error` via `POST /_slabs/client-errors`) and slow operations (`slow_request`, `slow_job`) keyed directly to the owning `source_file`, exposed via `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, and `POST /_slabs/incidents/{id}/resolve`. `GET /_slabs/metrics` reports per-route latency histograms (`p50`/`p95`/`p99`/`max`, slow counts, 5xx counts), job queues, and open incidents, while `slabs incidents` (`list`, `show`, `resolve`, `perf`) and `skills/fix-incident/SKILL.md` give AI agents a closed loop from live production telemetry to a tested fix. `SLABS_LOG_FORMAT=json` emits structured logs, and `SIGINT` and `SIGTERM` drain active HTTP requests and background workers cleanly.
+- **Boring deployment targets:** `slabs deploy init --target kamal|fly|vps` generates ready-to-edit templates for Kamal 2, Fly.io, and bare Linux VPS hosts running Caddy and hardened `systemd` units.
+- **Honest SQLite vs PostgreSQL rollouts:** PostgreSQL supports multi-replica rolling deploys. Single-volume SQLite runs one writer at a time (`boot.limit = 1` with `kamal-proxy` request buffering on Kamal 2, or `strategy = "immediate"` on Fly.io) with a 20-second `SIGTERM` drain.
+- **Fast rollbacks by design:** Pair expand-and-contract migrations with immutable git-SHA image tags so rolling back takes one command (`kamal rollback <sha>`, `fly releases rollback`, or flipping a `systemd` symlink) and seconds of recovery time.

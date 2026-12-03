@@ -13,11 +13,14 @@ description = "SQLite-backed durable background job queue (Solid Queue style) wi
 
 [dependencies]
 chrono.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slabs-core.workspace = true
 slabs-db.workspace = true
 sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

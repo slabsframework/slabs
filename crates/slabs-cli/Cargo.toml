@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "CLI for Slabs: scaffold transaction scripts & jobs, run migrations, dump schema.sql, inspect routes"
+description = "CLI for Slabs: scaffold apps/slabs/jobs, run security & CI checks, diagnose setup, generate deploy configs"
 
 [[bin]]
 name = "slabs"
@@ -17,6 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 slabs-core.workspace = true
 slabs-db.workspace = true
 tokio.workspace = true

@@ -24,10 +24,11 @@ slabs-core.workspace = true
 slabs-db.workspace = true
 slabs-jobs.workspace = true
 sqlx.workspace = true
+tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tokio.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

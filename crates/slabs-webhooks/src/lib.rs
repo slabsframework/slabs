@@ -1,5 +1,6 @@
 //! Outbound and inbound webhook helpers: subscription management, transactional dispatch,
-//! HMAC-SHA256 HTTP delivery, inbound signature and timestamp verification, and idempotency keys.
+//! HMAC-SHA256 HTTP delivery with SSRF defenses, inbound signature and timestamp verification,
+//! and expiring idempotency keys.
 //!
 //! # Owned tables
 //!
@@ -10,8 +11,8 @@
 //! - `slabs_webhook_deliveries`: signed delivery attempts linked to `slabs_webhooks(id)` with
 //!   `ON DELETE CASCADE`. Indexed by `idx_slabs_webhook_deliveries_webhook` on
 //!   `(webhook_id, created_at DESC)`.
-//! - `slabs_idempotency_keys`: `(scope, key)` replay guard claimed atomically by
-//!   [`Webhooks::claim_idempotency_in_tx`].
+//! - `slabs_idempotency_keys`: `(scope, key)` replay guard with `expires_at` claimed atomically by
+//!   [`Webhooks::claim_idempotency_in_tx`] and purged by [`Webhooks::purge_expired_idempotency_keys`].
 //!
 //! [`Webhooks::dispatch_in_tx`] also enqueues `"slabs.deliver_webhook"` jobs on the `"webhooks"`
 //! queue in `slabs_jobs` with `max_attempts = 5`.
@@ -23,11 +24,12 @@
 //! - [`Webhooks::dispatch_in_tx`] wraps each payload in
 //!   `{"action", "scope_id", "occurred_at", "data"}` and computes an HMAC-SHA256 signature with
 //!   the webhook's `whsec_<hex>` secret.
+//! - [`WebhookRecord::signing_secret`] is skipped during JSON serialization and redacted in `Debug`
+//!   so returning `Json(webhook)` never leaks the signing secret.
 //! - [`Webhooks::deliver_http`] sends `X-Slabs-Signature: sha256=<hex>`, `X-Slabs-Event`, and
-//!   `X-Slabs-Delivery` headers with a 10-second timeout.
-//! - [`Webhooks::deliver_http`] checks [`Webhooks::is_loopback_url`] and blocks `localhost`,
-//!   `127.0.0.1`, `0.0.0.0`, `::1`, `[::1]`, and `*.local` targets when `allow_local` is `false`.
-//!   Pass `allow_local = true` only for local tests.
+//!   `X-Slabs-Delivery` headers with a 10-second timeout, no HTTP redirects, bounded response reads
+//!   (2 KiB max), URL validation, and a custom DNS resolver that blocks all non-global IPv4/IPv6
+//!   addresses (including IPv4-mapped IPv6) unless `allow_local` is `true`.
 //! - Subscribing to `"*"` matches every action dispatched for that `scope_id`.
 //!
 //! # Example
@@ -71,7 +73,7 @@
 //! # }
 //! ```
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -81,12 +83,170 @@ use slabs_core::{id, SlabError, SlabResult};
 use slabs_db::Db;
 use slabs_jobs::Jobs;
 use sqlx::{Sqlite, Transaction};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
+use url::{Host, Url};
 
 type HmacSha256 = Hmac<Sha256>;
 
+const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024;
+const MAX_ERROR_SUMMARY_CHARS: usize = 256;
+const DEFAULT_IDEMPOTENCY_TTL_DAYS: i64 = 7;
+
+fn utc_timestamp(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    !(ip.is_unspecified()
+        || a == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_global_v4(v4);
+    }
+    let segs = ip.segments();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+    {
+        return false;
+    }
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        return false;
+    }
+    true
+}
+
+fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
+fn is_blocked_hostname(domain: &str) -> bool {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower == "local"
+        || lower == "internal"
+        || lower.strip_suffix(".localhost").is_some()
+        || lower.strip_suffix(".local").is_some()
+        || lower.strip_suffix(".internal").is_some()
+    {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return !is_global_ip(ip);
+    }
+    false
+}
+
+/// DNS resolver that enforces SSRF protections by rejecting any non-global resolved IP address
+/// (including IPv4-mapped IPv6 addresses) when `allow_local` is `false`.
+#[derive(Debug, Clone, Copy)]
+struct SafeDnsResolver {
+    allow_local: bool,
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_local = self.allow_local;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no DNS records found for webhook host",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            if !allow_local {
+                for addr in &addrs {
+                    if !is_global_ip(addr.ip()) {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("blocked webhook delivery to non-global IP {}", addr.ip()),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn build_http_client(allow_local: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver { allow_local }))
+        .build()
+        .expect("failed to build reqwest client")
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn sanitize_error_summary(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_SUMMARY_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Persisted webhook subscription row in the `slabs_webhooks` table.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+///
+/// `signing_secret` is omitted during JSON serialization and redacted in `Debug` output so
+/// returning `Json(webhook)` never leaks the secret.
+#[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct WebhookRecord {
     /// Unique webhook identifier (`whk_<ulid>`).
     pub id: String,
@@ -97,13 +257,29 @@ pub struct WebhookRecord {
     /// Destination HTTP or HTTPS callback URL.
     pub url: String,
     /// Random `whsec_<hex>` secret used to compute HMAC-SHA256 signatures.
+    #[serde(default, skip_serializing)]
     pub signing_secret: String,
     /// JSON array of subscribed action names (or `["*"]` for all actions).
     pub subscribed_actions_json: String,
     /// Whether this webhook receives deliveries.
     pub active: bool,
-    /// RFC 3339 creation timestamp.
+    /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
+}
+
+impl fmt::Debug for WebhookRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookRecord")
+            .field("id", &self.id)
+            .field("scope_id", &self.scope_id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("signing_secret", &"[REDACTED]")
+            .field("subscribed_actions_json", &self.subscribed_actions_json)
+            .field("active", &self.active)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// Persisted outbound webhook delivery attempt in the `slabs_webhook_deliveries` table.
@@ -125,68 +301,135 @@ pub struct WebhookDelivery {
     pub response_status: Option<i64>,
     /// Error description from the most recent failed attempt.
     pub last_error: Option<String>,
-    /// RFC 3339 timestamp when the delivery entered the queue.
+    /// RFC 3339 UTC timestamp when the delivery entered the queue.
     pub created_at: String,
-    /// RFC 3339 timestamp when the delivery succeeded.
+    /// RFC 3339 UTC timestamp when the delivery succeeded.
     pub delivered_at: Option<String>,
 }
 
 /// Manager for webhook subscriptions, transactional outbox dispatch, and signed HTTP delivery.
 ///
 /// Records HMAC-SHA256-signed deliveries inside SQLite transactions and posts them with
-/// `X-Slabs-Signature`, `X-Slabs-Event`, and `X-Slabs-Delivery` headers.
+/// `X-Slabs-Signature`, `X-Slabs-Event`, and `X-Slabs-Delivery` headers using an SSRF-hardened
+/// HTTP client.
 #[derive(Debug, Clone)]
 pub struct Webhooks {
     db: Db,
     jobs: Jobs,
+    allow_local: bool,
     http: reqwest::Client,
+    http_local: reqwest::Client,
 }
 
 impl Webhooks {
-    /// Create a webhook manager backed by `db` and `jobs` with a 10-second HTTP timeout.
+    /// Create a webhook manager backed by `db` and `jobs` with strict SSRF protection (`allow_local = false`),
+    /// no HTTP redirects, and a 10-second HTTP timeout.
     #[must_use]
     pub fn new(db: Db, jobs: Jobs) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("failed to build reqwest client");
-        Self { db, jobs, http }
+        Self {
+            db,
+            jobs,
+            allow_local: false,
+            http: build_http_client(false),
+            http_local: build_http_client(true),
+        }
     }
 
-    /// Validate and trim a webhook URL, requiring an `http://` or `https://` scheme and no whitespace.
-    pub fn validate_url(raw_url: &str) -> SlabResult<String> {
+    /// Configure whether local/private/HTTP webhook URLs are permitted (for local development and tests only).
+    #[must_use]
+    pub fn with_allow_local(mut self, allow_local: bool) -> Self {
+        self.allow_local = allow_local;
+        self
+    }
+
+    /// Validate a webhook URL using this manager's `allow_local` setting.
+    pub fn validate_url(&self, raw_url: &str) -> SlabResult<String> {
+        Self::validate_url_with_policy(raw_url, self.allow_local)
+    }
+
+    /// Validate and canonicalize a webhook URL under an explicit `allow_local` policy.
+    ///
+    /// Parses with [`url::Url::parse`], rejects embedded credentials (`user:pass@`), requires
+    /// `https://` unless `allow_local` is `true` (in which case `http://` is also permitted), and
+    /// rejects non-global IP literals and `localhost` / `*.local` / `*.internal` hostnames when
+    /// `allow_local` is `false`.
+    pub fn validate_url_with_policy(raw_url: &str, allow_local: bool) -> SlabResult<String> {
         let trimmed = raw_url.trim();
-        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-            return Err(SlabError::validation(
-                "url",
-                "must start with http:// or https://",
-            ));
-        }
-        if trimmed.len() < 12 || trimmed.contains(char::is_whitespace) {
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
             return Err(SlabError::validation("url", "must be a valid URL"));
         }
-        Ok(trimmed.to_string())
+
+        let parsed =
+            Url::parse(trimmed).map_err(|_| SlabError::validation("url", "must be a valid URL"))?;
+
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(SlabError::validation(
+                "url",
+                "must not contain embedded credentials",
+            ));
+        }
+
+        match parsed.scheme() {
+            "https" => {}
+            "http" if allow_local => {}
+            "http" => {
+                return Err(SlabError::validation("url", "must use https://"));
+            }
+            _ => {
+                return Err(SlabError::validation(
+                    "url",
+                    "must start with http:// or https://",
+                ));
+            }
+        }
+
+        let Some(host) = parsed.host() else {
+            return Err(SlabError::validation("url", "must include a valid host"));
+        };
+
+        if !allow_local {
+            match host {
+                Host::Ipv4(v4) => {
+                    if !is_global_v4(v4) {
+                        return Err(SlabError::validation(
+                            "url",
+                            "target IP address is not globally routable",
+                        ));
+                    }
+                }
+                Host::Ipv6(v6) => {
+                    if !is_global_v6(v6) {
+                        return Err(SlabError::validation(
+                            "url",
+                            "target IP address is not globally routable",
+                        ));
+                    }
+                }
+                Host::Domain(domain) => {
+                    if is_blocked_hostname(domain) {
+                        return Err(SlabError::validation("url", "target host is not allowed"));
+                    }
+                }
+            }
+        }
+
+        Ok(parsed.to_string())
     }
 
-    /// Return `true` when `url` targets `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, `[::1]`, or a `.local` host.
+    /// Return `true` when `url` targets a non-global IP literal (including loopback, private,
+    /// link-local, CGNAT, ULA, or IPv4-mapped IPv6) or a `localhost` / `.local` / `.internal` host,
+    /// or fails URL parsing.
     #[must_use]
     pub fn is_loopback_url(url: &str) -> bool {
-        let host = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("http://"))
-            .unwrap_or(url)
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        matches!(
-            host.as_str(),
-            "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]"
-        ) || host.strip_suffix(".local").is_some()
+        let Ok(parsed) = Url::parse(url.trim()) else {
+            return true;
+        };
+        match parsed.host() {
+            Some(Host::Ipv4(v4)) => !is_global_v4(v4),
+            Some(Host::Ipv6(v6)) => !is_global_v6(v6),
+            Some(Host::Domain(domain)) => is_blocked_hostname(domain),
+            None => true,
+        }
     }
 
     /// Compute the `sha256=<hex>` HMAC-SHA256 header value for `body` using `secret`.
@@ -200,9 +443,7 @@ impl Webhooks {
 
     /// Verify an inbound webhook HMAC-SHA256 signature header in constant time.
     ///
-    /// Strips `prefix` (for example `"sha256="`) from `signature_header`, decodes the hex digest,
-    /// and verifies it against the HMAC-SHA256 of `body` keyed by `secret` with
-    /// [`hmac::Mac::verify_slice`]. Returns `false` if the prefix does not match, the hex is
+    /// Returns `false` immediately if `secret` is empty, the prefix does not match, the hex is
     /// invalid, or the signature does not match.
     #[must_use]
     pub fn verify_incoming_hmac_sha256(
@@ -211,6 +452,9 @@ impl Webhooks {
         signature_header: &str,
         prefix: &str,
     ) -> bool {
+        if secret.is_empty() {
+            return false;
+        }
         let Some(hex_digest) = signature_header.strip_prefix(prefix) else {
             return false;
         };
@@ -231,27 +475,64 @@ impl Webhooks {
         Utc::now().timestamp().abs_diff(unix_ts) <= max_skew_secs.max(0).unsigned_abs()
     }
 
-    /// Claim an idempotency `(scope, key)` pair inside an open `SQLite` transaction.
+    /// Verify an inbound timestamp-bound HMAC-SHA256 webhook signature in constant time.
     ///
-    /// Runs `INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, created_at)` on `tx` and
-    /// returns `Ok(true)` when first claimed or `Ok(false)` on a duplicate replay.
+    /// First enforces [`Webhooks::verify_timestamp_window`] so replayed payloads outside
+    /// `max_skew_seconds` are rejected, then signs `{timestamp_unix}.` concatenated with `body`
+    /// and verifies against `provided_signature` using [`Webhooks::verify_incoming_hmac_sha256`].
+    #[must_use]
+    pub fn verify_signed_timestamped_webhook(
+        secret: &str,
+        timestamp_unix: i64,
+        max_skew_seconds: i64,
+        body: &[u8],
+        provided_signature: &str,
+        prefix: &str,
+    ) -> bool {
+        if !Self::verify_timestamp_window(timestamp_unix, max_skew_seconds) {
+            return false;
+        }
+        let mut signed = format!("{timestamp_unix}.").into_bytes();
+        signed.extend_from_slice(body);
+        Self::verify_incoming_hmac_sha256(secret, &signed, provided_signature, prefix)
+    }
+
+    /// Claim an idempotency `(scope, key)` pair inside an open `SQLite` transaction with a 7-day
+    /// expiration timestamp (`expires_at`).
+    ///
+    /// Returns `Ok(true)` when first claimed or `Ok(false)` on a duplicate replay.
     pub async fn claim_idempotency_in_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         scope: &str,
         key: &str,
     ) -> SlabResult<bool> {
-        let created_at = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let created_at = utc_timestamp(now);
+        let expires_at = utc_timestamp(now + ChronoDuration::days(DEFAULT_IDEMPOTENCY_TTL_DAYS));
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, created_at)
-             VALUES (?, ?, ?)",
+            "INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, expires_at, created_at)
+             VALUES (?, ?, ?, ?)",
         )
         .bind(scope)
         .bind(key)
+        .bind(&expires_at)
         .bind(&created_at)
         .execute(&mut **tx)
         .await?;
         Ok(res.rows_affected() == 1)
+    }
+
+    /// Delete all expired rows from `slabs_idempotency_keys` and return the number of rows removed.
+    pub async fn purge_expired_idempotency_keys(&self) -> SlabResult<u64> {
+        let now_str = utc_timestamp(Utc::now());
+        let res = sqlx::query(
+            "DELETE FROM slabs_idempotency_keys WHERE expires_at IS NOT NULL AND expires_at <= ?",
+        )
+        .bind(&now_str)
+        .execute(self.db.pool())
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Insert an active webhook subscription into `slabs_webhooks` with a random `whsec_<hex>` secret.
@@ -269,7 +550,7 @@ impl Webhooks {
                 "webhook name cannot be empty",
             ));
         }
-        let url = Self::validate_url(url)?;
+        let url = self.validate_url(url)?;
         if subscribed_actions.is_empty() {
             return Err(SlabError::validation(
                 "subscribed_actions",
@@ -283,7 +564,7 @@ impl Webhooks {
         let signing_secret = format!("whsec_{}", hex::encode(secret_bytes));
         let actions_json = serde_json::to_string(subscribed_actions)
             .map_err(|e| SlabError::internal(format!("serialize actions: {e}")))?;
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = utc_timestamp(Utc::now());
 
         sqlx::query(
             "INSERT INTO slabs_webhooks
@@ -333,7 +614,7 @@ impl Webhooks {
         .fetch_all(&mut **tx)
         .await?;
 
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = utc_timestamp(Utc::now());
         let envelope = json!({
             "action": action,
             "scope_id": scope_id,
@@ -385,8 +666,9 @@ impl Webhooks {
 
     /// Send a signed HTTP POST request for `delivery_id` and update its row in `slabs_webhook_deliveries`.
     ///
-    /// Rejects loopback and `.local` URLs with [`SlabError::Forbidden`] unless `allow_local` is `true`.
-    /// Marks the delivery `delivered` on 2xx responses and `failed` on transport or non-2xx errors.
+    /// Enforces URL and DNS SSRF checks (blocking HTTP redirects and all non-global IPs unless
+    /// `allow_local` is `true`), caps response reading to 2 KiB, and marks the delivery `delivered`
+    /// on 2xx responses or `failed` on transport or non-2xx errors.
     pub async fn deliver_http(&self, delivery_id: &str, allow_local: bool) -> SlabResult<i64> {
         let row: Option<(String, String, String, String)> = sqlx::query_as(
             "SELECT w.url, d.action, d.payload_json, d.signature
@@ -395,7 +677,7 @@ impl Webhooks {
              WHERE d.id = ?",
         )
         .bind(delivery_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(self.db.reader())
         .await?;
 
         let Some((url, action, payload_json, signature)) = row else {
@@ -404,14 +686,19 @@ impl Webhooks {
             )));
         };
 
-        if !allow_local && Self::is_loopback_url(&url) {
-            let msg = "refusing to deliver webhook to loopback/local address";
-            self.mark_failed(delivery_id, None, msg).await?;
+        if let Err(validation_err) = Self::validate_url_with_policy(&url, allow_local) {
+            let msg = format!("refusing webhook delivery: {validation_err}");
+            self.mark_failed(delivery_id, None, &msg).await?;
             return Err(SlabError::forbidden(msg));
         }
 
-        let resp = match self
-            .http
+        let client = if allow_local {
+            &self.http_local
+        } else {
+            &self.http
+        };
+
+        let resp = match client
             .post(&url)
             .header("content-type", "application/json")
             .header("x-slabs-event", &action)
@@ -429,25 +716,33 @@ impl Webhooks {
             }
         };
 
-        let status_code = i64::from(resp.status().as_u16());
-        if resp.status().is_success() {
+        let status = resp.status();
+        let status_code = i64::from(status.as_u16());
+        if status.is_success() {
             self.mark_delivered(delivery_id, status_code).await?;
             Ok(status_code)
         } else {
-            let body = resp.text().await.unwrap_or_default();
-            let msg = format!("non-2xx response ({status_code}): {body}");
+            let raw_body = read_body_capped(resp, MAX_RESPONSE_BODY_BYTES).await;
+            let summary = sanitize_error_summary(&raw_body);
+            let msg = if summary.is_empty() {
+                format!("HTTP {status_code}")
+            } else {
+                format!("HTTP {status_code}: {summary}")
+            };
             self.mark_failed(delivery_id, Some(status_code), &msg)
                 .await?;
             Err(SlabError::internal(msg))
         }
     }
 
-    /// Return up to `limit` deliveries for `webhook_id` ordered from newest to oldest `created_at`.
+    /// Return up to `limit` (clamped to `1..=500`) deliveries for `webhook_id` on the read pool,
+    /// ordered from newest to oldest `created_at`.
     pub async fn list_deliveries(
         &self,
         webhook_id: &str,
         limit: i64,
     ) -> SlabResult<Vec<WebhookDelivery>> {
+        let clamped_limit = limit.clamp(1, 500);
         let rows: Vec<WebhookDelivery> = sqlx::query_as(
             "SELECT id, webhook_id, action, payload_json, signature, status, response_status, last_error, created_at, delivered_at
              FROM slabs_webhook_deliveries
@@ -456,15 +751,55 @@ impl Webhooks {
              LIMIT ?",
         )
         .bind(webhook_id)
-        .bind(limit)
-        .fetch_all(self.db.pool())
+        .bind(clamped_limit)
+        .fetch_all(self.db.reader())
+        .await?;
+        Ok(rows)
+    }
+
+    /// Return up to `limit` (clamped to `1..=500`) deliveries for `webhook_id` scoped to `scope_id`.
+    ///
+    /// Verifies that `webhook_id` belongs to `scope_id` in `slabs_webhooks` and returns
+    /// [`SlabError::NotFound`] (`"webhook not found"`) if it does not exist or belongs to another
+    /// scope, preventing cross-tenant delivery IDOR.
+    pub async fn list_deliveries_for_scope(
+        &self,
+        scope_id: &str,
+        webhook_id: &str,
+        limit: i64,
+    ) -> SlabResult<Vec<WebhookDelivery>> {
+        let owned: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM slabs_webhooks WHERE id = ? AND scope_id = ?")
+                .bind(webhook_id)
+                .bind(scope_id)
+                .fetch_optional(self.db.reader())
+                .await?;
+
+        if owned.is_none() {
+            return Err(SlabError::not_found("webhook not found"));
+        }
+
+        let clamped_limit = limit.clamp(1, 500);
+        let rows: Vec<WebhookDelivery> = sqlx::query_as(
+            "SELECT d.id, d.webhook_id, d.action, d.payload_json, d.signature, d.status,
+                    d.response_status, d.last_error, d.created_at, d.delivered_at
+             FROM slabs_webhook_deliveries d
+             JOIN slabs_webhooks w ON w.id = d.webhook_id
+             WHERE d.webhook_id = ? AND w.scope_id = ?
+             ORDER BY d.created_at DESC
+             LIMIT ?",
+        )
+        .bind(webhook_id)
+        .bind(scope_id)
+        .bind(clamped_limit)
+        .fetch_all(self.db.reader())
         .await?;
         Ok(rows)
     }
 
     /// Mark `delivery_id` as `delivered` with `response_status` and clear `last_error`.
     pub async fn mark_delivered(&self, delivery_id: &str, response_status: i64) -> SlabResult<()> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = utc_timestamp(Utc::now());
         sqlx::query(
             "UPDATE slabs_webhook_deliveries
              SET status = 'delivered', response_status = ?, last_error = NULL, delivered_at = ?
@@ -541,7 +876,7 @@ mod tests {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
         let jobs = Jobs::new(db.clone());
-        let webhooks = Webhooks::new(db.clone(), jobs);
+        let webhooks = Webhooks::new(db.clone(), jobs).with_allow_local(true);
 
         let hook = webhooks
             .register(
@@ -553,6 +888,14 @@ mod tests {
             .await
             .unwrap();
 
+        // Debug and JSON serialization must never leak signing_secret.
+        let dbg = format!("{hook:?}");
+        assert!(!dbg.contains(&hook.signing_secret));
+        assert!(dbg.contains("[REDACTED]"));
+        let serialized = serde_json::to_string(&hook).unwrap();
+        assert!(!serialized.contains(&hook.signing_secret));
+        assert!(!serialized.contains("signing_secret"));
+
         let mut tx = db.begin().await.unwrap();
         let ids = webhooks
             .dispatch_in_tx(&mut tx, "brd_1", "card_closed", &json!({ "number": 42 }))
@@ -561,10 +904,10 @@ mod tests {
         tx.commit().await.unwrap();
         assert_eq!(ids.len(), 1);
 
-        // SSRF guard blocks loopback unless explicitly allowed
+        // SSRF guard blocks loopback unless explicitly allowed.
         assert!(webhooks.deliver_http(&ids[0], false).await.is_err());
 
-        // With allow_local = true, live HTTP POST delivers and verifies HMAC signature
+        // With allow_local = true, live HTTP POST delivers and verifies HMAC signature.
         let status = webhooks.deliver_http(&ids[0], true).await.unwrap();
         assert_eq!(status, 200);
 
@@ -580,11 +923,56 @@ mod tests {
     }
 
     #[test]
-    fn verify_incoming_hmac_sha256_validates_and_rejects_invalid_inputs() {
+    fn ssrf_url_validation_blocks_non_global_ips_credentials_and_plain_http() {
+        let blocked = [
+            "http://hooks.example.com/cb",
+            "https://user:pass@hooks.example.com/cb",
+            "https://[::1]/cb",
+            "https://127.0.0.1/cb",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://100.64.0.1/cgnat",
+            "https://[::ffff:127.0.0.1]/cb",
+            "https://[::ffff:169.254.169.254]/cb",
+            "https://[fe80::1]/cb",
+            "https://[fc00::1]/cb",
+            "https://localhost/cb",
+            "https://service.local/cb",
+            "https://metadata.google.internal/cb",
+            "https://2130706433/cb",
+        ];
+        for url in blocked {
+            assert!(
+                Webhooks::validate_url_with_policy(url, false).is_err(),
+                "expected SSRF guard to reject {url}"
+            );
+        }
+
+        // Public HTTPS URL passes.
+        assert!(Webhooks::validate_url_with_policy("https://hooks.example.com/cb", false).is_ok());
+
+        // IPv4-mapped IPv6 global helper checks.
+        assert!(!is_global_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!is_global_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(is_global_ip("::ffff:93.184.216.34".parse().unwrap()));
+        assert!(is_global_ip("93.184.216.34".parse().unwrap()));
+    }
+
+    #[test]
+    fn verify_incoming_hmac_sha256_validates_and_rejects_empty_secret_and_invalid_inputs() {
         let secret = "whsec_test_secret";
         let body = br#"{"event":"invoice.paid","amount":2500}"#;
         let valid_sig = Webhooks::sign_payload(secret, std::str::from_utf8(body).unwrap());
         let raw_hex = valid_sig.strip_prefix("sha256=").unwrap();
+
+        // Empty secret MUST always return false, even with a matching HMAC over "".
+        let empty_sig = Webhooks::sign_payload("", std::str::from_utf8(body).unwrap());
+        assert!(!Webhooks::verify_incoming_hmac_sha256(
+            "", body, &empty_sig, "sha256=",
+        ));
 
         assert!(Webhooks::verify_incoming_hmac_sha256(
             secret, body, &valid_sig, "sha256=",
@@ -639,20 +1027,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claim_idempotency_in_tx_claims_once_and_rejects_replays() {
+    async fn claim_idempotency_in_tx_claims_once_rejects_replays_and_purges_expired() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
-                scope TEXT NOT NULL,
-                key TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (scope, key)
-            )",
-        )
-        .execute(db.pool())
-        .await
-        .unwrap();
 
         let jobs = Jobs::new(db.clone());
         let webhooks = Webhooks::new(db.clone(), jobs);
@@ -680,6 +1057,18 @@ mod tests {
             .unwrap());
         tx2.commit().await.unwrap();
 
+        // Insert an already-expired idempotency key and verify purge removes only expired rows.
+        sqlx::query(
+            "INSERT INTO slabs_idempotency_keys (scope, key, expires_at, created_at)
+             VALUES ('stripe', 'evt_old', '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let purged = webhooks.purge_expired_idempotency_keys().await.unwrap();
+        assert_eq!(purged, 1);
+
         // Rolled-back claim does not persist.
         let mut tx3 = db.begin().await.unwrap();
         assert!(webhooks
@@ -694,5 +1083,117 @@ mod tests {
             .await
             .unwrap());
         tx4.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_deliveries_for_scope_enforces_scope_ownership() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let jobs = Jobs::new(db.clone());
+        let webhooks = Webhooks::new(db.clone(), jobs);
+
+        let hook_a = webhooks
+            .register(
+                "org_alpha",
+                "Alpha Hook",
+                "https://hooks.example.com/alpha",
+                &["order.created".to_string()],
+            )
+            .await
+            .unwrap();
+        let hook_empty = webhooks
+            .register(
+                "org_alpha",
+                "Alpha Idle Hook",
+                "https://hooks.example.com/idle",
+                &["invoice.voided".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let mut tx = db.begin().await.unwrap();
+        webhooks
+            .dispatch_in_tx(&mut tx, "org_alpha", "order.created", &json!({ "id": 1 }))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // Owner scope sees deliveries.
+        let deliveries = webhooks
+            .list_deliveries_for_scope("org_alpha", &hook_a.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].webhook_id, hook_a.id);
+
+        // Owned hook with no deliveries returns empty list cleanly.
+        let idle = webhooks
+            .list_deliveries_for_scope("org_alpha", &hook_empty.id, 10)
+            .await
+            .unwrap();
+        assert!(idle.is_empty());
+
+        // Different scope or nonexistent webhook returns 404 Not Found.
+        let wrong_scope = webhooks
+            .list_deliveries_for_scope("org_beta", &hook_a.id, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_scope.status_code(), axum::http::StatusCode::NOT_FOUND);
+
+        let missing = webhooks
+            .list_deliveries_for_scope("org_alpha", "whk_missing", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status_code(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn verify_signed_timestamped_webhook_binds_timestamp_and_rejects_replay() {
+        let secret = "whsec_inbound_provider_secret";
+        let body = br#"{"event":"payment.succeeded","id":"evt_123"}"#;
+        let now = Utc::now().timestamp();
+
+        let signed_payload = format!("{now}.{}", std::str::from_utf8(body).unwrap());
+        let valid_sig = Webhooks::sign_payload(secret, &signed_payload);
+        let raw_hex = valid_sig.strip_prefix("sha256=").unwrap();
+        let v1_sig = format!("v1={raw_hex}");
+
+        assert!(Webhooks::verify_signed_timestamped_webhook(
+            secret, now, 300, body, &valid_sig, "sha256="
+        ));
+        assert!(Webhooks::verify_signed_timestamped_webhook(
+            secret, now, 300, body, &v1_sig, "v1="
+        ));
+
+        // Tampered timestamp with original signature must fail.
+        assert!(!Webhooks::verify_signed_timestamped_webhook(
+            secret,
+            now - 1,
+            300,
+            body,
+            &valid_sig,
+            "sha256="
+        ));
+
+        // Valid signature over a stale timestamp must fail window check.
+        let stale_ts = now - 600;
+        let stale_payload = format!("{stale_ts}.{}", std::str::from_utf8(body).unwrap());
+        let stale_sig = Webhooks::sign_payload(secret, &stale_payload);
+        assert!(!Webhooks::verify_signed_timestamped_webhook(
+            secret, stale_ts, 300, body, &stale_sig, "sha256="
+        ));
+
+        // Tampered body or wrong secret must fail.
+        assert!(!Webhooks::verify_signed_timestamped_webhook(
+            secret,
+            now,
+            300,
+            br#"{"event":"payment.succeeded","id":"evt_tampered"}"#,
+            &valid_sig,
+            "sha256="
+        ));
+        assert!(!Webhooks::verify_signed_timestamped_webhook(
+            "", now, 300, body, &valid_sig, "sha256="
+        ));
     }
 }

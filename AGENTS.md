@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Slabs is an MIT-licensed Rust web framework built around self-contained Transaction Scripts, raw SQL, and compile-time file discovery. Follow these rules when modifying core crates in `crates/` or building applications on Slabs.
+Slabs is an MIT-licensed Rust web framework built around self-contained Transaction Scripts, raw SQL, and compile-time file discovery. Read [`DOCTRINE.md`](DOCTRINE.md) for the architectural principles, and follow these rules when modifying core crates in `crates/` or building applications on Slabs.
 
 ## Core architecture rules
 
@@ -11,35 +11,39 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 ## Agent skills in this repository
 
-Three procedural skills live in `skills/` for multi-step Slabs workflows:
+Five procedural skills live in `skills/` for multi-step Slabs workflows (and `slabs new app` bundles all five into `.claude/skills/`):
 
 - [`skills/add-slab/SKILL.md`](skills/add-slab/SKILL.md): end-to-end procedure for authoring and testing a new slab.
-- [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
+- [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): expand-and-contract schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
 - [`skills/review-slab/SKILL.md`](skills/review-slab/SKILL.md): audit checklist for Slabs-specific database, security, and formatting pitfalls.
+- [`skills/deploy-app/SKILL.md`](skills/deploy-app/SKILL.md): production pre-flight checks, zero-downtime deployment, and rollback checklist for Kamal 2, Fly.io, and VPS hosts.
+- [`skills/fix-incident/SKILL.md`](skills/fix-incident/SKILL.md): closed-loop triage, reproduction, query-plan inspection, and fix workflow for runtime errors and slow routes.
 
 ## Database and transaction rules
 
 1. **Read `schema.sql` first.** `schema.sql` is the single-file ground truth for every table, column, and index in an app. Refresh it after migrations with `slabs db dump-schema`.
-2. **Use parameterized SQL only.** Use `sqlx::query` / `sqlx::query_as` (or compile-time checked `sqlx::query!` / `sqlx::query_as!` after running `slabs db prepare`). Never interpolate untrusted input into SQL strings. Escape FTS5 search input with `slabs::db::fts5_query`.
+2. **Use parameterized SQL only.** Use `sqlx::query` / `sqlx::query_as` (or compile-time checked `sqlx::query!` / `sqlx::query_as!` after running `slabs db prepare`). Never interpolate untrusted input into SQL strings with `format!(` or `+`. Escape FTS5 search input with `slabs::db::fts5_query`.
 3. **Use the right SQLite WAL pool.** `AppCtx.db` is SQLite (`slabs_db::Db`); `slabs_db::PgDb` provides standalone PostgreSQL pools and migrations. File-backed SQLite databases open two pools:
    - `ctx.db.reader()` is a 16-connection `read_only(true)` pool for concurrent `SELECT` queries.
    - `ctx.db.writer()` (alias `ctx.db.pool()`) is the 1-connection writer pool for single-statement writes.
    - `ctx.db.begin().await?` opens a `BEGIN IMMEDIATE` transaction on the writer pool to prevent `SQLITE_BUSY_SNAPSHOT` write-upgrade deadlocks.
    - In-memory test databases (`sqlite::memory:`) share one connection across both pools automatically.
-4. **Commit side effects atomically.** Enqueue background jobs inside the domain transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`. `ctx.mail.send(...)` writes outside your transaction, so enqueue a job inside `tx` when email delivery must be atomic with a database write.
-5. **System tables managed by Slabs.** Slabs creates and migrates these tables on boot: `slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, and `slabs_webhook_deliveries`. User accounts live in the application's own `users` table.
+4. **Commit side effects atomically.** Enqueue background jobs inside the domain transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`, queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`, and write audit entries with `ctx.audit.record_in_tx(&mut tx, ...)`. `ctx.mail.send(...)` writes outside your transaction, so enqueue a job inside `tx` when email delivery must be atomic with a database write.
+5. **System tables managed by Slabs.** Slabs creates and migrates 12 tables on boot: `slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, and `slabs_incidents`. User accounts live in the application's own `users` table.
+6. **Verify query plans in tests.** Use `Db::explain_query_plan` inside co-located tests to confirm slow queries use an index (`USING INDEX`) instead of a SQLite `SCAN` full table scan.
 
 ## HTTP, auth, and security rules
 
 1. **Use Axum 0.8 route syntax.** Write path parameters as `{id}` and wildcards as `{*path}`, never `:id` or `*path`. Multiple slab files may declare different HTTP methods on the same path; `slabs-http` merges them into one `MethodRouter`.
-2. **Put guards on line 1 of `handle`.** Call authentication and rate-limit checks explicitly at the top of the handler (extract `jar: CookieJar` and `headers: axum::http::HeaderMap` as needed):
+2. **Put guards on line 1 of `handle`.** Call authentication, ownership, and rate-limit checks explicitly at the top of the handler (extract `jar: CookieJar` and `headers: axum::http::HeaderMap` as needed):
    - Cookie session: `let session = ctx.auth.require_session(&jar).await?;`
    - Admin session: `let session = ctx.auth.require_admin(&jar).await?;`
    - Cookie or Bearer token: `let principal = ctx.auth.require_auth(&jar, &headers).await?;`
    - Write-scoped Bearer or cookie: `let principal = ctx.auth.require_write_auth(&jar, &headers).await?;`
    - Fixed-window in-memory rate limit (single-process, returns HTTP 429 with `Retry-After`): `ctx.rate_limit.check(&key, max_requests, window_secs)?;`
-3. **Built-in framework routes.** Every Slabs router mounts `GET /_slabs/health`, `GET /_slabs/manifest`, `GET /_slabs/mail`, `GET /_slabs/vendor/{*path}`, and `GET /assets/{hash}/{*path}`.
-4. **Middleware behavior.** Responses use gzip and brotli compression, ULID `X-Request-Id` (`req_...`), `CorsLayer::permissive()`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, a 25 MiB request body limit, and graceful shutdown on `SIGINT` and `SIGTERM`. Set `SLABS_LOG_FORMAT=json` for JSON logs.
+3. **Built-in framework routes.** Every Slabs router mounts `GET /_slabs/health`, `GET /health/ready`, `GET /_slabs/metrics` (with per-route latency histograms), `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, `POST /_slabs/incidents/{id}/resolve`, `POST /_slabs/client-errors`, `GET /_slabs/manifest`, `GET /_slabs/openapi.json`, `GET /_slabs/mail`, `GET /_slabs/vendor/{*path}`, and `GET /assets/{hash}/{*path}`.
+4. **Fail-closed production defaults.** `AppEnv` (`SLABS_ENV=development|staging|production`) refuses to boot in `staging` or `production` without a random `SLABS_SECRET_KEY` of at least 32 bytes. Middleware applies gzip and brotli compression, ULID `X-Request-Id` (`req_...`), Fetch Metadata CSRF checks on state-changing browser requests, opt-in CORS via `SLABS_CORS_ORIGINS`, gated proxy header trust via `SLABS_TRUST_PROXY`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, a 25 MiB request body limit, and graceful shutdown on `SIGINT` and `SIGTERM`. Set `SLABS_LOG_FORMAT=json` for JSON logs.
+5. **No panics or raw HTML escapes without justification.** Never call `.unwrap()` or `.expect()` outside `#[cfg(test)]` in `slabs/` or `jobs/`. Never call `PreEscaped(` outside `#[cfg(test)]` without a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
 
 ## Frontend rules
 
@@ -50,8 +54,8 @@ Three procedural skills live in `skills/` for multi-step Slabs workflows:
 
 ## Testing, formatting, and lint policy
 
-1. **Test every slab in isolation.** Add a co-located `#[cfg(test)] mod tests` at the bottom of each slab using `crate::test_app().await`. Each test boots an isolated in-memory SQLite database and temp blob directory and runs in parallel via `cargo nextest run`.
-2. **Always run `slabs fmt`, not only `cargo fmt`.** Because `slabs/` and `jobs/` are loaded via `include!(concat!(env!("OUT_DIR"), "/discovered_slabs.rs"))`, `cargo fmt` does not traverse them. Run `slabs fmt` (or `slabs fmt --check`) in Slabs applications to format both the crate and every discovered slab and job file.
+1. **Test every slab in isolation.** Add a co-located `#[cfg(test)] mod tests` at the bottom of each slab using `crate::test_app().await` (gated with `#[cfg(test)]` in `src/lib.rs`). Each test boots an isolated in-memory SQLite database and temp blob directory and runs in parallel via `cargo nextest run`.
+2. **Always run `slabs fmt` instead of `cargo fmt` alone.** Because `slabs/` and `jobs/` are loaded via `include!(concat!(env!("OUT_DIR"), "/discovered_slabs.rs"))`, `cargo fmt` does not traverse them. Run `slabs fmt` (or `slabs fmt --check`) in Slabs applications to format both the crate and every discovered slab and job file.
 3. **Two-tier Clippy and idiomatic Rust policy:**
    - **Core crates (`crates/*`):** Inherit `[workspace.lints]` with `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, and `clippy::pedantic`. Every public item must have concise Rustdocs, every public type must implement `Debug`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` must pass.
    - **Apps (`slabs new app` and `slabs-examples`):** Use gentle guardrails (`unsafe_code = "forbid"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`).
@@ -59,8 +63,11 @@ Three procedural skills live in `skills/` for multi-step Slabs workflows:
 ## Commands
 
 ```bash
-# Run the full 5-step CI suite (fmt, clippy, rustdoc, doctests, nextest)
+# Run the full 6-step CI suite (fmt, [security] scan, clippy, rustdoc, doctests, nextest)
 mise exec -- cargo run -q -p slabs-cli -- check
+
+# Run local environment and security diagnostics
+mise exec -- cargo run -q -p slabs-cli -- doctor
 
 # Run individual checks
 mise exec -- cargo test --doc --workspace
@@ -69,8 +76,13 @@ mise exec -- cargo fmt --all
 mise exec -- cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" mise exec -- cargo doc --workspace --no-deps
 
-# Create a new starter app, slab, or background job
+# Create a new starter app, slab, background job, or deployment template
 mise exec -- cargo run -p slabs-cli -- new app my_app
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new slab rooms rename_room --method patch --path /api/rooms/{room_id}
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new job cleanup_sessions
+mise exec -- cargo run -p slabs-cli -- --app-dir my_app deploy init --target kamal
+
+# Inspect live production incidents and per-route latency percentiles
+mise exec -- cargo run -p slabs-cli -- incidents list --url http://127.0.0.1:3000
+mise exec -- cargo run -p slabs-cli -- incidents perf --url http://127.0.0.1:3000
 ```

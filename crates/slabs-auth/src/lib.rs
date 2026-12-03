@@ -3,25 +3,27 @@
 //! # What this crate owns
 //!
 //! - Types: [`Auth`], [`Session`], [`Principal`], [`MagicLinkIssued`], [`MagicLinkConsumed`],
-//!   [`AccessTokenIssued`], and [`SESSION_COOKIE_NAME`] (`"slabs_session"`).
+//!   [`AccessTokenIssued`], [`SESSION_COOKIE_NAME`] (`"slabs_session"`), and
+//!   [`HOST_SESSION_COOKIE_NAME`] (`"__Host-slabs_session"`).
 //! - Framework SQLite tables created by `slabs_db::Db::init_system_tables`:
 //!   - `slabs_sessions`: SHA-256 hashed browser session tokens, `user_id`, `role`, and `expires_at`.
-//!   - `slabs_magic_links`: SHA-256 hashed 6-character verification codes, normalized `email`, `purpose`, and `expires_at`.
+//!   - `slabs_magic_links`: domain-separated HMAC-SHA256 hashed 6-character verification codes bound to
+//!     normalized `email` and `purpose`, plus `expires_at`.
 //!   - `slabs_access_tokens`: SHA-256 hashed `Authorization: Bearer` tokens, `user_id`, `role`, `permission`, `last_used_at`, and `expires_at`.
 //! - User accounts live in your application's own `users` table in your SQL migrations. This crate does not own a `users` table.
 //!
 //! # Agent invariants
 //!
 //! - Put an explicit auth guard on line 1 of every protected slab handler. Do not rely on hidden middleware or callbacks.
-//!   - [`Auth::require_session`]: requires a valid `slabs_session` cookie (HTTP 401 when missing or expired).
+//!   - [`Auth::require_session`]: requires a valid session cookie (HTTP 401 when missing or expired).
 //!   - [`Auth::require_admin`]: requires a valid session with `role == "admin"` (HTTP 401 or 403).
-//!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a `slabs_session` cookie (HTTP 401).
+//!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
-//! - Hash passwords with [`Auth::hash_password`] (`Argon2id` with a random OS salt) and verify with [`Auth::verify_password`].
-//! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`). [`Auth::consume_magic_link`] strips non-alphanumeric characters, uppercases the input, hashes with SHA-256, and runs `DELETE ... RETURNING` so every code is single-use.
+//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and 1024-byte cap) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
+//! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`), hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token and does not fall back to a session cookie on failure.
-//! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction.
+//! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction, and [`Auth::rotate_session`] on login or privilege escalation.
 //!
 //! # Example
 //!
@@ -45,11 +47,11 @@
 
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
+    Algorithm, Argon2,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap};
 use rand_core::{OsRng, RngCore};
@@ -58,9 +60,35 @@ use sha2::{Digest, Sha256};
 use slabs_core::{id, SlabError, SlabResult};
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
+use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MAX_PASSWORD_BYTES: usize = 1024;
+const DEFAULT_SESSION_TTL_DAYS: i64 = 30;
+const MAGIC_LINK_MAX_ATTEMPTS: u32 = 5;
+const MAGIC_LINK_LOCKOUT_WINDOW: StdDuration = StdDuration::from_secs(15 * 60);
+const ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS: i64 = 5 * 60;
+
+static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
+
+fn dummy_password_hash() -> &'static str {
+    DUMMY_PASSWORD_HASH.get_or_init(|| {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(b"slabs-dummy-password-for-constant-time-verify", &salt)
+            .expect("dummy Argon2id hash generation must succeed")
+            .to_string()
+    })
+}
+
+fn utc_timestamp(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
 
 #[derive(Serialize)]
 struct SignedTokenEnvelopeRef<'a, T: ?Sized> {
@@ -76,8 +104,11 @@ struct SignedTokenEnvelope<T> {
     d: T,
 }
 
-/// Cookie name used to store browser session tokens.
+/// Cookie name used to store browser session tokens when `cookie_secure` is `false`.
 pub const SESSION_COOKIE_NAME: &str = "slabs_session";
+
+/// Host-prefixed cookie name used when `cookie_secure` is `true` (`__Host-` prefix prevents subdomain injection).
+pub const HOST_SESSION_COOKIE_NAME: &str = "__Host-slabs_session";
 
 /// Active browser session persisted in the `slabs_sessions` table.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -88,9 +119,9 @@ pub struct Session {
     pub user_id: String,
     /// Role assigned to the user when the session was created (e.g. `"member"`, `"admin"`).
     pub role: String,
-    /// RFC 3339 timestamp after which the session is no longer valid.
+    /// RFC 3339 UTC timestamp after which the session is no longer valid.
     pub expires_at: String,
-    /// RFC 3339 timestamp when the session was created.
+    /// RFC 3339 UTC timestamp when the session was created.
     pub created_at: String,
 }
 
@@ -108,7 +139,7 @@ pub struct Principal {
 }
 
 /// Result returned when a new one-time magic link code is issued.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MagicLinkIssued {
     /// Prefixed magic-link record identifier (`mlk_...`).
     pub id: String,
@@ -118,8 +149,20 @@ pub struct MagicLinkIssued {
     pub purpose: String,
     /// Plaintext one-time verification code to deliver to the user.
     pub code: String,
-    /// RFC 3339 timestamp when the code expires.
+    /// RFC 3339 UTC timestamp when the code expires.
     pub expires_at: String,
+}
+
+impl fmt::Debug for MagicLinkIssued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MagicLinkIssued")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("purpose", &self.purpose)
+            .field("code", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Verified metadata returned after atomically consuming a magic link code.
@@ -134,7 +177,7 @@ pub struct MagicLinkConsumed {
 }
 
 /// Result returned when a new personal access token is issued.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AccessTokenIssued {
     /// Prefixed access-token record identifier (`pat_...`).
     pub id: String,
@@ -148,15 +191,30 @@ pub struct AccessTokenIssued {
     pub token: String,
 }
 
+impl fmt::Debug for AccessTokenIssued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessTokenIssued")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("description", &self.description)
+            .field("permission", &self.permission)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Explicit authentication and session service backed by `slabs_sessions`, `slabs_magic_links`, and `slabs_access_tokens`.
 ///
-/// Supports `Argon2id` password hashing, single-use 6-character magic links, `HttpOnly` browser
-/// session cookies, SHA-256 hashed `Authorization: Bearer` tokens, and HMAC-SHA256 signing.
+/// Supports async `Argon2id` password hashing, single-use 6-character magic links bound to
+/// `(email, purpose)`, `HttpOnly` browser session cookies, SHA-256 hashed `Authorization: Bearer`
+/// tokens, and domain-separated HMAC-SHA256 signing.
 #[derive(Clone)]
 pub struct Auth {
     db: Option<Db>,
     secret_key: String,
     cookie_secure: bool,
+    password_permits: Arc<Semaphore>,
+    magic_link_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
 impl fmt::Debug for Auth {
@@ -165,11 +223,16 @@ impl fmt::Debug for Auth {
             .field("db", &self.db)
             .field("secret_key", &"<redacted>")
             .field("cookie_secure", &self.cookie_secure)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl Auth {
+    fn default_password_permits() -> Arc<Semaphore> {
+        let permits = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
+        Arc::new(Semaphore::new(permits))
+    }
+
     /// Create an [`Auth`] service backed by `db`, using `secret_key` for HMAC signing and `cookie_secure` for the cookie `Secure` flag.
     #[must_use]
     pub fn new(db: Db, secret_key: impl Into<String>, cookie_secure: bool) -> Self {
@@ -177,6 +240,8 @@ impl Auth {
             db: Some(db),
             secret_key: secret_key.into(),
             cookie_secure,
+            password_permits: Self::default_password_permits(),
+            magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -187,6 +252,8 @@ impl Auth {
             db: None,
             secret_key: secret_key.into(),
             cookie_secure,
+            password_permits: Self::default_password_permits(),
+            magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -196,32 +263,106 @@ impl Auth {
         self.cookie_secure
     }
 
+    /// Return the active session cookie name (`"__Host-slabs_session"` when `cookie_secure` is `true`,
+    /// or `"slabs_session"` when `false`).
+    #[must_use]
+    pub fn session_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            HOST_SESSION_COOKIE_NAME
+        } else {
+            SESSION_COOKIE_NAME
+        }
+    }
+
     fn db(&self) -> SlabResult<&Db> {
         self.db
             .as_ref()
             .ok_or_else(|| SlabError::internal("Auth requires a database connection"))
     }
 
-    /// Hash a plaintext password with `Argon2id` and a random OS salt, returning a PHC string.
-    pub fn hash_password(&self, password: &str) -> SlabResult<String> {
-        let salt = SaltString::generate(&mut OsRng);
-        Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map(|h| h.to_string())
-            .map_err(|e| SlabError::internal(format!("password hashing failed: {e}")))
+    /// Hash a plaintext password asynchronously with `Argon2id` and a random OS salt, returning a PHC string.
+    ///
+    /// Rejects passwords exceeding 1024 bytes and runs hashing inside `tokio::task::spawn_blocking`
+    /// guarded by a bounded concurrency semaphore so CPU-heavy hashing cannot starve the async runtime.
+    pub async fn hash_password(&self, password: &str) -> SlabResult<String> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(SlabError::bad_request("password exceeds maximum length"));
+        }
+        let _permit = self
+            .password_permits
+            .acquire()
+            .await
+            .map_err(|_| SlabError::internal("password hashing semaphore closed"))?;
+        let password_owned = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let salt = SaltString::generate(&mut OsRng);
+            Argon2::default()
+                .hash_password(password_owned.as_bytes(), &salt)
+                .map(|h| h.to_string())
+                .map_err(|e| SlabError::internal(format!("password hashing failed: {e}")))
+        })
+        .await
+        .map_err(|e| SlabError::internal(format!("password hashing task failed: {e}")))?
     }
 
-    /// Verify a plaintext password against a stored `Argon2id` PHC hash string.
-    pub fn verify_password(&self, password: &str, password_hash: &str) -> bool {
-        let Ok(parsed) = PasswordHash::new(password_hash) else {
-            return false;
-        };
-        Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok()
+    /// Verify a plaintext password asynchronously against a stored `Argon2id` PHC hash string.
+    ///
+    /// Rejects passwords exceeding 1024 bytes, requires the parsed PHC hash to use
+    /// [`argon2::Algorithm::Argon2id`], and executes verification inside `tokio::task::spawn_blocking`
+    /// guarded by the password semaphore.
+    pub async fn verify_password(&self, password: &str, encoded_hash: &str) -> SlabResult<bool> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(SlabError::bad_request("password exceeds maximum length"));
+        }
+        let _permit = self
+            .password_permits
+            .acquire()
+            .await
+            .map_err(|_| SlabError::internal("password verification semaphore closed"))?;
+        let password_owned = password.to_owned();
+        let hash_owned = encoded_hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Ok(parsed) = PasswordHash::new(&hash_owned) else {
+                return false;
+            };
+            let Ok(alg) = Algorithm::try_from(parsed.algorithm) else {
+                return false;
+            };
+            if alg != Algorithm::Argon2id {
+                return false;
+            }
+            Argon2::default()
+                .verify_password(password_owned.as_bytes(), &parsed)
+                .is_ok()
+        })
+        .await
+        .map_err(|e| SlabError::internal(format!("password verification task failed: {e}")))
     }
 
-    /// Compute the hex-encoded SHA-256 digest of a raw token or verification code.
+    /// Verify a plaintext password against an optional stored `Argon2id` hash in constant time
+    /// with respect to user existence.
+    ///
+    /// When `encoded_hash` is `None`, still runs an `Argon2id` verification against a precomputed
+    /// dummy hash and returns `Ok(false)` to prevent login timing enumeration.
+    pub async fn verify_password_constant_time(
+        &self,
+        password: &str,
+        encoded_hash: Option<&str>,
+    ) -> SlabResult<bool> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(SlabError::bad_request("password exceeds maximum length"));
+        }
+        if let Some(hash) = encoded_hash {
+            self.verify_password(password, hash).await
+        } else {
+            let _ = self
+                .verify_password(password, dummy_password_hash())
+                .await?;
+            Ok(false)
+        }
+    }
+
+    /// Compute the hex-encoded SHA-256 digest of a raw token.
     pub fn hash_token(&self, raw_token: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(raw_token.as_bytes());
@@ -246,35 +387,51 @@ impl Auth {
             .collect()
     }
 
-    /// Compute a hex-encoded HMAC-SHA256 signature for `payload` using the configured secret key.
-    pub fn sign(&self, payload: &str) -> String {
+    /// Compute a domain-separated hex-encoded HMAC-SHA256 signature over `"slabs:v1:{domain}\0{payload}"`.
+    pub fn sign_with_domain(&self, domain: &str, payload: &str) -> String {
         let mut mac = HmacSha256::new_from_slice(self.secret_key.as_bytes())
             .expect("HMAC accepts keys of any size");
+        mac.update(b"slabs:v1:");
+        mac.update(domain.as_bytes());
+        mac.update(b"\0");
         mac.update(payload.as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
 
-    /// Verify a hex-encoded HMAC-SHA256 signature for `payload` in constant time.
-    pub fn verify_signature(&self, payload: &str, signature_hex: &str) -> bool {
+    /// Verify a domain-separated hex-encoded HMAC-SHA256 signature in constant time.
+    pub fn verify_with_domain(&self, domain: &str, payload: &str, signature_hex: &str) -> bool {
         let Ok(sig_bytes) = hex::decode(signature_hex) else {
             return false;
         };
         let Ok(mut mac) = HmacSha256::new_from_slice(self.secret_key.as_bytes()) else {
             return false;
         };
+        mac.update(b"slabs:v1:");
+        mac.update(domain.as_bytes());
+        mac.update(b"\0");
         mac.update(payload.as_bytes());
         mac.verify_slice(&sig_bytes).is_ok()
+    }
+
+    /// Compute a hex-encoded HMAC-SHA256 signature for `payload` under the `"raw"` domain.
+    pub fn sign(&self, payload: &str) -> String {
+        self.sign_with_domain("raw", payload)
+    }
+
+    /// Verify a hex-encoded HMAC-SHA256 signature for `payload` under the `"raw"` domain in constant time.
+    pub fn verify_signature(&self, payload: &str, signature_hex: &str) -> bool {
+        self.verify_with_domain("raw", payload, signature_hex)
     }
 
     /// Mint a purpose-bound, expiring HMAC-signed token carrying `payload`.
     ///
     /// Encodes `{"p": purpose, "exp": unix_ts, "d": payload}` as URL-safe base64 without padding
-    /// and appends `.<hex_hmac_sig>`.
+    /// and appends `.<hex_hmac_sig>` signed under the `"token"` domain.
     pub fn sign_token<T: Serialize>(
         &self,
         purpose: &str,
         payload: &T,
-        ttl: std::time::Duration,
+        ttl: StdDuration,
     ) -> SlabResult<String> {
         let ttl_secs = i64::try_from(ttl.as_secs())
             .map_err(|_| SlabError::bad_request("token ttl exceeds supported range"))?;
@@ -291,35 +448,32 @@ impl Auth {
             .encode_to_string()
             .map_err(|e| SlabError::internal(format!("failed to serialize signed token: {e}")))?;
         let encoded = URL_SAFE_NO_PAD.encode(json.as_bytes());
-        let sig = self.sign(&encoded);
+        let sig = self.sign_with_domain("token", &encoded);
         Ok(format!("{encoded}.{sig}"))
     }
 
     /// Verify a signed token produced by [`Auth::sign_token`], enforcing purpose and expiration.
     ///
-    /// Returns HTTP `401 Unauthorized` when the format, HMAC signature, encoding, payload shape,
-    /// purpose, or expiration check fails.
+    /// Returns a uniform HTTP `401 Unauthorized` (`"invalid or expired token"`) when the format,
+    /// HMAC signature, encoding, payload shape, purpose, or expiration check fails.
     pub fn verify_token<T: DeserializeOwned>(&self, purpose: &str, token: &str) -> SlabResult<T> {
+        let invalid = || SlabError::unauthorized("invalid or expired token");
+
         let Some((encoded, sig)) = token.split_once('.') else {
-            return Err(SlabError::unauthorized("invalid token format"));
+            return Err(invalid());
         };
         if encoded.is_empty() || sig.is_empty() || sig.contains('.') {
-            return Err(SlabError::unauthorized("invalid token format"));
+            return Err(invalid());
         }
-        if !self.verify_signature(encoded, sig) {
-            return Err(SlabError::unauthorized("invalid token signature"));
+        if !self.verify_with_domain("token", encoded, sig) {
+            return Err(invalid());
         }
-        let raw = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| SlabError::unauthorized("invalid token encoding"))?;
+        let raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
         let envelope = sqlx::types::Json::<SignedTokenEnvelope<T>>::decode_from_bytes(&raw)
-            .map_err(|_| SlabError::unauthorized("invalid token payload"))?
+            .map_err(|_| invalid())?
             .0;
-        if envelope.p != purpose {
-            return Err(SlabError::unauthorized("token purpose mismatch"));
-        }
-        if envelope.exp <= Utc::now().timestamp() {
-            return Err(SlabError::unauthorized("token expired"));
+        if envelope.p != purpose || envelope.exp <= Utc::now().timestamp() {
+            return Err(invalid());
         }
         Ok(envelope.d)
     }
@@ -327,6 +481,8 @@ impl Auth {
     // ---- Browser Sessions ----
 
     /// Insert a new browser session inside an existing SQLite transaction and return its cookie.
+    ///
+    /// Rejects `ttl_days` outside `1..=365`.
     pub async fn create_session_in_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -334,13 +490,21 @@ impl Auth {
         role: &str,
         ttl_days: i64,
     ) -> SlabResult<(Session, Cookie<'static>)> {
+        if !(1..=365).contains(&ttl_days) {
+            return Err(SlabError::bad_request(
+                "session ttl_days must be between 1 and 365",
+            ));
+        }
+
         let session_id = id::new("ses");
         let raw_token = self.generate_token();
         let token_hash = self.hash_token(&raw_token);
         let now = Utc::now();
-        let expires = now + Duration::days(ttl_days);
-        let now_str = now.to_rfc3339();
-        let expires_str = expires.to_rfc3339();
+        let expires = now
+            .checked_add_signed(Duration::days(ttl_days))
+            .ok_or_else(|| SlabError::bad_request("session expiration timestamp overflow"))?;
+        let now_str = utc_timestamp(now);
+        let expires_str = utc_timestamp(expires);
 
         sqlx::query(
             "INSERT INTO slabs_sessions (id, user_id, role, token_hash, expires_at, created_at)
@@ -355,7 +519,7 @@ impl Auth {
         .execute(&mut **tx)
         .await?;
 
-        let cookie = self.build_session_cookie(raw_token);
+        let cookie = self.build_session_cookie_with_ttl(raw_token, ttl_days);
         let session = Session {
             id: session_id,
             user_id: user_id.to_string(),
@@ -381,13 +545,73 @@ impl Auth {
         Ok(res)
     }
 
+    /// Atomically revoke any existing session cookie in `jar` (checking both `__Host-slabs_session`
+    /// and `slabs_session`) and create a new session inside an open `SQLite` transaction.
+    ///
+    /// Use this on sign-in, sign-up, password reset, or role changes to prevent session fixation
+    /// while keeping session rotation atomic with surrounding domain writes.
+    pub async fn rotate_session_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        jar: &CookieJar,
+        user_id: &str,
+        role: &str,
+        ttl_days: i64,
+    ) -> SlabResult<(Session, Cookie<'static>)> {
+        if !(1..=365).contains(&ttl_days) {
+            return Err(SlabError::bad_request(
+                "session ttl_days must be between 1 and 365",
+            ));
+        }
+
+        for cookie_name in [HOST_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME] {
+            if let Some(cookie) = jar.get(cookie_name) {
+                let old_raw = cookie.value();
+                if !old_raw.is_empty() {
+                    let old_hash = self.hash_token(old_raw);
+                    sqlx::query("DELETE FROM slabs_sessions WHERE token_hash = ?")
+                        .bind(&old_hash)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+            }
+        }
+
+        self.create_session_in_tx(tx, user_id, role, ttl_days).await
+    }
+
+    /// Atomically revoke an existing session token (if present) and create a new session in a single transaction.
+    ///
+    /// Use this on authentication or privilege changes to prevent session fixation.
+    pub async fn rotate_session(
+        &self,
+        old_raw_token: &str,
+        user_id: &str,
+        role: &str,
+        ttl_days: i64,
+    ) -> SlabResult<(Session, Cookie<'static>)> {
+        let mut tx = self.db()?.begin().await?;
+        if !old_raw_token.is_empty() {
+            let old_hash = self.hash_token(old_raw_token);
+            sqlx::query("DELETE FROM slabs_sessions WHERE token_hash = ?")
+                .bind(&old_hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let res = self
+            .create_session_in_tx(&mut tx, user_id, role, ttl_days)
+            .await?;
+        tx.commit().await?;
+        Ok(res)
+    }
+
     /// Look up the active, unexpired [`Session`] for the request's cookie jar, if present.
     pub async fn optional_session(&self, jar: &CookieJar) -> SlabResult<Option<Session>> {
-        let Some(cookie) = jar.get(SESSION_COOKIE_NAME) else {
+        let Some(cookie) = jar.get(self.session_cookie_name()) else {
             return Ok(None);
         };
         let token_hash = self.hash_token(cookie.value());
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = utc_timestamp(Utc::now());
 
         let session: Option<Session> = sqlx::query_as(
             "SELECT id, user_id, role, expires_at, created_at
@@ -396,7 +620,7 @@ impl Auth {
         )
         .bind(&token_hash)
         .bind(&now_str)
-        .fetch_optional(self.db()?.pool())
+        .fetch_optional(self.db()?.reader())
         .await?;
 
         Ok(session)
@@ -420,7 +644,7 @@ impl Auth {
 
     /// Delete the current session from the database (if present) and return a removal cookie.
     pub async fn destroy_session(&self, jar: &CookieJar) -> SlabResult<Cookie<'static>> {
-        if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
+        if let Some(cookie) = jar.get(self.session_cookie_name()) {
             let token_hash = self.hash_token(cookie.value());
             sqlx::query("DELETE FROM slabs_sessions WHERE token_hash = ?")
                 .bind(&token_hash)
@@ -430,19 +654,73 @@ impl Auth {
         Ok(self.clear_session_cookie())
     }
 
-    /// Build an `HttpOnly`, `SameSite=Lax` session cookie carrying `raw_token`.
-    pub fn build_session_cookie(&self, raw_token: String) -> Cookie<'static> {
-        Cookie::build((SESSION_COOKIE_NAME, raw_token))
+    /// Delete all active browser sessions belonging to `user_id` and return the number of sessions removed.
+    pub async fn destroy_user_sessions(&self, user_id: &str) -> SlabResult<u64> {
+        let res = sqlx::query("DELETE FROM slabs_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(self.db()?.pool())
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Delete all browser sessions (`slabs_sessions`) and personal access tokens
+    /// (`slabs_access_tokens`) belonging to `user_id` inside an open `SQLite` transaction.
+    ///
+    /// Returns the total number of revoked session and access-token rows. Use this on password
+    /// changes, account deactivation, or privilege revocation so every active credential is
+    /// invalidated atomically with the user update.
+    pub async fn revoke_all_for_user_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        user_id: &str,
+    ) -> SlabResult<u64> {
+        let sessions = sqlx::query("DELETE FROM slabs_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        let tokens = sqlx::query("DELETE FROM slabs_access_tokens WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(sessions
+            .rows_affected()
+            .saturating_add(tokens.rows_affected()))
+    }
+
+    /// Delete all expired session rows from `slabs_sessions` and return the number of rows removed.
+    pub async fn cleanup_expired_sessions(&self) -> SlabResult<u64> {
+        let now_str = utc_timestamp(Utc::now());
+        let res = sqlx::query("DELETE FROM slabs_sessions WHERE expires_at <= ?")
+            .bind(&now_str)
+            .execute(self.db()?.pool())
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Build an `HttpOnly`, `SameSite=Lax` session cookie carrying `raw_token` with an explicit `Max-Age` in days (clamped to `1..=365`).
+    pub fn build_session_cookie_with_ttl(
+        &self,
+        raw_token: impl Into<String>,
+        ttl_days: i64,
+    ) -> Cookie<'static> {
+        let clamped_days = ttl_days.clamp(1, 365);
+        Cookie::build((self.session_cookie_name(), raw_token.into()))
             .path("/")
             .http_only(true)
             .same_site(SameSite::Lax)
             .secure(self.cookie_secure)
+            .max_age(time::Duration::days(clamped_days))
             .build()
+    }
+
+    /// Build an `HttpOnly`, `SameSite=Lax` session cookie carrying `raw_token` with a default 30-day `Max-Age`.
+    pub fn build_session_cookie(&self, raw_token: impl Into<String>) -> Cookie<'static> {
+        self.build_session_cookie_with_ttl(raw_token, DEFAULT_SESSION_TTL_DAYS)
     }
 
     /// Build an expired removal cookie that clears the browser session cookie.
     pub fn clear_session_cookie(&self) -> Cookie<'static> {
-        let mut cookie = Cookie::build((SESSION_COOKIE_NAME, ""))
+        let mut cookie = Cookie::build((self.session_cookie_name(), ""))
             .path("/")
             .http_only(true)
             .same_site(SameSite::Lax)
@@ -454,20 +732,43 @@ impl Auth {
 
     // ---- Passwordless Magic Links (extracted from Fizzy) ----
 
-    /// Issue an expiring 6-character magic link code and store its SHA-256 hash in `slabs_magic_links`.
+    fn hash_magic_link_code(&self, email_lower: &str, purpose: &str, code: &str) -> String {
+        self.sign_with_domain("magic_link", &format!("{email_lower}\0{purpose}\0{code}"))
+    }
+
+    /// Issue an expiring 6-character magic link code bound to `(email, purpose)` and store its keyed HMAC digest in `slabs_magic_links`.
+    ///
+    /// Deletes any prior pending codes for `(email, purpose)` in the same transaction.
+    /// Rejects `ttl_minutes` outside `1..=1440`.
     pub async fn issue_magic_link(
         &self,
         email: &str,
         purpose: &str,
         ttl_minutes: i64,
     ) -> SlabResult<MagicLinkIssued> {
+        if !(1..=1440).contains(&ttl_minutes) {
+            return Err(SlabError::bad_request(
+                "magic link ttl_minutes must be between 1 and 1440",
+            ));
+        }
+
         let link_id = id::new("mlk");
         let code = self.generate_short_code(6);
-        let code_hash = self.hash_token(&code);
-        let now = Utc::now();
-        let expires_at = (now + Duration::minutes(ttl_minutes)).to_rfc3339();
-        let created_at = now.to_rfc3339();
         let email = email.trim().to_lowercase();
+        let code_hash = self.hash_magic_link_code(&email, purpose, &code);
+        let now = Utc::now();
+        let expires = now
+            .checked_add_signed(Duration::minutes(ttl_minutes))
+            .ok_or_else(|| SlabError::bad_request("magic link expiration timestamp overflow"))?;
+        let expires_at = utc_timestamp(expires);
+        let created_at = utc_timestamp(now);
+
+        let mut tx = self.db()?.begin().await?;
+        sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
+            .bind(&email)
+            .bind(purpose)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query(
             "INSERT INTO slabs_magic_links (id, email, purpose, code_hash, expires_at, created_at)
@@ -479,8 +780,9 @@ impl Auth {
         .bind(&code_hash)
         .bind(&expires_at)
         .bind(&created_at)
-        .execute(self.db()?.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(MagicLinkIssued {
             id: link_id,
@@ -491,44 +793,123 @@ impl Auth {
         })
     }
 
-    /// Atomically consume a valid, unexpired magic link code via `DELETE ... RETURNING` so each code works once.
-    pub async fn consume_magic_link(&self, raw_code: &str) -> SlabResult<MagicLinkConsumed> {
+    fn record_magic_link_failure(&self, fail_key: &str) -> u32 {
+        let now = Instant::now();
+        let mut guard = self
+            .magic_link_failures
+            .lock()
+            .expect("magic link failure tracker mutex poisoned");
+        if guard.len() > 10_000 {
+            guard.retain(|_, (_, first_failed)| {
+                now.saturating_duration_since(*first_failed) < MAGIC_LINK_LOCKOUT_WINDOW
+            });
+        }
+        let entry = guard.entry(fail_key.to_string()).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) >= MAGIC_LINK_LOCKOUT_WINDOW {
+            entry.0 = 0;
+            entry.1 = now;
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.0
+    }
+
+    fn is_magic_link_locked_out(&self, fail_key: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self
+            .magic_link_failures
+            .lock()
+            .expect("magic link failure tracker mutex poisoned");
+        if let Some((count, first_failed)) = guard.get(fail_key).copied() {
+            if now.saturating_duration_since(first_failed) >= MAGIC_LINK_LOCKOUT_WINDOW {
+                guard.remove(fail_key);
+                return false;
+            }
+            return count >= MAGIC_LINK_MAX_ATTEMPTS;
+        }
+        false
+    }
+
+    fn clear_magic_link_failures(&self, fail_key: &str) {
+        let mut guard = self
+            .magic_link_failures
+            .lock()
+            .expect("magic link failure tracker mutex poisoned");
+        guard.remove(fail_key);
+    }
+
+    /// Atomically consume a valid, unexpired magic link code bound to `email` and `purpose`.
+    ///
+    /// Returns `Ok(Some(MagicLinkConsumed))` on success, or `Ok(None)` if the code is invalid,
+    /// expired, mismatched, or locked out. After 5 failed attempts within 15 minutes for a given
+    /// `(email, purpose)`, any pending magic links for that pair are deleted.
+    pub async fn consume_magic_link(
+        &self,
+        email: &str,
+        purpose: &str,
+        raw_code: &str,
+    ) -> SlabResult<Option<MagicLinkConsumed>> {
+        let email_lower = email.trim().to_lowercase();
+        let fail_key = format!("{email_lower}\0{purpose}");
+
+        if self.is_magic_link_locked_out(&fail_key) {
+            sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
+                .bind(&email_lower)
+                .bind(purpose)
+                .execute(self.db()?.pool())
+                .await?;
+            return Ok(None);
+        }
+
         let sanitized: String = raw_code
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_uppercase())
             .collect();
+
         if sanitized.is_empty() {
-            return Err(SlabError::unauthorized(
-                "invalid or expired magic link code",
-            ));
+            if self.record_magic_link_failure(&fail_key) >= MAGIC_LINK_MAX_ATTEMPTS {
+                sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
+                    .bind(&email_lower)
+                    .bind(purpose)
+                    .execute(self.db()?.pool())
+                    .await?;
+            }
+            return Ok(None);
         }
 
-        let code_hash = self.hash_token(&sanitized);
-        let now_str = Utc::now().to_rfc3339();
+        let code_hash = self.hash_magic_link_code(&email_lower, purpose, &sanitized);
+        let now_str = utc_timestamp(Utc::now());
 
         let consumed: Option<(String, String, String)> = sqlx::query_as(
             "DELETE FROM slabs_magic_links
-             WHERE code_hash = ? AND expires_at > ?
+             WHERE email = ? AND purpose = ? AND code_hash = ? AND expires_at > ?
              RETURNING id, email, purpose",
         )
+        .bind(&email_lower)
+        .bind(purpose)
         .bind(&code_hash)
         .bind(&now_str)
         .fetch_optional(self.db()?.pool())
         .await?;
 
         let Some((id, email, purpose)) = consumed else {
-            return Err(SlabError::unauthorized(
-                "invalid or expired magic link code",
-            ));
+            if self.record_magic_link_failure(&fail_key) >= MAGIC_LINK_MAX_ATTEMPTS {
+                sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
+                    .bind(&email_lower)
+                    .bind(purpose)
+                    .execute(self.db()?.pool())
+                    .await?;
+            }
+            return Ok(None);
         };
 
-        Ok(MagicLinkConsumed { id, email, purpose })
+        self.clear_magic_link_failures(&fail_key);
+        Ok(Some(MagicLinkConsumed { id, email, purpose }))
     }
 
     /// Delete all expired magic link rows and return the number of rows removed.
     pub async fn cleanup_expired_magic_links(&self) -> SlabResult<u64> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = utc_timestamp(Utc::now());
         let res = sqlx::query("DELETE FROM slabs_magic_links WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db()?.pool())
@@ -538,22 +919,50 @@ impl Auth {
 
     // ---- Personal Access Tokens / Bearer Auth (extracted from Fizzy for CLIs & Agents) ----
 
-    /// Issue a personal access token prefixed with `slb_` and store its SHA-256 hash in `slabs_access_tokens`.
-    pub async fn issue_access_token(
+    /// Issue a personal access token prefixed with `slb_` and optional expiration in days.
+    ///
+    /// Validates that `permission` is `"read"` or `"write"`, and stores only the SHA-256 hex digest.
+    pub async fn issue_access_token_with_expiry(
         &self,
         user_id: &str,
         role: &str,
         description: &str,
         permission: &str,
+        ttl_days: Option<i64>,
     ) -> SlabResult<AccessTokenIssued> {
+        if permission != "read" && permission != "write" {
+            return Err(SlabError::validation(
+                "permission",
+                "must be \"read\" or \"write\"",
+            ));
+        }
+
+        let now = Utc::now();
+        let expires_at = match ttl_days {
+            Some(days) => {
+                if !(1..=3650).contains(&days) {
+                    return Err(SlabError::bad_request(
+                        "access token ttl_days must be between 1 and 3650",
+                    ));
+                }
+                let exp = now
+                    .checked_add_signed(Duration::days(days))
+                    .ok_or_else(|| {
+                        SlabError::bad_request("access token expiration timestamp overflow")
+                    })?;
+                Some(utc_timestamp(exp))
+            }
+            None => None,
+        };
+
         let token_id = id::new("pat");
         let raw_token = format!("slb_{}", self.generate_token());
         let token_hash = self.hash_token(&raw_token);
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = utc_timestamp(now);
 
         sqlx::query(
-            "INSERT INTO slabs_access_tokens (id, user_id, role, description, permission, token_hash, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO slabs_access_tokens (id, user_id, role, description, permission, token_hash, expires_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&token_id)
         .bind(user_id)
@@ -561,6 +970,7 @@ impl Auth {
         .bind(description)
         .bind(permission)
         .bind(&token_hash)
+        .bind(&expires_at)
         .bind(&created_at)
         .execute(self.db()?.pool())
         .await?;
@@ -574,9 +984,34 @@ impl Auth {
         })
     }
 
-    /// Authenticate via `Authorization: Bearer <token>` or the `slabs_session` cookie.
+    /// Issue a non-expiring personal access token prefixed with `slb_` and store its SHA-256 hash in `slabs_access_tokens`.
     ///
-    /// When a `Bearer` header is present, this method validates only that token and returns `Ok(None)` if it is invalid.
+    /// Validates that `permission` is `"read"` or `"write"`.
+    pub async fn issue_access_token(
+        &self,
+        user_id: &str,
+        role: &str,
+        description: &str,
+        permission: &str,
+    ) -> SlabResult<AccessTokenIssued> {
+        self.issue_access_token_with_expiry(user_id, role, description, permission, None)
+            .await
+    }
+
+    /// Revoke a personal access token owned by `user_id`, returning `Ok(true)` if a row was deleted.
+    pub async fn revoke_access_token(&self, token_id: &str, user_id: &str) -> SlabResult<bool> {
+        let res = sqlx::query("DELETE FROM slabs_access_tokens WHERE id = ? AND user_id = ?")
+            .bind(token_id)
+            .bind(user_id)
+            .execute(self.db()?.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Authenticate via `Authorization: Bearer <token>` or the session cookie.
+    ///
+    /// When a `Bearer` header is present, this method validates only that token on the read pool,
+    /// debounces `last_used_at` writes to at most once every 5 minutes, and returns `Ok(None)` if invalid.
     pub async fn optional_auth(
         &self,
         jar: &CookieJar,
@@ -591,26 +1026,39 @@ impl Auth {
                 .or_else(|| auth_hdr.strip_prefix("bearer "))
             {
                 let token_hash = self.hash_token(raw_token.trim());
-                let now_str = Utc::now().to_rfc3339();
+                let now = Utc::now();
+                let now_str = utc_timestamp(now);
 
                 let db = self.db()?;
-                let row: Option<(String, String, String, String)> = sqlx::query_as(
-                    "SELECT id, user_id, role, permission
+                let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT id, user_id, role, permission, last_used_at
                      FROM slabs_access_tokens
                      WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > ?)",
                 )
                 .bind(&token_hash)
                 .bind(&now_str)
-                .fetch_optional(db.pool())
+                .fetch_optional(db.reader())
                 .await?;
 
-                if let Some((token_id, user_id, role, permission)) = row {
-                    let _ =
-                        sqlx::query("UPDATE slabs_access_tokens SET last_used_at = ? WHERE id = ?")
-                            .bind(&now_str)
-                            .bind(&token_id)
-                            .execute(db.pool())
-                            .await;
+                if let Some((token_id, user_id, role, permission, last_used_at)) = row {
+                    let should_update_last_used = match last_used_at.as_deref() {
+                        None => true,
+                        Some(ts) => DateTime::parse_from_rfc3339(ts).map_or(true, |parsed| {
+                            now.signed_duration_since(parsed.with_timezone(&Utc))
+                                .num_seconds()
+                                >= ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS
+                        }),
+                    };
+
+                    if should_update_last_used {
+                        let _ = sqlx::query(
+                            "UPDATE slabs_access_tokens SET last_used_at = ? WHERE id = ?",
+                        )
+                        .bind(&now_str)
+                        .bind(&token_id)
+                        .execute(db.pool())
+                        .await;
+                    }
 
                     return Ok(Some(Principal {
                         user_id,
@@ -665,7 +1113,6 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration as StdDuration;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct InvitePayload {
@@ -677,8 +1124,88 @@ mod tests {
         Auth::for_signing("unit-test-secret-key-for-signed-tokens", false)
     }
 
+    async fn db_auth(cookie_secure: bool) -> (Db, Auth) {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let auth = Auth::new(
+            db.clone(),
+            "unit-test-secret-key-for-db-auth",
+            cookie_secure,
+        );
+        (db, auth)
+    }
+
+    #[tokio::test]
+    async fn async_argon2id_hashes_verifies_and_enforces_limits() {
+        let auth = test_auth();
+        let hash = auth.hash_password("correct-horse-battery").await.unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+
+        assert!(auth
+            .verify_password("correct-horse-battery", &hash)
+            .await
+            .unwrap());
+        assert!(!auth.verify_password("wrong-password", &hash).await.unwrap());
+
+        // Constant-time verify handles both Some and None without erroring.
+        assert!(auth
+            .verify_password_constant_time("correct-horse-battery", Some(&hash))
+            .await
+            .unwrap());
+        assert!(!auth
+            .verify_password_constant_time("correct-horse-battery", None)
+            .await
+            .unwrap());
+
+        // Non-Argon2id algorithm string must be rejected.
+        let argon2i_hash = hash.replacen("$argon2id$", "$argon2i$", 1);
+        assert!(!auth
+            .verify_password("correct-horse-battery", &argon2i_hash)
+            .await
+            .unwrap());
+
+        // Passwords over 1024 bytes are rejected with 400 Bad Request.
+        let oversized = "a".repeat(1025);
+        assert_eq!(
+            auth.hash_password(&oversized)
+                .await
+                .unwrap_err()
+                .status_code(),
+            http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            auth.verify_password(&oversized, &hash)
+                .await
+                .unwrap_err()
+                .status_code(),
+            http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            auth.verify_password_constant_time(&oversized, None)
+                .await
+                .unwrap_err()
+                .status_code(),
+            http::StatusCode::BAD_REQUEST
+        );
+    }
+
     #[test]
-    fn sign_and_verify_token_roundtrip() {
+    fn domain_separated_hmac_prevents_cross_domain_reuse() {
+        let auth = test_auth();
+        let raw_sig = auth.sign("payload");
+        assert!(auth.verify_signature("payload", &raw_sig));
+        assert!(auth.verify_with_domain("raw", "payload", &raw_sig));
+        assert!(!auth.verify_with_domain("token", "payload", &raw_sig));
+        assert!(!auth.verify_with_domain("magic_link", "payload", &raw_sig));
+
+        let token_sig = auth.sign_with_domain("token", "payload");
+        assert_ne!(raw_sig, token_sig);
+        assert!(auth.verify_with_domain("token", "payload", &token_sig));
+        assert!(!auth.verify_signature("payload", &token_sig));
+    }
+
+    #[test]
+    fn sign_and_verify_token_roundtrip_and_uniform_errors() {
         let auth = test_auth();
         let payload = InvitePayload {
             user_id: "usr_01".to_string(),
@@ -690,69 +1217,307 @@ mod tests {
             .unwrap();
         let decoded: InvitePayload = auth.verify_token("invite", &token).unwrap();
         assert_eq!(decoded, payload);
-    }
 
-    #[test]
-    fn verify_token_rejects_wrong_purpose() {
-        let auth = test_auth();
-        let token = auth
-            .sign_token(
-                "email_verify",
-                &"usr_01".to_string(),
-                StdDuration::from_secs(300),
-            )
-            .unwrap();
-
-        let err = auth
-            .verify_token::<String>("password_reset", &token)
+        // Wrong purpose, tampered signature, bad format, and expired tokens all return uniform 401.
+        let wrong_purpose = auth
+            .verify_token::<InvitePayload>("other", &token)
             .unwrap_err();
-        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
-    }
-
-    #[test]
-    fn verify_token_rejects_tampered_signature() {
-        let auth = test_auth();
-        let token = auth
-            .sign_token(
-                "download",
-                &"blb_123".to_string(),
-                StdDuration::from_secs(300),
-            )
-            .unwrap();
         let (encoded, sig) = token.split_once('.').unwrap();
         let flipped = if sig.starts_with('a') { 'b' } else { 'a' };
-        let tampered = format!("{encoded}.{flipped}{}", &sig[1..]);
-
-        let err = auth
-            .verify_token::<String>("download", &tampered)
+        let tampered_tok = format!("{encoded}.{flipped}{}", &sig[1..]);
+        let tampered = auth
+            .verify_token::<InvitePayload>("invite", &tampered_tok)
             .unwrap_err();
-        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+        let bad_fmt = auth
+            .verify_token::<InvitePayload>("invite", "not-a-token")
+            .unwrap_err();
+        let expired_tok = auth
+            .sign_token("invite", &payload, StdDuration::ZERO)
+            .unwrap();
+        let expired = auth
+            .verify_token::<InvitePayload>("invite", &expired_tok)
+            .unwrap_err();
+
+        for err in [wrong_purpose, tampered, bad_fmt, expired] {
+            assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+            assert_eq!(err.to_string(), "unauthorized: invalid or expired token");
+        }
     }
 
-    #[test]
-    fn verify_token_rejects_expired_token() {
-        let auth = test_auth();
+    #[tokio::test]
+    async fn session_cookie_prefix_rotation_and_cleanup() {
+        let (_db, secure_auth) = db_auth(true).await;
+        assert_eq!(secure_auth.session_cookie_name(), "__Host-slabs_session");
 
-        let zero_ttl = auth
-            .sign_token("reset", &"usr_01".to_string(), StdDuration::ZERO)
+        let (ses1, cookie1) = secure_auth
+            .create_session("usr_1", "member", 7)
+            .await
             .unwrap();
-        let err = auth.verify_token::<String>("reset", &zero_ttl).unwrap_err();
-        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+        assert_eq!(cookie1.name(), "__Host-slabs_session");
+        assert_eq!(cookie1.secure(), Some(true));
+        assert_eq!(cookie1.max_age(), Some(time::Duration::days(7)));
 
-        // Also test an explicitly past expiration timestamp (negative skew).
-        let past_envelope = SignedTokenEnvelopeRef {
-            p: "reset",
-            exp: Utc::now().timestamp() - 60,
-            d: &"usr_01",
-        };
-        let json = sqlx::types::Json(&past_envelope)
-            .encode_to_string()
+        let jar1 = CookieJar::new().add(cookie1.clone());
+        let fetched = secure_auth.optional_session(&jar1).await.unwrap().unwrap();
+        assert_eq!(fetched.id, ses1.id);
+
+        // Rotate invalidates old session and creates a new one atomically.
+        let (ses2, cookie2) = secure_auth
+            .rotate_session(cookie1.value(), "usr_1", "admin", 14)
+            .await
             .unwrap();
-        let encoded = URL_SAFE_NO_PAD.encode(json.as_bytes());
-        let sig = auth.sign(&encoded);
-        let expired = format!("{encoded}.{sig}");
+        assert_ne!(ses1.id, ses2.id);
+        assert!(secure_auth.optional_session(&jar1).await.unwrap().is_none());
 
-        let err = auth.verify_token::<String>("reset", &expired).unwrap_err();
-        assert_eq!(err.status_code(), http::StatusCode::UNAUTHORIZED);
+        let jar2 = CookieJar::new().add(cookie2);
+        let fetched2 = secure_auth.optional_session(&jar2).await.unwrap().unwrap();
+        assert_eq!(fetched2.role, "admin");
+
+        // Reject invalid TTLs.
+        assert!(secure_auth
+            .create_session("usr_1", "member", 0)
+            .await
+            .is_err());
+        assert!(secure_auth
+            .create_session("usr_1", "member", 366)
+            .await
+            .is_err());
+
+        // Destroy all sessions for user.
+        let removed = secure_auth.destroy_user_sessions("usr_1").await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(secure_auth.optional_session(&jar2).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn magic_link_binds_email_purpose_and_locks_out_after_five_failures() {
+        let (_db, auth) = db_auth(false).await;
+        let issued = auth
+            .issue_magic_link("Alice@Example.com", "sign_in", 15)
+            .await
+            .unwrap();
+
+        // Debug redacts the code.
+        let dbg = format!("{issued:?}");
+        assert!(!dbg.contains(&issued.code));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Wrong email or wrong purpose fails to consume the valid code.
+        assert!(auth
+            .consume_magic_link("bob@example.com", "sign_in", &issued.code)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth
+            .consume_magic_link("alice@example.com", "reset_password", &issued.code)
+            .await
+            .unwrap()
+            .is_none());
+
+        // 5 failed attempts for (alice@example.com, sign_in) lock out and delete the pending code.
+        for _ in 0..5 {
+            assert!(auth
+                .consume_magic_link("alice@example.com", "sign_in", "ZZZZZZ")
+                .await
+                .unwrap()
+                .is_none());
+        }
+        // Now even the real code is rejected because the lockout deleted it.
+        assert!(auth
+            .consume_magic_link("alice@example.com", "sign_in", &issued.code)
+            .await
+            .unwrap()
+            .is_none());
+
+        // A separate email/purpose still succeeds when matching email, purpose, and code.
+        let issued2 = auth
+            .issue_magic_link("charlie@example.com", "sign_in", 15)
+            .await
+            .unwrap();
+        let consumed = auth
+            .consume_magic_link("CHARLIE@example.com", "sign_in", &issued2.code)
+            .await
+            .unwrap()
+            .expect("valid code should consume");
+        assert_eq!(consumed.email, "charlie@example.com");
+        assert_eq!(consumed.purpose, "sign_in");
+
+        // Replaying the same code fails (single-use).
+        assert!(auth
+            .consume_magic_link("charlie@example.com", "sign_in", &issued2.code)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn access_token_validates_permission_expiry_revocation_and_debug_redaction() {
+        let (_db, auth) = db_auth(false).await;
+
+        assert!(auth
+            .issue_access_token("usr_1", "member", "bad", "admin")
+            .await
+            .is_err());
+
+        let issued = auth
+            .issue_access_token_with_expiry("usr_1", "member", "cli", "read", Some(7))
+            .await
+            .unwrap();
+        let dbg = format!("{issued:?}");
+        assert!(!dbg.contains(&issued.token));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", issued.token).parse().unwrap(),
+        );
+        let jar = CookieJar::new();
+        let principal = auth.optional_auth(&jar, &headers).await.unwrap().unwrap();
+        assert_eq!(principal.user_id, "usr_1");
+        assert_eq!(principal.permission, "read");
+
+        // Wrong owner cannot revoke token.
+        assert!(!auth.revoke_access_token(&issued.id, "usr_2").await.unwrap());
+        assert!(auth.revoke_access_token(&issued.id, "usr_1").await.unwrap());
+        assert!(auth.optional_auth(&jar, &headers).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rotate_session_in_tx_replaces_host_and_plain_cookies_atomically() {
+        let (db, secure_auth) = db_auth(true).await;
+        let plain_auth = Auth::new(db.clone(), "unit-test-secret-key-for-db-auth", false);
+
+        let (host_ses, host_cookie) = secure_auth
+            .create_session("usr_1", "member", 7)
+            .await
+            .unwrap();
+        let (plain_ses, plain_cookie) = plain_auth
+            .create_session("usr_1", "member", 7)
+            .await
+            .unwrap();
+
+        let jar_both = CookieJar::new()
+            .add(host_cookie.clone())
+            .add(plain_cookie.clone());
+
+        // Rolled-back rotation keeps old sessions alive.
+        let mut rollback_tx = db.begin().await.unwrap();
+        let _ = secure_auth
+            .rotate_session_in_tx(&mut rollback_tx, &jar_both, "usr_1", "admin", 14)
+            .await
+            .unwrap();
+        rollback_tx.rollback().await.unwrap();
+        assert!(secure_auth
+            .optional_session(&CookieJar::new().add(host_cookie.clone()))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(plain_auth
+            .optional_session(&CookieJar::new().add(plain_cookie.clone()))
+            .await
+            .unwrap()
+            .is_some());
+
+        // Committed rotation deletes both old cookies and activates the new session.
+        let mut tx = db.begin().await.unwrap();
+        let (new_ses, new_cookie) = secure_auth
+            .rotate_session_in_tx(&mut tx, &jar_both, "usr_1", "admin", 14)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_ne!(new_ses.id, host_ses.id);
+        assert_ne!(new_ses.id, plain_ses.id);
+        assert!(secure_auth
+            .optional_session(&CookieJar::new().add(host_cookie))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(plain_auth
+            .optional_session(&CookieJar::new().add(plain_cookie))
+            .await
+            .unwrap()
+            .is_none());
+
+        let new_jar = CookieJar::new().add(new_cookie);
+        let active = secure_auth
+            .optional_session(&new_jar)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.id, new_ses.id);
+        assert_eq!(active.role, "admin");
+    }
+
+    #[tokio::test]
+    async fn revoke_all_for_user_in_tx_deletes_sessions_and_access_tokens_only_for_target_user() {
+        let (db, auth) = db_auth(false).await;
+
+        let (_, c1) = auth
+            .create_session("usr_target", "member", 7)
+            .await
+            .unwrap();
+        let (_, c2) = auth
+            .create_session("usr_target", "member", 7)
+            .await
+            .unwrap();
+        let pat = auth
+            .issue_access_token("usr_target", "member", "cli", "write")
+            .await
+            .unwrap();
+
+        let (_, other_cookie) = auth.create_session("usr_other", "member", 7).await.unwrap();
+        let other_pat = auth
+            .issue_access_token("usr_other", "member", "cli", "write")
+            .await
+            .unwrap();
+
+        let mut tx = db.begin().await.unwrap();
+        let revoked = auth
+            .revoke_all_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(revoked, 3);
+
+        // Target user's sessions and bearer tokens are all revoked.
+        assert!(auth
+            .optional_session(&CookieJar::new().add(c1))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth
+            .optional_session(&CookieJar::new().add(c2))
+            .await
+            .unwrap()
+            .is_none());
+        let mut target_headers = HeaderMap::new();
+        target_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", pat.token).parse().unwrap(),
+        );
+        assert!(auth
+            .optional_auth(&CookieJar::new(), &target_headers)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Other user's session and bearer token remain valid.
+        assert!(auth
+            .optional_session(&CookieJar::new().add(other_cookie))
+            .await
+            .unwrap()
+            .is_some());
+        let mut other_headers = HeaderMap::new();
+        other_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", other_pat.token).parse().unwrap(),
+        );
+        assert!(auth
+            .optional_auth(&CookieJar::new(), &other_headers)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

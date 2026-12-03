@@ -4,7 +4,7 @@
 //!
 //! This crate stores blob metadata in the `slabs_blobs` table created by `Db::init_system_tables`.
 //! Each row stores `id` (`blb_<ulid>`), `filename`, `content_type`, `byte_size`,
-//! `checksum_sha256`, `storage_key`, and `created_at`.
+//! `checksum_sha256`, `storage_key`, optional `scope`, and `created_at`.
 //!
 //! [`S3Config::from_env`] reads these environment variables to configure [`StorageBackend::S3`]:
 //!
@@ -22,11 +22,15 @@
 //! - [`StorageBackend::Local`] writes files to `<root_dir>/<2-char-sha256-prefix>/<blob_id>`.
 //! - [`StorageBackend::S3`] signs path-style requests with AWS `SigV4` and works with AWS S3,
 //!   Cloudflare R2, `MinIO`, Tigris, and Garage.
-//! - [`Storage::put`] strips directory segments from `filename` (defaulting to `"upload.bin"`),
-//!   guesses the MIME type when `content_type` is omitted, writes object bytes first, and then
-//!   inserts the `slabs_blobs` metadata row.
-//! - [`Storage::delete`] deletes the `slabs_blobs` row first and removes the backend object on
-//!   a best-effort basis. Deleting an unknown `blob_id` succeeds.
+//! - [`Storage::put`] sanitizes `filename` (stripping path separators, quotes, semicolons, and
+//!   control bytes; defaulting to `"upload.bin"`), validates `content_type`, enforces
+//!   `max_blob_bytes` (default 10 MiB), writes object bytes first, inserts the `slabs_blobs`
+//!   metadata row, and removes the local file if the DB insert fails.
+//! - [`Storage::get`] and [`Storage::delete`] validate `storage_key` with [`validate_storage_key`]
+//!   and refuse symlinks before accessing the local filesystem.
+//! - Serve downloaded blobs with [`BlobMeta::into_safe_response`] so active content (`image/svg+xml`,
+//!   `text/html`, etc.) is always forced to `Content-Disposition: attachment` with
+//!   `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
 //! - Metadata queries run on the database pool directly and do not join an open SQLite transaction.
 //!
 //! # Example
@@ -58,19 +62,98 @@
 //! # }
 //! ```
 
+use axum::{
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slabs_core::{id, SlabError, SlabResult};
 use slabs_db::Db;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(feature = "images")]
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs;
+#[cfg(feature = "images")]
+use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Default maximum blob upload size enforced by [`Storage::put`] (10 MiB).
+pub const DEFAULT_MAX_BLOB_BYTES: usize = 10 * 1024 * 1024;
+
+#[cfg(feature = "images")]
+const IMAGE_DECODE_CONCURRENCY: usize = 4;
+
+/// Validate that a blob storage key matches `^[0-9a-f]{2}/blb_[0-9a-zA-Z]+$` with no traversal segments.
+pub fn validate_storage_key(key: &str) -> SlabResult<()> {
+    let Some((shard, blob_part)) = key.split_once('/') else {
+        return Err(SlabError::bad_request("invalid storage key"));
+    };
+    if shard.len() != 2
+        || !shard
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(SlabError::bad_request("invalid storage key shard"));
+    }
+    let Some(suffix) = blob_part.strip_prefix("blb_") else {
+        return Err(SlabError::bad_request("invalid storage key prefix"));
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(SlabError::bad_request("invalid storage key identifier"));
+    }
+    Ok(())
+}
+
+fn clean_filename(raw: &str) -> String {
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let filtered: String = basename
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '\r' | '\n' | '\0' | '"' | ';' | '/' | '\\'))
+        .take(200)
+        .collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "upload.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_content_type(ct: &str) -> SlabResult<()> {
+    if ct.chars().any(char::is_control) {
+        return Err(SlabError::bad_request(
+            "content_type contains invalid control characters",
+        ));
+    }
+    Ok(())
+}
+
+async fn reject_if_symlink(root_dir: &Path, storage_key: &str) -> SlabResult<PathBuf> {
+    validate_storage_key(storage_key)?;
+    let (shard, _) = storage_key
+        .split_once('/')
+        .ok_or_else(|| SlabError::bad_request("invalid storage key"))?;
+    let shard_dir = root_dir.join(shard);
+    if let Ok(meta) = fs::symlink_metadata(&shard_dir).await {
+        if meta.file_type().is_symlink() {
+            return Err(SlabError::forbidden("refusing to traverse symlinked shard"));
+        }
+    }
+    let disk_path = root_dir.join(storage_key);
+    if let Ok(meta) = fs::symlink_metadata(&disk_path).await {
+        if meta.file_type().is_symlink() {
+            return Err(SlabError::forbidden("refusing to access symlinked blob"));
+        }
+    }
+    Ok(disk_path)
+}
 
 /// Metadata for a stored blob recorded in the `slabs_blobs` table.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -87,8 +170,83 @@ pub struct BlobMeta {
     pub checksum_sha256: String,
     /// Sharded key (`<2-char-sha256-prefix>/<blob_id>`) used on disk or in S3.
     pub storage_key: String,
-    /// RFC 3339 creation timestamp.
+    /// Optional logical isolation scope (for example `Some("bug_report")` for framework bug-report attachments, or `None` for general app uploads).
+    pub scope: Option<String>,
+    /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
+}
+
+impl BlobMeta {
+    /// Return `true` only for passive raster image types safe to render inline
+    /// (`image/png`, `image/jpeg`, `image/webp`, `image/gif`).
+    ///
+    /// Returns `false` for active or script-capable content such as `image/svg+xml` and `text/html`.
+    #[must_use]
+    pub fn is_safe_inline_content_type(&self) -> bool {
+        let essence = self
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        matches!(
+            essence.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        )
+    }
+
+    /// Build a safe `Content-Disposition` header value for serving this blob.
+    ///
+    /// Uses `inline` only when `allow_inline_passive` is `true` and [`BlobMeta::is_safe_inline_content_type`]
+    /// returns `true`; otherwise forces `attachment` to prevent stored XSS.
+    #[must_use]
+    pub fn safe_content_disposition(&self, allow_inline_passive: bool) -> String {
+        let safe_name = clean_filename(&self.filename);
+        let disposition = if allow_inline_passive && self.is_safe_inline_content_type() {
+            "inline"
+        } else {
+            "attachment"
+        };
+        format!("{disposition}; filename=\"{safe_name}\"")
+    }
+
+    /// Build a hardened HTTP [`Response`] for serving `bytes` with `Content-Type`,
+    /// `Content-Disposition`, `X-Content-Type-Options: nosniff`, and
+    /// `Content-Security-Policy: default-src 'none'; sandbox`.
+    #[must_use]
+    pub fn into_safe_response(
+        &self,
+        bytes: impl Into<Bytes>,
+        allow_inline_passive: bool,
+    ) -> Response {
+        let ct = if self.content_type.chars().any(char::is_control) {
+            HeaderValue::from_static("application/octet-stream")
+        } else {
+            HeaderValue::from_str(&self.content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+        };
+        let cd = HeaderValue::from_str(&self.safe_content_disposition(allow_inline_passive))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"upload.bin\""));
+
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CONTENT_DISPOSITION, cd),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'none'; sandbox"),
+                ),
+            ],
+            bytes.into(),
+        )
+            .into_response()
+    }
 }
 
 /// Configuration for an S3-compatible object store (AWS S3, Cloudflare R2, `MinIO`, Tigris, Garage).
@@ -162,6 +320,9 @@ pub struct Storage {
     db: Db,
     backend: StorageBackend,
     http: reqwest::Client,
+    max_blob_bytes: usize,
+    #[cfg(feature = "images")]
+    image_permits: Arc<Semaphore>,
 }
 
 impl Storage {
@@ -171,33 +332,102 @@ impl Storage {
         Self::with_backend(db, StorageBackend::Local { root_dir })
     }
 
-    /// Create a storage handle with an explicit [`StorageBackend`] and a 30-second HTTP timeout.
+    /// Create a storage handle with an explicit [`StorageBackend`], no redirects, 30-second HTTP
+    /// timeout, and a default 10 MiB blob size limit.
     #[must_use]
     pub fn with_backend(db: Db, backend: StorageBackend) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .expect("failed to build reqwest client");
-        Self { db, backend, http }
+        Self {
+            db,
+            backend,
+            http,
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+            #[cfg(feature = "images")]
+            image_permits: Arc::new(Semaphore::new(IMAGE_DECODE_CONCURRENCY)),
+        }
     }
 
-    /// Write `data` to the configured backend and insert its metadata row into `slabs_blobs`.
+    /// Override the maximum allowed blob size in bytes (default: 10 MiB).
+    #[must_use]
+    pub fn with_max_blob_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_blob_bytes = max_bytes;
+        self
+    }
+
+    /// Return the configured maximum allowed blob size in bytes.
+    #[must_use]
+    pub fn max_blob_bytes(&self) -> usize {
+        self.max_blob_bytes
+    }
+
+    /// Write `data` to the configured backend and insert its metadata row into `slabs_blobs`
+    /// with `scope = None`.
     ///
-    /// Strips directory components from `filename` and guesses the MIME type when `content_type`
-    /// is `None` or empty.
+    /// Enforces [`Storage::max_blob_bytes`], sanitizes `filename`, validates `content_type`, and
+    /// cleans up the written local file if inserting the metadata row fails.
     pub async fn put(
         &self,
         filename: &str,
         content_type: Option<&str>,
         data: Bytes,
     ) -> SlabResult<BlobMeta> {
+        self.put_with_scope(None, filename, content_type, data)
+            .await
+    }
+
+    /// Write `data` to the configured backend tagged with an explicit isolation `scope`
+    /// (for example `"bug_report"`).
+    ///
+    /// Blobs stored with a scope are hidden from [`Storage::get_scoped`] calls expecting a
+    /// different scope (including `None`), preventing general upload endpoints from leaking
+    /// framework or private scoped blobs.
+    pub async fn put_scoped(
+        &self,
+        scope: &str,
+        filename: &str,
+        content_type: Option<&str>,
+        data: &[u8],
+    ) -> SlabResult<BlobMeta> {
+        let trimmed = scope.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(SlabError::bad_request(
+                "blob scope must be a non-empty string without control characters",
+            ));
+        }
+        self.put_with_scope(
+            Some(trimmed),
+            filename,
+            content_type,
+            Bytes::copy_from_slice(data),
+        )
+        .await
+    }
+
+    async fn put_with_scope(
+        &self,
+        scope: Option<&str>,
+        filename: &str,
+        content_type: Option<&str>,
+        data: Bytes,
+    ) -> SlabResult<BlobMeta> {
+        if data.len() > self.max_blob_bytes {
+            return Err(SlabError::bad_request(format!(
+                "blob size {} exceeds maximum allowed {} bytes",
+                data.len(),
+                self.max_blob_bytes
+            )));
+        }
+
         let blob_id = id::new("blb");
-        let clean_name = filename
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("upload.bin")
-            .to_string();
+        let clean_name = clean_filename(filename);
+
+        if let Some(ct) = content_type {
+            validate_content_type(ct)?;
+        }
 
         let resolved_ct = content_type.filter(|s| !s.is_empty()).map_or_else(
             || {
@@ -207,14 +437,18 @@ impl Storage {
             },
             ToString::to_string,
         );
+        validate_content_type(&resolved_ct)?;
 
         let checksum_sha256 = sha256_hex(&data);
         let shard = &checksum_sha256[..2];
         let storage_key = format!("{shard}/{blob_id}");
+        validate_storage_key(&storage_key)?;
+
+        let mut local_written_path: Option<PathBuf> = None;
 
         match &self.backend {
             StorageBackend::Local { root_dir } => {
-                let disk_path = root_dir.join(&storage_key);
+                let disk_path = reject_if_symlink(root_dir, &storage_key).await?;
                 if let Some(parent) = disk_path.parent() {
                     fs::create_dir_all(parent).await.map_err(|e| {
                         SlabError::internal(format!("failed to create storage dir: {e}"))
@@ -223,6 +457,7 @@ impl Storage {
                 fs::write(&disk_path, &data)
                     .await
                     .map_err(|e| SlabError::internal(format!("failed to write blob: {e}")))?;
+                local_written_path = Some(disk_path);
             }
             StorageBackend::S3(s3) => {
                 self.s3_request(s3, "PUT", &storage_key, Some(&resolved_ct), data.clone())
@@ -230,13 +465,13 @@ impl Storage {
             }
         }
 
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
         let byte_size = i64::try_from(data.len())
             .map_err(|_| SlabError::bad_request("blob exceeds maximum size"))?;
 
-        sqlx::query(
-            "INSERT INTO slabs_blobs (id, filename, content_type, byte_size, checksum_sha256, storage_key, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        if let Err(err) = sqlx::query(
+            "INSERT INTO slabs_blobs (id, filename, content_type, byte_size, checksum_sha256, storage_key, scope, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&blob_id)
         .bind(&clean_name)
@@ -244,9 +479,16 @@ impl Storage {
         .bind(byte_size)
         .bind(&checksum_sha256)
         .bind(&storage_key)
+        .bind(scope)
         .bind(&created_at)
         .execute(self.db.pool())
-        .await?;
+        .await
+        {
+            if let Some(disk_path) = local_written_path {
+                let _ = fs::remove_file(&disk_path).await;
+            }
+            return Err(err.into());
+        }
 
         Ok(BlobMeta {
             id: blob_id,
@@ -255,12 +497,15 @@ impl Storage {
             byte_size,
             checksum_sha256,
             storage_key,
+            scope: scope.map(ToOwned::to_owned),
             created_at,
         })
     }
 
-    /// Decode an uploaded image, resize it to fit within `max_width` by `max_height` preserving
-    /// aspect ratio, re-encode it as PNG, and store it via [`Storage::put`].
+    /// Decode an uploaded image with strict decompression-bomb limits (`8192x8192` max dimensions,
+    /// `64 MiB` max decode allocation, bounded to 4 concurrent decodes), resize it to fit within
+    /// `max_width` by `max_height` preserving aspect ratio, re-encode it as PNG, and store it via
+    /// [`Storage::put`].
     ///
     /// Normalizes the stored filename extension to `.png` and stores with content type `"image/png"`.
     #[cfg(feature = "images")]
@@ -276,10 +521,35 @@ impl Storage {
                 "max_width and max_height must be greater than zero",
             ));
         }
+        if data.len() > self.max_blob_bytes {
+            return Err(SlabError::bad_request(format!(
+                "image size {} exceeds maximum allowed {} bytes",
+                data.len(),
+                self.max_blob_bytes
+            )));
+        }
+
+        let _permit = self
+            .image_permits
+            .acquire()
+            .await
+            .map_err(|_| SlabError::internal("image decode semaphore closed"))?;
 
         let buf = tokio::task::spawn_blocking(move || -> SlabResult<Vec<u8>> {
-            let img = image::load_from_memory(&data)
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(&data))
+                .with_guessed_format()
                 .map_err(|e| SlabError::bad_request(format!("invalid image data: {e}")))?;
+
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            reader.limits(limits);
+
+            let img = reader
+                .decode()
+                .map_err(|e| SlabError::bad_request(format!("invalid or oversized image: {e}")))?;
+
             let resized = img.thumbnail(max_width, max_height);
             let mut cursor = std::io::Cursor::new(Vec::new());
             resized
@@ -290,15 +560,11 @@ impl Storage {
         .await
         .map_err(|e| SlabError::internal(format!("image resize task failed: {e}")))??;
 
-        let base = filename
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("image");
-        let stem = std::path::Path::new(base)
+        let clean = clean_filename(filename);
+        let stem = Path::new(&clean)
             .file_stem()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
             .unwrap_or("image");
         let out_name = format!("{stem}.png");
 
@@ -308,37 +574,78 @@ impl Storage {
 
     /// Fetch a blob's metadata row from `slabs_blobs` and read its bytes from the backend.
     ///
-    /// Returns [`SlabError::NotFound`] if `blob_id` does not exist in `slabs_blobs`.
+    /// Returns any matching blob regardless of `scope` for backward compatibility. Prefer
+    /// [`Storage::get_scoped`] in HTTP handlers so scoped blobs (such as `"bug_report"`)
+    /// cannot be read across boundaries.
+    ///
+    /// Validates `storage_key` with [`validate_storage_key`] and rejects symlinks before reading
+    /// from local disk. Returns [`SlabError::NotFound`] if `blob_id` does not exist.
     pub async fn get(&self, blob_id: &str) -> SlabResult<(BlobMeta, Bytes)> {
         let meta: BlobMeta = sqlx::query_as(
-            "SELECT id, filename, content_type, byte_size, checksum_sha256, storage_key, created_at
+            "SELECT id, filename, content_type, byte_size, checksum_sha256, storage_key, scope, created_at
              FROM slabs_blobs
              WHERE id = ?",
         )
         .bind(blob_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(self.db.reader())
         .await?
         .ok_or_else(|| SlabError::not_found(format!("blob `{blob_id}` not found")))?;
 
-        let data = match &self.backend {
+        let data = self.read_blob_bytes(&meta).await?;
+        Ok((meta, data))
+    }
+
+    /// Fetch a blob only if its persisted `scope` exactly matches `expected_scope`.
+    ///
+    /// Returns `Ok(None)` when `blob_id` does not exist or when `meta.scope.as_deref() != expected_scope`.
+    /// Pass `expected_scope = None` in general `/uploads/{blob_id}` handlers so scoped blobs
+    /// such as `"bug_report"` can never be read outside their owning subsystem.
+    pub async fn get_scoped(
+        &self,
+        blob_id: &str,
+        expected_scope: Option<&str>,
+    ) -> SlabResult<Option<(BlobMeta, Vec<u8>)>> {
+        let meta: Option<BlobMeta> = sqlx::query_as(
+            "SELECT id, filename, content_type, byte_size, checksum_sha256, storage_key, scope, created_at
+             FROM slabs_blobs
+             WHERE id = ?",
+        )
+        .bind(blob_id)
+        .fetch_optional(self.db.reader())
+        .await?;
+
+        let Some(meta) = meta else {
+            return Ok(None);
+        };
+        if meta.scope.as_deref() != expected_scope {
+            return Ok(None);
+        }
+
+        let data = self.read_blob_bytes(&meta).await?;
+        Ok(Some((meta, data.to_vec())))
+    }
+
+    async fn read_blob_bytes(&self, meta: &BlobMeta) -> SlabResult<Bytes> {
+        validate_storage_key(&meta.storage_key)?;
+
+        match &self.backend {
             StorageBackend::Local { root_dir } => {
-                let disk_path = root_dir.join(&meta.storage_key);
+                let disk_path = reject_if_symlink(root_dir, &meta.storage_key).await?;
                 let raw = fs::read(&disk_path).await.map_err(|e| {
-                    SlabError::internal(format!("failed to read blob `{blob_id}`: {e}"))
+                    SlabError::internal(format!("failed to read blob `{}`: {e}", meta.id))
                 })?;
-                Bytes::from(raw)
+                Ok(Bytes::from(raw))
             }
             StorageBackend::S3(s3) => {
                 self.s3_request(s3, "GET", &meta.storage_key, None, Bytes::new())
-                    .await?
+                    .await
             }
-        };
-
-        Ok((meta, data))
+        }
     }
 
     /// Delete the `slabs_blobs` row for `blob_id` and remove its backend object on a best-effort basis.
     ///
+    /// Validates `storage_key` with [`validate_storage_key`] before touching the filesystem.
     /// Succeeds without error if `blob_id` does not exist.
     pub async fn delete(&self, blob_id: &str) -> SlabResult<()> {
         let meta: Option<(String,)> =
@@ -348,6 +655,8 @@ impl Storage {
                 .await?;
 
         if let Some((storage_key,)) = meta {
+            validate_storage_key(&storage_key)?;
+
             sqlx::query("DELETE FROM slabs_blobs WHERE id = ?")
                 .bind(blob_id)
                 .execute(self.db.pool())
@@ -355,7 +664,9 @@ impl Storage {
 
             match &self.backend {
                 StorageBackend::Local { root_dir } => {
-                    let _ = fs::remove_file(root_dir.join(storage_key)).await;
+                    if let Ok(disk_path) = reject_if_symlink(root_dir, &storage_key).await {
+                        let _ = fs::remove_file(disk_path).await;
+                    }
                 }
                 StorageBackend::S3(s3) => {
                     let _ = self
@@ -562,6 +873,135 @@ mod tests {
     }
 
     #[test]
+    fn validate_storage_key_rejects_traversal_and_malformed_keys() {
+        assert!(validate_storage_key("ab/blb_01j9xyz123").is_ok());
+        assert!(validate_storage_key("../etc/passwd").is_err());
+        assert!(validate_storage_key("/ab/blb_01j9xyz123").is_err());
+        assert!(validate_storage_key("ab/blb_123/../secret").is_err());
+        assert!(validate_storage_key("AB/blb_01j9xyz123").is_err());
+        assert!(validate_storage_key("ab/not_a_blob").is_err());
+        assert!(validate_storage_key("ab/blb_").is_err());
+    }
+
+    #[tokio::test]
+    async fn tampered_storage_key_in_db_is_rejected_on_get_and_delete() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let root_dir = std::env::temp_dir().join(format!("slabs_trav_test_{}", id::new("tst")));
+        let storage = Storage::new(db.clone(), root_dir.clone());
+
+        sqlx::query(
+            "INSERT INTO slabs_blobs (id, filename, content_type, byte_size, checksum_sha256, storage_key, created_at)
+             VALUES ('blb_evil', 'passwd', 'text/plain', 10, '00', '../../etc/passwd', '2026-01-01T00:00:00.000000Z')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        assert!(storage.get("blb_evil").await.is_err());
+        assert!(storage.delete("blb_evil").await.is_err());
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn safe_response_forces_svg_and_html_to_attachment_and_allows_inline_png() {
+        let make_meta = |filename: &str, ct: &str| BlobMeta {
+            id: "blb_1".into(),
+            filename: filename.into(),
+            content_type: ct.into(),
+            byte_size: 4,
+            checksum_sha256: "deadbeef".into(),
+            storage_key: "de/blb_1".into(),
+            scope: None,
+            created_at: "2026-01-01T00:00:00.000000Z".into(),
+        };
+
+        let svg = make_meta("evil.svg", "image/svg+xml");
+        assert!(!svg.is_safe_inline_content_type());
+        assert_eq!(
+            svg.safe_content_disposition(true),
+            "attachment; filename=\"evil.svg\""
+        );
+        let resp = svg.into_safe_response(b"<svg/>".to_vec(), true);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "attachment; filename=\"evil.svg\""
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "default-src 'none'; sandbox"
+        );
+
+        let html = make_meta("page.html", "text/html; charset=utf-8");
+        assert!(!html.is_safe_inline_content_type());
+        assert!(html
+            .safe_content_disposition(true)
+            .starts_with("attachment;"));
+
+        let png = make_meta("avatar.png", "image/png");
+        assert!(png.is_safe_inline_content_type());
+        assert_eq!(
+            png.safe_content_disposition(true),
+            "inline; filename=\"avatar.png\""
+        );
+        assert_eq!(
+            png.safe_content_disposition(false),
+            "attachment; filename=\"avatar.png\""
+        );
+    }
+
+    #[tokio::test]
+    async fn put_enforces_max_blob_bytes_and_sanitizes_filenames_and_content_type() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let root_dir = std::env::temp_dir().join(format!("slabs_put_test_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone()).with_max_blob_bytes(16);
+
+        // Oversized upload rejected.
+        let err = storage
+            .put("big.bin", None, Bytes::from(vec![0u8; 17]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        // Control chars in content_type rejected.
+        let err = storage
+            .put(
+                "ok.txt",
+                Some("text/plain\r\nX-Injected: 1"),
+                Bytes::from_static(b"hi"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        // Traversal and quote/newline injection sanitized.
+        let meta = storage
+            .put("../../..", Some("text/plain"), Bytes::from_static(b"ok"))
+            .await
+            .unwrap();
+        assert_eq!(meta.filename, "upload.bin");
+
+        let meta2 = storage
+            .put(
+                "dir/a\"\r\n;b.txt",
+                Some("text/plain"),
+                Bytes::from_static(b"ok"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta2.filename, "ab.txt");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
     fn s3_config_debug_redacts_secret_access_key() {
         let cfg = S3Config {
             endpoint: "https://s3.example.com".into(),
@@ -574,6 +1014,90 @@ mod tests {
         assert!(!rendered.contains("super_secret_s3_key"));
         assert!(rendered.contains("AKIA_PUBLIC"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn put_scoped_and_get_scoped_isolate_blobs_by_scope() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let root_dir = std::env::temp_dir().join(format!("slabs_scope_test_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone());
+
+        // Reject empty or control-char scopes.
+        assert!(storage
+            .put_scoped("   ", "a.txt", Some("text/plain"), b"x")
+            .await
+            .is_err());
+        assert!(storage
+            .put_scoped("bad\nscope", "a.txt", Some("text/plain"), b"x")
+            .await
+            .is_err());
+
+        let app_blob = storage
+            .put(
+                "public.txt",
+                Some("text/plain"),
+                Bytes::from_static(b"app-upload"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(app_blob.scope, None);
+
+        let bug_blob = storage
+            .put_scoped(
+                "bug_report",
+                "screen.png",
+                Some("image/png"),
+                b"private-screenshot",
+            )
+            .await
+            .unwrap();
+        assert_eq!(bug_blob.scope.as_deref(), Some("bug_report"));
+
+        // get_scoped(id, None) returns unscoped app blobs and refuses bug_report blobs.
+        let (meta, bytes) = storage
+            .get_scoped(&app_blob.id, None)
+            .await
+            .unwrap()
+            .expect("unscoped blob should match None scope");
+        assert_eq!(meta.scope, None);
+        assert_eq!(bytes, b"app-upload");
+        assert!(storage
+            .get_scoped(&bug_blob.id, None)
+            .await
+            .unwrap()
+            .is_none());
+
+        // get_scoped(id, Some("bug_report")) returns only bug_report blobs.
+        let (bug_meta, bug_bytes) = storage
+            .get_scoped(&bug_blob.id, Some("bug_report"))
+            .await
+            .unwrap()
+            .expect("bug_report blob should match its scope");
+        assert_eq!(bug_meta.scope.as_deref(), Some("bug_report"));
+        assert_eq!(bug_bytes, b"private-screenshot");
+        assert!(storage
+            .get_scoped(&app_blob.id, Some("bug_report"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .get_scoped(&bug_blob.id, Some("other_scope"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .get_scoped("blb_does_not_exist", None)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Unscoped get() remains backward-compatible for any blob.
+        let (compat_meta, compat_bytes) = storage.get(&bug_blob.id).await.unwrap();
+        assert_eq!(compat_meta.scope.as_deref(), Some("bug_report"));
+        assert_eq!(compat_bytes.as_ref(), b"private-screenshot");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }
 
@@ -610,5 +1134,47 @@ mod image_tests {
         assert_eq!(decoded.height(), 8);
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn put_resized_image_rejects_oversized_dimensions_decompression_bomb() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let root_dir = std::env::temp_dir().join(format!("slabs_bomb_test_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone());
+
+        // Craft a minimal valid PNG header advertising 10000x10000 (> 8192 limit).
+        let mut png_header = Vec::new();
+        png_header.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes()); // width = 10000
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes()); // height = 10000
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        let crc = crc32_ieee(&ihdr);
+        png_header.extend_from_slice(&13u32.to_be_bytes());
+        png_header.extend_from_slice(&ihdr);
+        png_header.extend_from_slice(&crc.to_be_bytes());
+
+        let err = storage
+            .put_resized_image("bomb.png", Bytes::from(png_header), 64, 64)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
     }
 }

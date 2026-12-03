@@ -14,9 +14,9 @@
 //!
 //! # Invariants
 //!
-//! - **Strict read-time TTL check**: [`Cache::get`] and [`Cache::get_json`] filter with `expires_at > now` (UTC RFC 3339). Expired rows return `Ok(None)` immediately.
+//! - **Strict read-time TTL check**: [`Cache::get`] and [`Cache::get_json`] filter with `expires_at > now` (fixed-width UTC RFC 3339 microseconds). Expired rows return `Ok(None)` immediately.
 //! - **Lazy row cleanup**: expired rows stay in `slabs_cache` until overwritten by [`Cache::set`] or [`Cache::set_json`], removed by [`Cache::delete`], or swept by [`Cache::purge_expired`].
-//! - **Non-positive TTL**: passing `ttl_seconds <= 0` stores a timestamp at or before `now`, so subsequent reads return `Ok(None)`.
+//! - **Positive TTL required**: passing `ttl_seconds <= 0` or an overflowing TTL returns [`SlabError::BadRequest`].
 //! - **Pool usage**: all cache operations execute against `db.pool()` (the writer pool), keeping writes and immediate reads serialized.
 //! - **JSON errors**: [`Cache::set_json`] and [`Cache::get_json`] return [`SlabError::Internal`] if `serde_json` fails.
 //!
@@ -48,10 +48,28 @@
 //! }
 //! ```
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, SecondsFormat, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use slabs_core::{SlabError, SlabResult};
 use slabs_db::Db;
+
+fn format_utc_timestamp(dt: chrono::DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn compute_expiry(now: chrono::DateTime<Utc>, ttl_seconds: i64) -> SlabResult<String> {
+    if ttl_seconds <= 0 {
+        return Err(SlabError::bad_request(
+            "cache ttl_seconds must be greater than zero",
+        ));
+    }
+    let delta = Duration::try_seconds(ttl_seconds)
+        .ok_or_else(|| SlabError::bad_request("cache ttl_seconds overflow"))?;
+    let expires = now
+        .checked_add_signed(delta)
+        .ok_or_else(|| SlabError::bad_request("cache ttl_seconds overflow"))?;
+    Ok(format_utc_timestamp(expires))
+}
 
 /// `SQLite`-backed TTL key-value cache reading and writing the `slabs_cache` table.
 ///
@@ -70,11 +88,12 @@ impl Cache {
 
     /// Upserts `value` under `key` in `slabs_cache` with a UTC expiration of `now + ttl_seconds`.
     ///
-    /// Overwrites any existing value and TTL for `key`.
+    /// Overwrites any existing value and TTL for `key`. Returns [`SlabError::BadRequest`] if
+    /// `ttl_seconds <= 0` or if computing the expiration timestamp overflows.
     pub async fn set(&self, key: &str, value: &str, ttl_seconds: i64) -> SlabResult<()> {
         let now = Utc::now();
-        let expires_at = (now + Duration::seconds(ttl_seconds)).to_rfc3339();
-        let updated_at = now.to_rfc3339();
+        let expires_at = compute_expiry(now, ttl_seconds)?;
+        let updated_at = format_utc_timestamp(now);
 
         sqlx::query(
             "INSERT INTO slabs_cache (cache_key, value_text, expires_at, updated_at)
@@ -98,7 +117,7 @@ impl Cache {
     ///
     /// Returns `Ok(None)` if `key` is absent or expired. Does not delete expired rows.
     pub async fn get(&self, key: &str) -> SlabResult<Option<String>> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = format_utc_timestamp(Utc::now());
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT value_text FROM slabs_cache WHERE cache_key = ? AND expires_at > ?",
         )
@@ -147,11 +166,33 @@ impl Cache {
 
     /// Deletes all `slabs_cache` rows where `expires_at <= Utc::now()` and returns the deleted row count.
     pub async fn purge_expired(&self) -> SlabResult<u64> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = format_utc_timestamp(Utc::now());
         let res = sqlx::query("DELETE FROM slabs_cache WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db.pool())
             .await?;
         Ok(res.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_positive_and_overflow_ttl() {
+        let now = Utc::now();
+        assert!(compute_expiry(now, 0).is_err());
+        assert!(compute_expiry(now, -10).is_err());
+        assert!(compute_expiry(now, i64::MAX).is_err());
+    }
+
+    #[test]
+    fn formats_fixed_width_microsecond_rfc3339_timestamps() {
+        let now = Utc::now();
+        let ts = compute_expiry(now, 60).unwrap();
+        assert_eq!(ts.len(), 27);
+        assert!(ts.ends_with('Z'));
+        assert!(ts > format_utc_timestamp(now));
     }
 }

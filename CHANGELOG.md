@@ -4,6 +4,36 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- `DOCTRINE.md` defining the eight architectural pillars of Slabs, `skills/deploy-app/SKILL.md` for production deployment and fast rollback workflows, and `skills/fix-incident/SKILL.md` for closed-loop incident and performance triage.
+- Built-in incident tracking via the `slabs_incidents` system table, `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, `POST /_slabs/incidents/{id}/resolve`, and `POST /_slabs/client-errors` for runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`) and slow operations (`slow_request`, `slow_job`).
+- Per-route latency histograms (`p50`/`p95`/`p99`/`max`, slow request counts, and 5xx counts) in `GET /_slabs/metrics` and `Db::explain_query_plan` in `slabs-db` for asserting indexed SQLite query plans in co-located tests.
+- `slabs incidents` CLI subcommand (`list`, `show`, `resolve`, `perf`) with `--json` output and `SLABS_URL`/`SLABS_METRICS_TOKEN` support in `slabs-cli`.
+- Fail-closed `AppEnv` (`Development`, `Staging`, `Production`) configuration validation in `slabs-core` (`SLABS_ENV`, mandatory 32-byte random `SLABS_SECRET_KEY` in staging and production, opt-in `SLABS_CORS_ORIGINS`, and gated `SLABS_TRUST_PROXY`).
+- Realtime `Presence` tracking in `slabs-realtime` for online room and document participants.
+- Readiness and observability endpoints `GET /health/ready` and `GET /_slabs/metrics` in `slabs-http`.
+- Static `[security]` analyzer inside `slabs check` with `cargo metadata` multi-level workspace discovery, checking SQL interpolation, unannotated `PreEscaped(`, `unsafe` code and `unsafe_code = "forbid"`, hardcoded secrets, `.unwrap()`/`.expect(` in `slabs/` and `jobs/`, missing co-located tests, `config.secret_key` reuse in webhook HMAC checks, WebSocket upgrades missing `validate_ws_origin`, manual `CONTENT_DISPOSITION` on blob downloads, `style=(format!` / `hx-vals=(format!` attribute injection, service-worker `fetch` listeners missing `self.location.origin`, and auth timing/session-fixation warnings.
+- `slabs doctor` subcommand checking the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `Dockerfile` hardening (`SLABS_ENV=production`, `SLABS_COOKIE_SECURE=true`, `--locked`, non-root `USER`, `/health/ready`), `SLABS_ENV`/`SLABS_SECRET_KEY`, and security scan status.
+- `ClientIp` request-parts extractor and `RateLimiter::check_pair` dual IP + account rate limiter in `slabs-http` (re-exported in `slabs::http` and `slabs::prelude`).
+- `Auth::rotate_session_in_tx` and `Auth::revoke_all_for_user_in_tx` in `slabs-auth` for transactional session rotation and full session + access-token revocation.
+- `Webhooks::list_deliveries_for_scope` and `Webhooks::verify_signed_timestamped_webhook` in `slabs-webhooks` for tenant-scoped delivery listing and timestamp-bound inbound HMAC verification.
+- `slabs deploy init --target <kamal|fly|vps>` generating production deployment templates for Kamal 2 (`config/deploy.yml`), Fly.io (`fly.toml`), and bare VPS hosts (`deploy/Caddyfile` and hardened `systemd` unit).
+- Upgraded `slabs new app` output with versioned `slabs-framework = "0.3"` and `slabs-build = "0.3"` dependencies, `#[cfg(test)]` gating on `test_app()`, multi-stage `cargo-chef` `Dockerfile` with pinned Litestream `v0.3.13`, `docker-entrypoint.sh`, `.dockerignore`, finalized monochrome Rust Orange carved `S` monolith `assets/icon.svg`, and all five bundled `.claude/skills/` playbooks (including `fix-incident`).
+
+### Security
+
+- DNS-resolving SSRF guard on outbound webhooks in `slabs-webhooks` blocking private, loopback, link-local, and metadata IP addresses at connect time.
+- Fetch Metadata CSRF protection (`Sec-Fetch-Site`) on state-changing browser requests in `slabs-http`, with explicit per-route `.skip_csrf()` opt-out on `SlabDef` instead of blanket `/webhooks/*` path exemptions so cookie-authenticated webhook management routes stay protected.
+- Blob scope isolation via nullable `slabs_blobs.scope` (`Storage::put_scoped` and `Storage::get_scoped`) in `slabs-db`, `slabs-storage`, and `slabs-http`, tagging bug-report attachments with `"bug_report"` so general `/uploads/{blob_id}` handlers calling `get_scoped(id, None)` cannot leak incident screenshots.
+- Offloaded Argon2id password hashing and verification onto `tokio::task::spawn_blocking` in `slabs-auth`.
+- Safe blob serving defaults (`X-Content-Type-Options: nosniff` and safe `Content-Disposition` handling) in `slabs-storage` and `slabs-http`.
+- Strict identifier, app name, route path, `HttpMethod` enum, and `[package]` TOML validation in `slabs-cli`.
+- Hardened generated PWA service worker (`slabs/pwa/service_worker.rs`) with same-origin checks before caching or `clients.openWindow`, stale-while-revalidate for `/_slabs/vendor/`, and `try/catch` around `event.data.json()`.
+- Least-privilege `permissions: { contents: read }` in generated `.github/workflows/ci.yml`.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
@@ -11,7 +41,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Multi-field procedural validation (`Validate` and `SlabError::ValidationErrors`) in `slabs-core`.
 - Purpose-bound signed expiring tokens (`Auth::sign_token` and `Auth::verify_token`) in `slabs-auth`.
 - Cursor/keyset pagination (`Pagination`, `CursorPage`), transactional audit log (`AuditLog`, `AuditEntry`, `ctx.audit`), `slabs_idempotency_keys` and `slabs_audit_log` system tables, and `execute_sql_file` in `slabs-db`.
-- Signed one-shot flash cookies (`Flash`, `FlashKind`, `htmx::set_flash`, `htmx::take_flash`, `htmx::flash_redirect`, `html::flash_banner`) and PWA `<head>` tags + service-worker registration in `slabs-html`.
+- Signed one-shot flash cookies (`Flash`, `FlashKind`, `htmx::set_flash`, `htmx::take_flash`, `htmx::flash_redirect`, `html::flash_banner`) and PWA `<head>` tags plus service-worker registration in `slabs-html`.
 - Inbound HMAC-SHA256 webhook verification (`verify_incoming_hmac_sha256`), replay timestamp checks (`verify_timestamp_window`), and transactional idempotency claims (`claim_idempotency_in_tx`) in `slabs-webhooks`.
 - Opt-in image resizing (`features = ["images"]`, `Storage::put_resized_image`) in `slabs-storage` and `slabs-framework`.
 - Automatic OpenAPI 3.1 export at `GET /_slabs/openapi.json` with optional `SlabDef::input_schema` and `SlabDef::output_schema` in `slabs-core` and `slabs-http`.
