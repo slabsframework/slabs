@@ -15,23 +15,23 @@
 //! - `slabs new job <name>`: create `jobs/<name>.rs` without editing any shared file.
 //! - `slabs fmt [--check]`: format the crate and every `.rs` file in `slabs/` and `jobs/`.
 //! - `slabs check [--workspace] [--no-docs] [--changed [--base <ref>]] [--slab <feature>/<action>] [--explain] [--strict-explain]`:
-//!   run the full 6-step CI suite (formatting, static `[security]` scan, optional `SQLite`
-//!   `EXPLAIN QUERY PLAN` check, Clippy with `-D warnings`, Rustdoc with `-D warnings`, doctests,
-//!   and `cargo nextest` or `cargo test`), or run sub-second selective verification on a single
-//!   slab or git-modified slabs.
+//!   run the full CI suite (formatting, static `[security]` scan, offline `[sql]` schema
+//!   validation, optional `SQLite` `EXPLAIN QUERY PLAN` check, Clippy with `-D warnings`, Rustdoc
+//!   with `-D warnings`, doctests, and `cargo nextest` or `cargo test`), or run sub-second
+//!   selective verification on a single slab or git-modified slabs.
 //! - `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]`: deterministically
 //!   parse discovered slabs and jobs into a route, auth, table, and job contract table or JSON
 //!   snapshot, and diff against a saved snapshot or git ref with `[SECURITY]` auth-weakening flags.
 //! - `slabs doctor`: check the local Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`,
 //!   `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and run the static security scan summary.
-//! - `slabs deploy init --target <kamal|fly|vps> [--db <sqlite|postgres>]`: generate zero-downtime
+//! - `slabs deploy init --target <kamal|fly|vps>`: generate zero-downtime `SQLite` + `Litestream`
 //!   deployment templates for `Kamal` 2, `Fly.io`, or a bare Linux VPS with `Caddy` and hardened
-//!   `systemd`, tailored to `SQLite` or `PostgreSQL`.
+//!   `systemd`.
 //! - `slabs db migrate --database-url <url>`: apply SQL migrations in `<app_dir>/migrations` for
-//!   `SQLite` or `PostgreSQL`.
+//!   `SQLite`.
 //! - `slabs db dump-schema --database-url <url>`: write the live schema to `<app_dir>/schema.sql`.
 //! - `slabs db seed --database-url <url> [--file <path>]`: execute an idempotent SQL seed file
-//!   (defaults to `<app_dir>/seeds.sql`) against `SQLite` or `PostgreSQL`.
+//!   (defaults to `<app_dir>/seeds.sql`) against `SQLite`.
 //! - `slabs db prepare [--database-url <url>] [--package <name>]`: generate offline `.sqlx/` query
 //!   metadata using an ephemeral migrated `SQLite` database when `DATABASE_URL` is omitted.
 //! - `slabs list`: print all auto-discovered slabs and background jobs in the app directory.
@@ -62,7 +62,7 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use slabs_db::{Db, DbEngine, PgDb};
+use slabs_db::{Db, DbEngine};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -91,7 +91,7 @@ enum Commands {
         #[command(subcommand)]
         kind: NewKind,
     },
-    /// Database commands (auto-detects `SQLite` or `PostgreSQL` from `DATABASE_URL`)
+    /// Database commands (`SQLite`)
     Db {
         #[command(subcommand)]
         action: DbAction,
@@ -102,7 +102,7 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Run the full CI verification suite (fmt, security scan, clippy, rustdoc, doctests, tests)
+    /// Run the full CI verification suite (fmt, security scan, SQL schema check, clippy, rustdoc, doctests, tests)
     Check {
         /// Check every crate in the Cargo workspace (auto-detected if `Cargo.toml` has `[workspace]`)
         #[arg(long)]
@@ -237,14 +237,11 @@ enum NewKind {
 
 #[derive(Subcommand, Debug)]
 enum DeployAction {
-    /// Generate deployment configuration files for `kamal`, `fly`, or `vps`
+    /// Generate `SQLite` + `Litestream` deployment configuration files for `kamal`, `fly`, or `vps`
     Init {
         /// Deployment target platform
         #[arg(long, value_enum)]
         target: DeployTarget,
-        /// Database engine controlling rollout strategy and volume settings
-        #[arg(long, value_enum, default_value_t = DeployDb::Sqlite)]
-        db: DeployDb,
         /// Application name override (inferred from `<app_dir>/Cargo.toml` if omitted)
         #[arg(long)]
         app: Option<String>,
@@ -259,12 +256,6 @@ enum DeployTarget {
     Kamal,
     Fly,
     Vps,
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-enum DeployDb {
-    Sqlite,
-    Postgres,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,12 +343,12 @@ enum IncidentsAction {
 
 #[derive(Subcommand, Debug)]
 enum DbAction {
-    /// Run all SQL migrations in `<app_dir>/migrations` (`sqlite://` or `postgres://`)
+    /// Run all SQL migrations in `<app_dir>/migrations` (`sqlite://`)
     Migrate {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
     },
-    /// Dump the live database schema into `<app_dir>/schema.sql` (`SQLite` or `PostgreSQL`)
+    /// Dump the live `SQLite` database schema into `<app_dir>/schema.sql`
     DumpSchema {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
@@ -455,11 +446,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     DbEngine::Postgres => {
-                        let db = PgDb::connect(&database_url).await?;
-                        db.migrate_dir(&migrations_dir).await?;
-                        println!(
-                            "PostgreSQL migrations applied from {}",
-                            migrations_dir.display()
+                        return Err(
+                            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+                                .into(),
                         );
                     }
                 }
@@ -471,8 +460,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         db.dump_schema_sql().await?
                     }
                     DbEngine::Postgres => {
-                        let db = PgDb::connect(&database_url).await?;
-                        db.dump_schema_sql().await?
+                        return Err(
+                            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+                                .into(),
+                        );
                     }
                 };
                 let target = cli.app_dir.join("schema.sql");
@@ -488,11 +479,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("Applied SQLite seed script from {}", seed_file.display());
                     }
                     DbEngine::Postgres => {
-                        let db = PgDb::connect(&database_url).await?;
-                        db.execute_sql_file(&seed_file).await?;
-                        println!(
-                            "Applied PostgreSQL seed script from {}",
-                            seed_file.display()
+                        return Err(
+                            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+                                .into(),
                         );
                     }
                 }
@@ -539,7 +528,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ => {
                         return Err(
-                            "cargo sqlx prepare failed. Install sqlx-cli via: `cargo install sqlx-cli --no-default-features --features sqlite,postgres`"
+                            "cargo sqlx prepare failed. Install sqlx-cli via: `cargo install sqlx-cli --no-default-features --features sqlite`"
                                 .into(),
                         );
                     }
@@ -590,12 +579,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_doctor(&cli.app_dir).await?;
         }
         Commands::Deploy { action } => match action {
-            DeployAction::Init {
-                target,
-                db,
-                app,
-                force,
-            } => {
+            DeployAction::Init { target, app, force } => {
                 let app_name = match app {
                     Some(a) => {
                         validate_app_name(&a)?;
@@ -603,7 +587,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     None => infer_package_name(&cli.app_dir)?,
                 };
-                let created = scaffold_deploy(&cli.app_dir, &app_name, target, db, force)?;
+                let created = scaffold_deploy(&cli.app_dir, &app_name, target, force)?;
                 for path in created {
                     println!("Created deployment template: {}", path.display());
                 }
@@ -1921,7 +1905,6 @@ fn scaffold_deploy(
     app_dir: &Path,
     app_name: &str,
     target: DeployTarget,
-    db: DeployDb,
     force: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_app_name(app_name)?;
@@ -1929,19 +1912,19 @@ fn scaffold_deploy(
     match target {
         DeployTarget::Kamal => {
             let path = app_dir.join("config/deploy.yml");
-            write_deploy_file(&path, &render_kamal_config(app_name, db), force)?;
+            write_deploy_file(&path, &render_kamal_config(app_name), force)?;
             created.push(path);
         }
         DeployTarget::Fly => {
             let path = app_dir.join("fly.toml");
-            write_deploy_file(&path, &render_fly_config(app_name, db), force)?;
+            write_deploy_file(&path, &render_fly_config(app_name), force)?;
             created.push(path);
         }
         DeployTarget::Vps => {
             let caddy_path = app_dir.join("deploy/Caddyfile");
             let service_path = app_dir.join(format!("deploy/{app_name}.service"));
-            write_deploy_file(&caddy_path, &render_vps_caddyfile(app_name, db), force)?;
-            write_deploy_file(&service_path, &render_vps_systemd_unit(app_name, db), force)?;
+            write_deploy_file(&caddy_path, &render_vps_caddyfile(app_name), force)?;
+            write_deploy_file(&service_path, &render_vps_systemd_unit(app_name), force)?;
             created.push(caddy_path);
             created.push(service_path);
         }
@@ -1968,10 +1951,9 @@ fn write_deploy_file(
     Ok(())
 }
 
-fn render_kamal_config(app: &str, db: DeployDb) -> String {
-    match db {
-        DeployDb::Sqlite => format!(
-            r#"# Kamal 2 deployment configuration for `{app}` (SQLite).
+fn render_kamal_config(app: &str) -> String {
+    format!(
+        r#"# Kamal 2 deployment configuration for `{app}` (SQLite).
 #
 # Rollbacks:
 #   Kamal tags images with the git SHA by default. Roll back in seconds with:
@@ -2028,67 +2010,13 @@ env:
     - AWS_ACCESS_KEY_ID
     - AWS_SECRET_ACCESS_KEY
 "#
-        ),
-        DeployDb::Postgres => format!(
-            r#"# Kamal 2 deployment configuration for `{app}` (PostgreSQL).
-#
-# Rollbacks:
-#   Kamal tags images with the git SHA by default. Roll back in seconds with:
-#     kamal rollback <version>
-#
-# Multi-host rolling rollout:
-#   PostgreSQL supports concurrent app replicas with no local `/data` SQLite
-#   volume. `boot.limit: 50%` rolls half of `servers.web` at a time after each
-#   replacement container passes `/health/ready`.
-
-service: {app}
-image: your-registry/{app}
-
-servers:
-  web:
-    - 192.0.2.10
-    - 192.0.2.11
-
-proxy:
-  ssl: true
-  host: {app}.example.com
-  app_port: 3000
-  healthcheck:
-    path: /health/ready
-    interval: 2
-    timeout: 3
-
-drain_timeout: 20
-
-boot:
-  limit: 50%
-  wait: 5
-
-env:
-  clear:
-    SLABS_ENV: production
-    SLABS_COOKIE_SECURE: "true"
-    SLABS_TRUST_PROXY: "true"
-    SLABS_BIND: 0.0.0.0:3000
-    SLABS_LOG_FORMAT: json
-  secret:
-    - DATABASE_URL
-    - SLABS_SECRET_KEY
-    - SLABS_S3_BUCKET
-    - SLABS_S3_ENDPOINT
-    - SLABS_S3_ACCESS_KEY_ID
-    - SLABS_S3_SECRET_ACCESS_KEY
-"#
-        ),
-    }
+    )
 }
 
-fn render_fly_config(app: &str, db: DeployDb) -> String {
-    match db {
-        DeployDb::Sqlite => {
-            let volume_source = format!("{}_data", app.replace('-', "_"));
-            format!(
-                r#"# Fly.io deployment configuration for `{app}` (SQLite).
+fn render_fly_config(app: &str) -> String {
+    let volume_source = format!("{}_data", app.replace('-', "_"));
+    format!(
+        r#"# Fly.io deployment configuration for `{app}` (SQLite).
 #
 # Set required secrets before deploying:
 #   fly secrets set SLABS_SECRET_KEY="$(openssl rand -hex 32)"
@@ -2137,61 +2065,12 @@ kill_timeout = "20s"
     timeout = "3s"
     path = "/health/ready"
 "#
-            )
-        }
-        DeployDb::Postgres => format!(
-            r#"# Fly.io deployment configuration for `{app}` (PostgreSQL).
-#
-# Set required secrets before deploying:
-#   fly secrets set DATABASE_URL="postgres://..." SLABS_SECRET_KEY="$(openssl rand -hex 32)"
-#
-# PostgreSQL deployments run stateless replicas with `strategy = "rolling"` and
-# require no local `[mounts]` SQLite volume.
-#
-# Roll back to a previous release with:
-#   fly releases rollback <version>
-
-app = "{app}"
-primary_region = "iad"
-
-kill_signal = "SIGTERM"
-kill_timeout = "20s"
-
-[deploy]
-  strategy = "rolling"
-
-[env]
-  SLABS_ENV = "production"
-  SLABS_COOKIE_SECURE = "true"
-  SLABS_TRUST_PROXY = "true"
-  SLABS_BIND = "0.0.0.0:3000"
-  SLABS_LOG_FORMAT = "json"
-
-[http_service]
-  internal_port = 3000
-  force_https = true
-  auto_stop_machines = "off"
-  auto_start_machines = true
-  min_machines_running = 2
-
-  [[http_service.checks]]
-    grace_period = "10s"
-    interval = "15s"
-    method = "GET"
-    timeout = "3s"
-    path = "/health/ready"
-"#
-        ),
-    }
+    )
 }
 
-fn render_vps_caddyfile(app: &str, db: DeployDb) -> String {
-    let db_label = match db {
-        DeployDb::Sqlite => "SQLite",
-        DeployDb::Postgres => "PostgreSQL",
-    };
+fn render_vps_caddyfile(app: &str) -> String {
     format!(
-        r"# Caddy auto-HTTPS reverse proxy configuration for `{app}` ({db_label}).
+        r"# Caddy auto-HTTPS reverse proxy configuration for `{app}` (SQLite).
 # Copy to `/etc/caddy/Caddyfile` and reload with `systemctl reload caddy`.
 
 {app}.example.com {{
@@ -2208,10 +2087,9 @@ fn render_vps_caddyfile(app: &str, db: DeployDb) -> String {
     )
 }
 
-fn render_vps_systemd_unit(app: &str, db: DeployDb) -> String {
-    match db {
-        DeployDb::Sqlite => format!(
-            r"# Hardened systemd unit for `{app}` (SQLite).
+fn render_vps_systemd_unit(app: &str) -> String {
+    format!(
+        r"# Hardened systemd unit for `{app}` (SQLite).
 # Copy to `/etc/systemd/system/{app}.service`, then run:
 #   systemctl daemon-reload && systemctl enable --now {app}
 #
@@ -2249,47 +2127,7 @@ ReadWritePaths=/data
 [Install]
 WantedBy=multi-user.target
 "
-        ),
-        DeployDb::Postgres => format!(
-            r"# Hardened systemd unit for `{app}` (PostgreSQL).
-# Copy to `/etc/systemd/system/{app}.service`, then run:
-#   systemctl daemon-reload && systemctl enable --now {app}
-#
-# Configure `DATABASE_URL=postgres://...` and `SLABS_SECRET_KEY=...` in `/etc/{app}/env`.
-# No local `/data` SQLite write path is required when storing blobs in S3-compatible storage.
-#
-# Atomic deploy / fast rollback:
-#   ln -sfn /opt/{app}/releases/<git-sha> /opt/{app}/current
-#   systemctl restart {app}
-
-[Unit]
-Description={app} (Slabs web application - PostgreSQL)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=slabs
-Group=slabs
-WorkingDirectory=/opt/{app}/current
-EnvironmentFile=/etc/{app}/env
-ExecStart=/opt/{app}/current/{app}
-KillSignal=SIGTERM
-TimeoutStopSec=20s
-Restart=on-failure
-RestartSec=2s
-
-# Hardening
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-"
-        ),
-    }
+    )
 }
 
 async fn run_fmt(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -2608,7 +2446,8 @@ async fn run_selective_slabs_check(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let manifest_path = app_dir.join("Cargo.toml");
     let files: Vec<PathBuf> = slabs.iter().map(|s| s.file.clone()).collect();
-    let total_steps = if explain == ExplainMode::Off { 3 } else { 4 };
+    let run_sql = has_sql_schema(app_dir, &files);
+    let total_steps = 3 + usize::from(run_sql) + usize::from(explain != ExplainMode::Off);
     let mut step = 1usize;
 
     // 1. rustfmt --check ONLY on selected slab files
@@ -2648,6 +2487,13 @@ async fn run_selective_slabs_check(
         .into());
     }
     step += 1;
+
+    // Offline SQL syntax & schema validation (default whenever migrations/ or schema.sql exists)
+    if run_sql {
+        println!("[{step}/{total_steps}] [sql] Validating static SQL queries against schema...");
+        run_sql_schema_check(app_dir, &files).await?;
+        step += 1;
+    }
 
     // Optional SQLite EXPLAIN QUERY PLAN gate
     if explain != ExplainMode::Off {
@@ -2767,13 +2613,15 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
         CheckTarget::Full => {}
     }
 
+    let discovered_files = collect_workspace_discovered_rs_files(app_dir)?;
+    let run_sql = has_sql_schema(app_dir, &discovered_files);
+    let extra_sql = usize::from(run_sql);
     let extra_explain = usize::from(opts.explain != ExplainMode::Off);
-    let total_steps = (if opts.no_docs { 4 } else { 6 }) + extra_explain;
+    let total_steps = (if opts.no_docs { 4 } else { 6 }) + extra_sql + extra_explain;
     let mut step = 1usize;
 
     // 1. Formatting (crate/workspace + discovered slabs/ and jobs/)
     println!("[{step}/{total_steps}] Checking formatting...");
-    let discovered_files = collect_workspace_discovered_rs_files(app_dir)?;
     if is_workspace {
         let mut fmt_cmd = Command::new("cargo");
         fmt_cmd.args(["fmt", "--all"]);
@@ -2808,6 +2656,13 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
         .into());
     }
     step += 1;
+
+    // Offline SQL syntax & schema validation (default whenever migrations/ or schema.sql exists)
+    if run_sql {
+        println!("[{step}/{total_steps}] [sql] Validating static SQL queries against schema...");
+        run_sql_schema_check(app_dir, &discovered_files).await?;
+        step += 1;
+    }
 
     // Optional SQLite EXPLAIN QUERY PLAN check
     if opts.explain != ExplainMode::Off {
@@ -2894,7 +2749,7 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
 }
 
 // ============================================================================
-// CI-time SQLite EXPLAIN QUERY PLAN analyzer (`slabs check --explain`)
+// CI-time offline SQL schema validator & EXPLAIN QUERY PLAN analyzer
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2902,6 +2757,22 @@ struct ExtractedSqlQuery {
     line: usize,
     sql: String,
     allow_scan: bool,
+    allow_sql: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqlSchemaFinding {
+    file: PathBuf,
+    line: usize,
+    error: String,
+    query_snippet: String,
+}
+
+#[derive(Debug, Default)]
+struct SqlSchemaReport {
+    queries_checked: usize,
+    files_checked: usize,
+    findings: Vec<SqlSchemaFinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3128,12 +2999,19 @@ fn chars_match_prefix(chars: &[char], pos: usize, pattern: &str) -> bool {
     chars[pos..pos + pat_chars.len()] == pat_chars[..]
 }
 
-fn line_has_allow_scan(lines: &[&str], line_no_1based: usize) -> bool {
-    let marker = "// slabs:allow-scan:";
+fn line_has_marker(lines: &[&str], line_no_1based: usize, marker: &str) -> bool {
     let idx = line_no_1based.saturating_sub(1);
     let here = lines.get(idx).is_some_and(|l| l.contains(marker));
     let prev = idx > 0 && lines.get(idx - 1).is_some_and(|l| l.contains(marker));
     here || prev
+}
+
+fn line_has_allow_scan(lines: &[&str], line_no_1based: usize) -> bool {
+    line_has_marker(lines, line_no_1based, "// slabs:allow-scan:")
+}
+
+fn line_has_allow_sql(lines: &[&str], line_no_1based: usize) -> bool {
+    line_has_marker(lines, line_no_1based, "// slabs:allow-sql:")
 }
 
 fn extract_sql_queries_from_source(
@@ -3319,10 +3197,13 @@ fn extract_sql_queries_from_source(
                             let literal_line = call_line + literal_newlines;
                             let allow_scan = line_has_allow_scan(&lines, call_line)
                                 || line_has_allow_scan(&lines, literal_line);
+                            let allow_sql = line_has_allow_sql(&lines, call_line)
+                                || line_has_allow_sql(&lines, literal_line);
                             out.push(ExtractedSqlQuery {
                                 line: call_line,
                                 sql,
                                 allow_scan,
+                                allow_sql,
                             });
                             line_no += chars[i..end_pos].iter().filter(|&&c| c == '\n').count();
                             i = end_pos;
@@ -3339,28 +3220,56 @@ fn extract_sql_queries_from_source(
     out
 }
 
+fn starts_with_sql_keyword(trimmed: &str, keyword: &str) -> bool {
+    let kw_len = keyword.len();
+    trimmed.len() > kw_len
+        && trimmed
+            .get(..kw_len)
+            .is_some_and(|p| p.eq_ignore_ascii_case(keyword))
+        && trimmed
+            .as_bytes()
+            .get(kw_len)
+            .is_some_and(u8::is_ascii_whitespace)
+}
+
+fn strip_leading_sql_line_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            if let Some(newline_pos) = rest.find('\n') {
+                sql = &rest[newline_pos + 1..];
+                continue;
+            }
+            return "";
+        }
+        return sql;
+    }
+}
+
+fn normalize_validatable_dml_sql(sql: &str) -> Option<&str> {
+    const DML_KEYWORDS: &[&str] = &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"];
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || trimmed.contains(';') {
+        return None;
+    }
+    let body = strip_leading_sql_line_comments(trimmed);
+    if DML_KEYWORDS
+        .iter()
+        .any(|kw| starts_with_sql_keyword(body, kw))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 fn is_explainable_read_sql(sql: &str) -> bool {
     let trimmed = sql.trim();
     if trimmed.is_empty() || trimmed.contains(';') {
         return false;
     }
-    let starts_select = trimmed.len() > 6
-        && trimmed
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT"))
-        && trimmed
-            .as_bytes()
-            .get(6)
-            .is_some_and(u8::is_ascii_whitespace);
-    let starts_with = trimmed.len() > 4
-        && trimmed
-            .get(..4)
-            .is_some_and(|p| p.eq_ignore_ascii_case("WITH"))
-        && trimmed
-            .as_bytes()
-            .get(4)
-            .is_some_and(u8::is_ascii_whitespace);
-    starts_select || starts_with
+    let body = strip_leading_sql_line_comments(trimmed);
+    starts_with_sql_keyword(body, "SELECT") || starts_with_sql_keyword(body, "WITH")
 }
 
 fn is_full_table_scan(plan_detail: &str) -> bool {
@@ -3626,12 +3535,7 @@ fn app_root_for_file(file: &Path, candidate_roots: &[PathBuf]) -> Option<PathBuf
     None
 }
 
-async fn evaluate_explain_check(
-    app_dir: &Path,
-    files: &[PathBuf],
-) -> Result<ExplainReport, Box<dyn std::error::Error>> {
-    let mut report = ExplainReport::default();
-
+fn candidate_schema_roots(app_dir: &Path) -> Vec<PathBuf> {
     let mut candidate_roots: Vec<PathBuf> = discover_workspace_member_dirs(app_dir);
     if !candidate_roots.iter().any(|r| r == app_dir) {
         candidate_roots.push(app_dir.to_path_buf());
@@ -3639,7 +3543,14 @@ async fn evaluate_explain_check(
     candidate_roots.retain(|root| {
         dir_has_sql_files(&root.join("migrations")) || root.join("schema.sql").is_file()
     });
+    candidate_roots
+}
 
+fn group_files_by_schema_root(
+    app_dir: &Path,
+    files: &[PathBuf],
+) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    let candidate_roots = candidate_schema_roots(app_dir);
     let mut grouped: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for file in files {
         if !file.is_file() {
@@ -3649,20 +3560,116 @@ async fn evaluate_explain_check(
             grouped.entry(root).or_default().push(file.clone());
         }
     }
+    grouped
+}
+
+fn has_sql_schema(app_dir: &Path, files: &[PathBuf]) -> bool {
+    !candidate_schema_roots(app_dir).is_empty()
+        || !group_files_by_schema_root(app_dir, files).is_empty()
+}
+
+async fn open_in_memory_schema_db(root: &Path) -> Result<Option<Db>, Box<dyn std::error::Error>> {
+    let migrations_dir = root.join("migrations");
+    let schema_path = root.join("schema.sql");
+
+    let db = Db::connect("sqlite::memory:").await?;
+    if dir_has_sql_files(&migrations_dir) {
+        db.migrate_dir(&migrations_dir).await?;
+        Ok(Some(db))
+    } else if schema_path.is_file() {
+        db.execute_sql_file(&schema_path).await?;
+        db.init_system_tables().await?;
+        Ok(Some(db))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn evaluate_sql_schema_check(
+    app_dir: &Path,
+    files: &[PathBuf],
+) -> Result<SqlSchemaReport, Box<dyn std::error::Error>> {
+    let mut report = SqlSchemaReport::default();
+    let grouped = group_files_by_schema_root(app_dir, files);
 
     for (root, root_files) in grouped {
-        let migrations_dir = root.join("migrations");
-        let schema_path = root.join("schema.sql");
-
-        let db = Db::connect("sqlite::memory:").await?;
-        if dir_has_sql_files(&migrations_dir) {
-            db.migrate_dir(&migrations_dir).await?;
-        } else if schema_path.is_file() {
-            db.execute_sql_file(&schema_path).await?;
-            db.init_system_tables().await?;
-        } else {
+        let Some(db) = open_in_memory_schema_db(&root).await? else {
             continue;
+        };
+
+        for file in root_files {
+            let content = fs::read_to_string(&file)?;
+            report.files_checked += 1;
+
+            let queries = extract_sql_queries_from_source(&content, false);
+            for extracted in queries {
+                if extracted.allow_sql {
+                    continue;
+                }
+                let Some(sql) = normalize_validatable_dml_sql(&extracted.sql) else {
+                    continue;
+                };
+                report.queries_checked += 1;
+
+                if let Err(err) = db.validate_sql(sql).await {
+                    report.findings.push(SqlSchemaFinding {
+                        file: file.clone(),
+                        line: extracted.line,
+                        error: err.to_string(),
+                        query_snippet: truncate_str(sql, 96),
+                    });
+                }
+            }
         }
+    }
+
+    Ok(report)
+}
+
+async fn run_sql_schema_check(
+    app_dir: &Path,
+    files: &[PathBuf],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = evaluate_sql_schema_check(app_dir, files).await?;
+
+    for finding in &report.findings {
+        println!("  [SQL ERR] {}:{}", finding.file.display(), finding.line);
+        println!("            error: {}", finding.error);
+        println!("            query: {}", finding.query_snippet);
+        println!(
+            "            hint:  fix the SQL query or schema migration (or add `// slabs:allow-sql: <reason>`)"
+        );
+    }
+
+    println!(
+        "[sql] Validated {} query(ies) across {} file(s): {} error(s)",
+        report.queries_checked,
+        report.files_checked,
+        report.findings.len()
+    );
+
+    if !report.findings.is_empty() {
+        return Err(format!(
+            "[sql] offline schema validation failed with {} error(s)",
+            report.findings.len()
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
+async fn evaluate_explain_check(
+    app_dir: &Path,
+    files: &[PathBuf],
+) -> Result<ExplainReport, Box<dyn std::error::Error>> {
+    let mut report = ExplainReport::default();
+    let grouped = group_files_by_schema_root(app_dir, files);
+
+    for (root, root_files) in grouped {
+        let Some(db) = open_in_memory_schema_db(&root).await? else {
+            continue;
+        };
 
         for file in root_files {
             let content = fs::read_to_string(&file)?;
@@ -3694,8 +3701,8 @@ async fn evaluate_explain_check(
                         }
                     }
                     Err(_err) => {
-                        // Skip queries that cannot be prepared against the local SQLite schema
-                        // (for example PostgreSQL-specific syntax or virtual tables).
+                        // Skip queries that cannot be explained against the local SQLite schema
+                        // (schema errors are reported by `run_sql_schema_check`).
                     }
                 }
             }
@@ -7119,7 +7126,7 @@ slabs check --no-docs --explain
 
 const SKILL_ADD_MIGRATION: &str = r"---
 name: add-migration
-description: Procedure for adding or updating SQLite or PostgreSQL database schema migrations in a Slabs application and keeping schema.sql and offline SQLx metadata in sync.
+description: Procedure for adding or updating SQLite database schema migrations in a Slabs application and keeping schema.sql and offline SQLx metadata in sync.
 ---
 
 # Add a database migration
@@ -7223,9 +7230,8 @@ Ensure new migrations keep the previous container image functional during a roll
 
 ## 3. Immutable SHA tags and deploy target
 
-Generate config once via `slabs deploy init --target kamal|fly|vps --db sqlite|postgres` and tag images with the git SHA, never `:latest`.
+Generate config once via `slabs deploy init --target kamal|fly|vps` and tag images with the git SHA, never `:latest`.
 
-- PostgreSQL supports multi-replica rolling deploys (`boot.limit: 50%` on Kamal 2 or `strategy = "rolling"` with `min_machines_running = 2` on Fly.io).
 - Single-volume SQLite + Litestream runs one writer at a time (Kamal 2 `boot.limit: 1` + `proxy.buffering` on `/health/ready` + 20s `SIGTERM` drain, or Fly.io `strategy = "immediate"`). On `SIGTERM`, Slabs drains active requests and runs `PRAGMA wal_checkpoint(TRUNCATE)` before exit.
 
 ## 4. Verify and roll back fast if needed
@@ -7751,9 +7757,8 @@ ENV SLABS_ENV=development
     fn deploy_init_generates_kamal_fly_and_vps_templates() {
         let tmp = temp_test_dir("deploy_init");
 
-        // Kamal + SQLite
-        let kamal_files =
-            scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, DeployDb::Sqlite, false).unwrap();
+        // Kamal (SQLite + Litestream)
+        let kamal_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, false).unwrap();
         assert_eq!(kamal_files.len(), 1);
         let kamal = fs::read_to_string(tmp.join("config/deploy.yml")).unwrap();
         assert!(kamal.contains("path: /health/ready"));
@@ -7766,31 +7771,13 @@ ENV SLABS_ENV=development
         assert!(kamal.contains("kamal rollback"));
         assert!(kamal.contains("limit: 1"));
         assert!(kamal.contains("/var/lib/my-app/data:/data"));
-        // Refuses overwrite without --force
-        assert!(
-            scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, DeployDb::Sqlite, false).is_err()
-        );
+        assert!(kamal.contains("LITESTREAM_BUCKET"));
+        // Refuses overwrite without --force, allows with --force
+        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, false).is_err());
+        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, true).is_ok());
 
-        // Kamal + PostgreSQL
-        assert!(scaffold_deploy(
-            &tmp,
-            "my-app",
-            DeployTarget::Kamal,
-            DeployDb::Postgres,
-            true
-        )
-        .is_ok());
-        let kamal_pg = fs::read_to_string(tmp.join("config/deploy.yml")).unwrap();
-        assert!(kamal_pg.contains("limit: 50%"));
-        assert!(kamal_pg.contains("- DATABASE_URL"));
-        assert!(kamal_pg.contains("path: /health/ready"));
-        assert!(!kamal_pg.contains("volumes:"));
-        assert!(!kamal_pg.contains(":/data"));
-        assert!(!kamal_pg.contains("LITESTREAM_BUCKET"));
-
-        // Fly + SQLite
-        let fly_files =
-            scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, DeployDb::Sqlite, false).unwrap();
+        // Fly (SQLite)
+        let fly_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, false).unwrap();
         assert_eq!(fly_files.len(), 1);
         let fly = fs::read_to_string(tmp.join("fly.toml")).unwrap();
         assert!(fly.contains("path = \"/health/ready\""));
@@ -7799,23 +7786,11 @@ ENV SLABS_ENV=development
         assert!(fly.contains("strategy = \"immediate\""));
         assert!(fly.contains("destination = \"/data\""));
         assert!(fly.contains("SLABS_ENV = \"production\""));
+        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, false).is_err());
+        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, true).is_ok());
 
-        // Fly + PostgreSQL
-        assert!(
-            scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, DeployDb::Postgres, true).is_ok()
-        );
-        let fly_pg = fs::read_to_string(tmp.join("fly.toml")).unwrap();
-        assert!(fly_pg.contains("strategy = \"rolling\""));
-        assert!(fly_pg.contains("min_machines_running = 2"));
-        assert!(fly_pg.contains("path = \"/health/ready\""));
-        assert!(fly_pg.contains("kill_signal = \"SIGTERM\""));
-        assert!(fly_pg.contains("kill_timeout = \"20s\""));
-        assert!(!fly_pg.contains("[[mounts]]"));
-        assert!(!fly_pg.contains("sqlite://"));
-
-        // VPS + SQLite
-        let vps_files =
-            scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, DeployDb::Sqlite, false).unwrap();
+        // VPS (SQLite + Caddy + systemd)
+        let vps_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, false).unwrap();
         assert_eq!(vps_files.len(), 2);
         let caddy = fs::read_to_string(tmp.join("deploy/Caddyfile")).unwrap();
         assert!(caddy.contains("reverse_proxy 127.0.0.1:3000"));
@@ -7826,16 +7801,8 @@ ENV SLABS_ENV=development
         assert!(unit.contains("NoNewPrivileges=true"));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("ReadWritePaths=/data"));
-
-        // VPS + PostgreSQL
-        assert!(
-            scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, DeployDb::Postgres, true).is_ok()
-        );
-        let unit_pg = fs::read_to_string(tmp.join("deploy/my-app.service")).unwrap();
-        assert!(unit_pg.contains("PostgreSQL"));
-        assert!(unit_pg.contains("KillSignal=SIGTERM"));
-        assert!(unit_pg.contains("ProtectSystem=strict"));
-        assert!(!unit_pg.contains("ReadWritePaths=/data"));
+        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, false).is_err());
+        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, true).is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -8207,7 +8174,7 @@ ENV SLABS_ENV=development
             Cli::try_parse_from(["slabs", "incidents", "list", "--status", "ignored"]).is_err()
         );
 
-        // New bug-report generator and deploy --db flag
+        // New bug-report generator and SQLite-only deploy init
         let bug_default = Cli::try_parse_from(["slabs", "new", "bug-report"]).unwrap();
         assert!(matches!(
             bug_default.command,
@@ -8240,26 +8207,30 @@ ENV SLABS_ENV=development
             Commands::Deploy {
                 action: DeployAction::Init {
                     target: DeployTarget::Kamal,
-                    db: DeployDb::Sqlite,
+                    force: false,
                     ..
                 }
             }
         ));
 
-        let deploy_pg = Cli::try_parse_from([
-            "slabs", "deploy", "init", "--target", "fly", "--db", "postgres",
-        ])
-        .unwrap();
+        let deploy_force =
+            Cli::try_parse_from(["slabs", "deploy", "init", "--target", "fly", "--force"]).unwrap();
         assert!(matches!(
-            deploy_pg.command,
+            deploy_force.command,
             Commands::Deploy {
                 action: DeployAction::Init {
                     target: DeployTarget::Fly,
-                    db: DeployDb::Postgres,
+                    force: true,
                     ..
                 }
             }
         ));
+
+        // Removed --db flag must fail parsing in v0.6
+        assert!(Cli::try_parse_from([
+            "slabs", "deploy", "init", "--target", "fly", "--db", "postgres",
+        ])
+        .is_err());
     }
 
     #[test]
@@ -8476,6 +8447,166 @@ async fn handle(ctx: AppCtx) {
 
         // Indexed file passes strict mode cleanly
         assert!(run_explain_check(&tmp, &[good_file], true).await.is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sql_schema_check_validates_dml_catches_bad_sql_and_honors_allow_annotation() {
+        let tmp = temp_test_dir("sql_schema_check");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/items")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"sql_schema_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            r"
+CREATE TABLE items (
+    id TEXT PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0
+);
+",
+        )
+        .unwrap();
+
+        let valid_file = tmp.join("slabs/items/crud.rs");
+        fs::write(
+            &valid_file,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query_as::<_, (String, String)>("SELECT id, title FROM items WHERE done = ?");
+    let _ = sqlx::query_scalar::<_, i64>(
+        "WITH pending AS (SELECT id FROM items WHERE done = 0) SELECT COUNT(*) FROM pending",
+    );
+    let _ = sqlx::query("INSERT INTO items (id, title, done) VALUES (?, ?, ?)");
+    let _ = sqlx::query("UPDATE items SET title = ?, done = ? WHERE id = ?");
+    let _ = sqlx::query("DELETE FROM items WHERE id = ?");
+    let _ = sqlx::query("REPLACE INTO items (id, title, done) VALUES (?, ?, ?)");
+    // Non-DML statements (PRAGMA, empty strings) are skipped cleanly
+    let _ = sqlx::query("PRAGMA foreign_keys = ON");
+    let _ = sqlx::query("   ");
+    // Explicit opt-out suppresses validation
+    // slabs:allow-sql: dynamic virtual table created at runtime
+    let _ = sqlx::query("SELECT id FROM runtime_only_table WHERE id = ?");
+}
+
+#[cfg(test)]
+mod tests {
+    async fn test_only_invalid_sql_is_ignored() {
+        let _ = sqlx::query("UPDATE nonexistent_test_table SET bogus = ? WHERE id = ?");
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let valid_report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&valid_file))
+            .await
+            .unwrap();
+        assert_eq!(valid_report.files_checked, 1);
+        assert_eq!(valid_report.queries_checked, 6);
+        assert!(
+            valid_report.findings.is_empty(),
+            "valid DML queries should have 0 errors: {:?}",
+            valid_report.findings
+        );
+        assert!(
+            run_sql_schema_check(&tmp, std::slice::from_ref(&valid_file))
+                .await
+                .is_ok()
+        );
+
+        let bad_file = tmp.join("slabs/items/broken.rs");
+        fs::write(
+            &bad_file,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("UPDATE items SET titel = ? WHERE id = ?");
+    let _ = sqlx::query("INSERT INTO itms (id, title) VALUES (?, ?)");
+    let _ = sqlx::query("INSERT INTO items (id, title) VALUES (?)");
+    let _ = sqlx::query("SELECT id FROM items WHERE id = ?"); // slabs:allow-sql: opted out on same line
+    // slabs:allow-sql: intentional opt-out for typo check
+    let _ = sqlx::query("DELETE FROM missing_table WHERE id = ?");
+}
+"#,
+        )
+        .unwrap();
+
+        let bad_report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&bad_file))
+            .await
+            .unwrap();
+        assert_eq!(bad_report.files_checked, 1);
+        assert_eq!(bad_report.queries_checked, 3);
+        assert_eq!(
+            bad_report.findings.len(),
+            3,
+            "expected 3 hard SQL errors: {:?}",
+            bad_report.findings
+        );
+        assert!(
+            bad_report.findings[0]
+                .error
+                .contains("no such column: titel"),
+            "unexpected error: {}",
+            bad_report.findings[0].error
+        );
+        assert!(
+            bad_report.findings[1].error.contains("no such table: itms"),
+            "unexpected error: {}",
+            bad_report.findings[1].error
+        );
+        assert!(
+            bad_report.findings[2]
+                .error
+                .contains("1 values for 2 columns"),
+            "unexpected error: {}",
+            bad_report.findings[2].error
+        );
+        assert!(run_sql_schema_check(&tmp, &[bad_file]).await.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sql_schema_check_supports_schema_sql_fallback_with_system_tables() {
+        let tmp = temp_test_dir("sql_schema_fallback");
+        fs::create_dir_all(tmp.join("slabs/jobs_ui")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"schema_fallback_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("schema.sql"),
+            "CREATE TABLE widgets (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);\n",
+        )
+        .unwrap();
+
+        let slab_file = tmp.join("slabs/jobs_ui/list.rs");
+        fs::write(
+            &slab_file,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("SELECT id, name FROM widgets WHERE id = ?");
+    let _ = sqlx::query("SELECT id, status FROM slabs_jobs WHERE status = ?");
+}
+"#,
+        )
+        .unwrap();
+
+        assert!(has_sql_schema(&tmp, std::slice::from_ref(&slab_file)));
+        let report = evaluate_sql_schema_check(&tmp, std::slice::from_ref(&slab_file))
+            .await
+            .unwrap();
+        assert_eq!(report.files_checked, 1);
+        assert_eq!(report.queries_checked, 2);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
 
         let _ = fs::remove_dir_all(&tmp);
     }

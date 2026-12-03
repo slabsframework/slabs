@@ -41,6 +41,7 @@
 //! - `SLABS_ASSETS_DIR`: static assets directory. Defaults to `"./assets"` when present, otherwise `"./examples/{app_name}/assets"`.
 //! - `SLABS_JOB_POLL_MS`: background worker poll interval in milliseconds. Defaults to `500`.
 //! - `SLABS_JOB_CONCURRENCY`: maximum concurrent background jobs. Defaults to `4`.
+//! - `SLABS_JOB_RETENTION_DAYS`: number of days completed background jobs are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `7`.
 //! - `SLABS_COOKIE_SECURE`: enables the `Secure` cookie attribute when `"1"` or `"true"`. Defaults to `true` in staging/production and `false` in dev/test.
 //! - `SLABS_WEBHOOKS_LIVE`: enables live outbound webhook HTTP requests when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_WEBHOOKS_ALLOW_LOCAL`: permits webhooks to target loopback addresses when `"1"` or `"true"`. Defaults to `false`.
@@ -596,6 +597,8 @@ pub struct AppConfig {
     pub job_poll_interval_ms: u64,
     /// Maximum number of background jobs executed concurrently (`SLABS_JOB_CONCURRENCY`, default `4`).
     pub job_concurrency: usize,
+    /// Completed jobs older than this many days are purged by automatic housekeeping (`SLABS_JOB_RETENTION_DAYS`, default `7`; `0` disables pruning).
+    pub job_retention_days: u64,
     /// Sets the `Secure` attribute on session cookies when `true` (`SLABS_COOKIE_SECURE`, default `env.is_prod_like()`).
     pub cookie_secure: bool,
     /// Enables live HTTP delivery for outbound webhooks when `true` (`SLABS_WEBHOOKS_LIVE`, default `false`).
@@ -649,6 +652,7 @@ impl fmt::Debug for AppConfig {
             .field("assets_dir", &self.assets_dir)
             .field("job_poll_interval_ms", &self.job_poll_interval_ms)
             .field("job_concurrency", &self.job_concurrency)
+            .field("job_retention_days", &self.job_retention_days)
             .field("cookie_secure", &self.cookie_secure)
             .field("webhooks_live", &self.webhooks_live)
             .field("webhooks_allow_local", &self.webhooks_allow_local)
@@ -770,6 +774,10 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4),
+            job_retention_days: std::env::var("SLABS_JOB_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(7),
             cookie_secure: parse_bool_env("SLABS_COOKIE_SECURE")
                 .unwrap_or_else(|| env.is_prod_like()),
             webhooks_live: parse_bool_env("SLABS_WEBHOOKS_LIVE").unwrap_or(false),
@@ -826,6 +834,7 @@ impl AppConfig {
             assets_dir,
             job_poll_interval_ms: 50,
             job_concurrency: 2,
+            job_retention_days: 7,
             cookie_secure: false,
             webhooks_live: false,
             webhooks_allow_local: false,
@@ -1163,6 +1172,7 @@ mod tests {
         let mut config = AppConfig::for_test("demo", PathBuf::from("./tmp"));
         assert_eq!(config.slow_request_ms, 500);
         assert_eq!(config.slow_job_ms, 5_000);
+        assert_eq!(config.job_retention_days, 7);
         assert!(config.git_sha.is_none());
         assert!(config.incident_webhook_url.is_none());
         assert!(config.incident_webhook_secret.is_none());
@@ -1186,6 +1196,7 @@ mod tests {
         assert!(rendered.contains("incident_webhook_url: Some(\"[CONFIGURED]\")"));
         assert!(rendered.contains("incident_webhook_secret: Some(\"[REDACTED]\")"));
         assert!(rendered.contains("incident_stale_days: 30"));
+        assert!(rendered.contains("job_retention_days: 7"));
         assert!(rendered.contains("secret_key: \"[REDACTED]\""));
 
         let serialized = serde_json::to_value(&config).unwrap();

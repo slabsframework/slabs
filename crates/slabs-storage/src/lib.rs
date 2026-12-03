@@ -63,11 +63,13 @@
 //! ```
 
 use axum::{
+    body::Body,
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
+use futures_util::{stream, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,13 +81,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "images")]
 use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Default maximum blob upload size enforced by [`Storage::put`] (10 MiB).
+/// Default maximum blob upload size enforced by [`Storage::put`] and [`Storage::put_stream`] (10 MiB).
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 10 * 1024 * 1024;
+
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 #[cfg(feature = "images")]
 const IMAGE_DECODE_CONCURRENCY: usize = 4;
@@ -133,6 +138,16 @@ fn validate_content_type(ct: &str) -> SlabResult<()> {
         ));
     }
     Ok(())
+}
+
+fn validate_scope(scope: &str) -> SlabResult<&str> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(SlabError::bad_request(
+            "blob scope must be a non-empty string without control characters",
+        ));
+    }
+    Ok(trimmed)
 }
 
 async fn reject_if_symlink(root_dir: &Path, storage_key: &str) -> SlabResult<PathBuf> {
@@ -211,6 +226,18 @@ impl BlobMeta {
         format!("{disposition}; filename=\"{safe_name}\"")
     }
 
+    fn safe_headers(&self, allow_inline_passive: bool) -> (HeaderValue, HeaderValue) {
+        let ct = if self.content_type.chars().any(char::is_control) {
+            HeaderValue::from_static("application/octet-stream")
+        } else {
+            HeaderValue::from_str(&self.content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+        };
+        let cd = HeaderValue::from_str(&self.safe_content_disposition(allow_inline_passive))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"upload.bin\""));
+        (ct, cd)
+    }
+
     /// Build a hardened HTTP [`Response`] for serving `bytes` with `Content-Type`,
     /// `Content-Disposition`, `X-Content-Type-Options: nosniff`, and
     /// `Content-Security-Policy: default-src 'none'; sandbox`.
@@ -220,14 +247,7 @@ impl BlobMeta {
         bytes: impl Into<Bytes>,
         allow_inline_passive: bool,
     ) -> Response {
-        let ct = if self.content_type.chars().any(char::is_control) {
-            HeaderValue::from_static("application/octet-stream")
-        } else {
-            HeaderValue::from_str(&self.content_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
-        };
-        let cd = HeaderValue::from_str(&self.safe_content_disposition(allow_inline_passive))
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"upload.bin\""));
+        let (ct, cd) = self.safe_headers(allow_inline_passive);
 
         (
             StatusCode::OK,
@@ -246,6 +266,40 @@ impl BlobMeta {
             bytes.into(),
         )
             .into_response()
+    }
+
+    /// Build a hardened streaming HTTP [`Response`] for serving `body` with `Content-Type`,
+    /// `Content-Disposition`, `X-Content-Type-Options: nosniff`,
+    /// `Content-Security-Policy: default-src 'none'; sandbox`, and `Content-Length` (when
+    /// [`BlobMeta::byte_size`] is non-negative).
+    #[must_use]
+    pub fn into_safe_stream_response(&self, body: Body, allow_inline_passive: bool) -> Response {
+        let (ct, cd) = self.safe_headers(allow_inline_passive);
+
+        let mut resp = (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CONTENT_DISPOSITION, cd),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'none'; sandbox"),
+                ),
+            ],
+            body,
+        )
+            .into_response();
+
+        if let Ok(len) = u64::try_from(self.byte_size) {
+            resp.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        }
+
+        resp
     }
 }
 
@@ -392,12 +446,7 @@ impl Storage {
         content_type: Option<&str>,
         data: &[u8],
     ) -> SlabResult<BlobMeta> {
-        let trimmed = scope.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            return Err(SlabError::bad_request(
-                "blob scope must be a non-empty string without control characters",
-            ));
-        }
+        let trimmed = validate_scope(scope)?;
         self.put_with_scope(
             Some(trimmed),
             filename,
@@ -405,6 +454,256 @@ impl Storage {
             Bytes::copy_from_slice(data),
         )
         .await
+    }
+
+    /// Stream chunks from `stream` into the configured backend and insert its metadata row into
+    /// `slabs_blobs` with `scope = None`.
+    ///
+    /// On [`StorageBackend::Local`], chunks are streamed directly into a temporary file while
+    /// computing the SHA-256 digest incrementally so the full payload is never buffered in RAM.
+    /// Enforces [`Storage::max_blob_bytes`] on every chunk, removing the temporary file immediately
+    /// on size overflow or stream error.
+    pub async fn put_stream<S, E>(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        self.put_stream_with_scope(None, filename, content_type, stream)
+            .await
+    }
+
+    /// Stream chunks from `stream` into the configured backend tagged with an explicit isolation
+    /// `scope` (for example `"bug_report"`).
+    ///
+    /// Validates `scope` identically to [`Storage::put_scoped`] (trimmed, non-empty, no control
+    /// characters) and streams directly to disk on [`StorageBackend::Local`].
+    pub async fn put_scoped_stream<S, E>(
+        &self,
+        scope: &str,
+        filename: &str,
+        content_type: Option<&str>,
+        stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        let trimmed = validate_scope(scope)?;
+        self.put_stream_with_scope(Some(trimmed), filename, content_type, stream)
+            .await
+    }
+
+    async fn put_stream_with_scope<S, E>(
+        &self,
+        scope: Option<&str>,
+        filename: &str,
+        content_type: Option<&str>,
+        mut stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        let blob_id = id::new("blb");
+        let clean_name = clean_filename(filename);
+
+        if let Some(ct) = content_type {
+            validate_content_type(ct)?;
+        }
+
+        let resolved_ct = content_type.filter(|s| !s.is_empty()).map_or_else(
+            || {
+                mime_guess::from_path(&clean_name)
+                    .first_or_octet_stream()
+                    .to_string()
+            },
+            ToString::to_string,
+        );
+        validate_content_type(&resolved_ct)?;
+
+        let mut local_written_path: Option<PathBuf> = None;
+
+        let (total_bytes, checksum_sha256, storage_key) = match &self.backend {
+            StorageBackend::Local { root_dir } => {
+                fs::create_dir_all(root_dir).await.map_err(|e| {
+                    SlabError::internal(format!("failed to create storage root dir: {e}"))
+                })?;
+
+                let tmp_path = root_dir.join(format!(".tmp_{blob_id}"));
+                let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
+                    SlabError::internal(format!("failed to create temp blob file: {e}"))
+                })?;
+
+                let mut hasher = Sha256::new();
+                let mut total_bytes: usize = 0;
+
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = match chunk_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            drop(file);
+                            let _ = fs::remove_file(&tmp_path).await;
+                            return Err(SlabError::bad_request(format!(
+                                "upload stream error: {e}"
+                            )));
+                        }
+                    };
+
+                    let Some(next_total) = total_bytes.checked_add(chunk.len()) else {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return Err(SlabError::bad_request(format!(
+                            "blob size exceeds maximum allowed {} bytes",
+                            self.max_blob_bytes
+                        )));
+                    };
+                    if next_total > self.max_blob_bytes {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return Err(SlabError::bad_request(format!(
+                            "blob size {next_total} exceeds maximum allowed {} bytes",
+                            self.max_blob_bytes
+                        )));
+                    }
+
+                    if !chunk.is_empty() {
+                        if let Err(e) = file.write_all(&chunk).await {
+                            drop(file);
+                            let _ = fs::remove_file(&tmp_path).await;
+                            return Err(SlabError::internal(format!("failed to write blob: {e}")));
+                        }
+                        hasher.update(&chunk);
+                        total_bytes = next_total;
+                    }
+                }
+
+                if let Err(e) = file.flush().await {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path).await;
+                    return Err(SlabError::internal(format!("failed to flush blob: {e}")));
+                }
+                drop(file);
+
+                let checksum_sha256 = hex::encode(hasher.finalize());
+                let shard = &checksum_sha256[..2];
+                let storage_key = format!("{shard}/{blob_id}");
+
+                let disk_path = match reject_if_symlink(root_dir, &storage_key).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return Err(e);
+                    }
+                };
+
+                if let Some(parent) = disk_path.parent() {
+                    if let Err(e) = fs::create_dir_all(parent).await {
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return Err(SlabError::internal(format!(
+                            "failed to create storage dir: {e}"
+                        )));
+                    }
+                }
+
+                if let Err(e) = fs::rename(&tmp_path, &disk_path).await {
+                    let _ = fs::remove_file(&tmp_path).await;
+                    return Err(SlabError::internal(format!(
+                        "failed to move blob into place: {e}"
+                    )));
+                }
+
+                local_written_path = Some(disk_path);
+                (total_bytes, checksum_sha256, storage_key)
+            }
+            StorageBackend::S3(s3) => {
+                let mut buf = Vec::new();
+                let mut hasher = Sha256::new();
+                let mut total_bytes: usize = 0;
+
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res
+                        .map_err(|e| SlabError::bad_request(format!("upload stream error: {e}")))?;
+                    let next_total = total_bytes.checked_add(chunk.len()).ok_or_else(|| {
+                        SlabError::bad_request(format!(
+                            "blob size exceeds maximum allowed {} bytes",
+                            self.max_blob_bytes
+                        ))
+                    })?;
+                    if next_total > self.max_blob_bytes {
+                        return Err(SlabError::bad_request(format!(
+                            "blob size {next_total} exceeds maximum allowed {} bytes",
+                            self.max_blob_bytes
+                        )));
+                    }
+                    if !chunk.is_empty() {
+                        buf.extend_from_slice(&chunk);
+                        hasher.update(&chunk);
+                        total_bytes = next_total;
+                    }
+                }
+
+                let checksum_sha256 = hex::encode(hasher.finalize());
+                let shard = &checksum_sha256[..2];
+                let storage_key = format!("{shard}/{blob_id}");
+                validate_storage_key(&storage_key)?;
+
+                self.s3_request(
+                    s3,
+                    "PUT",
+                    &storage_key,
+                    Some(&resolved_ct),
+                    Bytes::from(buf),
+                )
+                .await?;
+
+                (total_bytes, checksum_sha256, storage_key)
+            }
+        };
+
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+        let Ok(byte_size) = i64::try_from(total_bytes) else {
+            if let Some(disk_path) = local_written_path {
+                let _ = fs::remove_file(&disk_path).await;
+            }
+            return Err(SlabError::bad_request("blob exceeds maximum size"));
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO slabs_blobs (id, filename, content_type, byte_size, checksum_sha256, storage_key, scope, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&blob_id)
+        .bind(&clean_name)
+        .bind(&resolved_ct)
+        .bind(byte_size)
+        .bind(&checksum_sha256)
+        .bind(&storage_key)
+        .bind(scope)
+        .bind(&created_at)
+        .execute(self.db.pool())
+        .await
+        {
+            if let Some(disk_path) = local_written_path {
+                let _ = fs::remove_file(&disk_path).await;
+            }
+            return Err(err.into());
+        }
+
+        Ok(BlobMeta {
+            id: blob_id,
+            filename: clean_name,
+            content_type: resolved_ct,
+            byte_size,
+            checksum_sha256,
+            storage_key,
+            scope: scope.map(ToOwned::to_owned),
+            created_at,
+        })
     }
 
     async fn put_with_scope(
@@ -625,6 +924,89 @@ impl Storage {
         Ok(Some((meta, data.to_vec())))
     }
 
+    /// Fetch a blob's metadata row from `slabs_blobs` and open a streaming [`Body`] from the
+    /// configured backend.
+    ///
+    /// Returns any matching blob regardless of `scope` for backward compatibility. Prefer
+    /// [`Storage::get_scoped_stream`] in HTTP handlers so scoped blobs (such as `"bug_report"`)
+    /// cannot be read across boundaries.
+    ///
+    /// Validates `storage_key` with [`validate_storage_key`] and rejects symlinks before opening
+    /// local files. Returns [`SlabError::NotFound`] if `blob_id` does not exist.
+    pub async fn get_stream(&self, blob_id: &str) -> SlabResult<(BlobMeta, Body)> {
+        let meta: BlobMeta = sqlx::query_as(
+            "SELECT id, filename, content_type, byte_size, checksum_sha256, storage_key, scope, created_at
+             FROM slabs_blobs
+             WHERE id = ?",
+        )
+        .bind(blob_id)
+        .fetch_optional(self.db.reader())
+        .await?
+        .ok_or_else(|| SlabError::not_found(format!("blob `{blob_id}` not found")))?;
+
+        let body = self.open_blob_stream(&meta).await?;
+        Ok((meta, body))
+    }
+
+    /// Fetch a blob as a streaming [`Body`] only if its persisted `scope` exactly matches
+    /// `expected_scope`.
+    ///
+    /// Returns `Ok(None)` when `blob_id` does not exist or when
+    /// `meta.scope.as_deref() != expected_scope`. Pass `expected_scope = None` in general
+    /// `/uploads/{blob_id}` handlers so scoped blobs such as `"bug_report"` can never be read
+    /// outside their owning subsystem.
+    pub async fn get_scoped_stream(
+        &self,
+        blob_id: &str,
+        expected_scope: Option<&str>,
+    ) -> SlabResult<Option<(BlobMeta, Body)>> {
+        let meta: Option<BlobMeta> = sqlx::query_as(
+            "SELECT id, filename, content_type, byte_size, checksum_sha256, storage_key, scope, created_at
+             FROM slabs_blobs
+             WHERE id = ?",
+        )
+        .bind(blob_id)
+        .fetch_optional(self.db.reader())
+        .await?;
+
+        let Some(meta) = meta else {
+            return Ok(None);
+        };
+        if meta.scope.as_deref() != expected_scope {
+            return Ok(None);
+        }
+
+        let body = self.open_blob_stream(&meta).await?;
+        Ok(Some((meta, body)))
+    }
+
+    async fn open_blob_stream(&self, meta: &BlobMeta) -> SlabResult<Body> {
+        validate_storage_key(&meta.storage_key)?;
+
+        match &self.backend {
+            StorageBackend::Local { root_dir } => {
+                let disk_path = reject_if_symlink(root_dir, &meta.storage_key).await?;
+                let file = fs::File::open(&disk_path).await.map_err(|e| {
+                    SlabError::internal(format!("failed to open blob `{}`: {e}", meta.id))
+                })?;
+                let stream = stream::try_unfold(
+                    (file, vec![0u8; STREAM_READ_CHUNK_BYTES]),
+                    |(mut file, mut buf)| async move {
+                        let n = file.read(&mut buf).await?;
+                        if n == 0 {
+                            Ok(None)
+                        } else {
+                            let chunk = Bytes::copy_from_slice(&buf[..n]);
+                            Ok::<_, std::io::Error>(Some((chunk, (file, buf))))
+                        }
+                    },
+                );
+                Ok(Body::from_stream(stream))
+            }
+            StorageBackend::S3(s3) => self.s3_get_stream(s3, &meta.storage_key).await,
+        }
+    }
+
     async fn read_blob_bytes(&self, meta: &BlobMeta) -> SlabResult<Bytes> {
         validate_storage_key(&meta.storage_key)?;
 
@@ -678,15 +1060,16 @@ impl Storage {
         Ok(())
     }
 
-    /// Sign and send a path-style AWS Signature Version 4 (`SigV4`) S3 request.
-    async fn s3_request(
+    /// Sign and send a path-style AWS Signature Version 4 (`SigV4`) S3 request and validate a
+    /// successful status code.
+    async fn send_s3_request(
         &self,
         s3: &S3Config,
         method: &str,
         key: &str,
         content_type: Option<&str>,
         body: Bytes,
-    ) -> SlabResult<Bytes> {
+    ) -> SlabResult<reqwest::Response> {
         let canonical_uri = format!("/{}/{}", s3.bucket, key.trim_start_matches('/'));
         let url = format!("{}{}", s3.endpoint, canonical_uri);
 
@@ -761,9 +1144,42 @@ impl Storage {
             )));
         }
 
+        Ok(resp)
+    }
+
+    /// Sign and send a path-style AWS Signature Version 4 (`SigV4`) S3 request and buffer its body.
+    async fn s3_request(
+        &self,
+        s3: &S3Config,
+        method: &str,
+        key: &str,
+        content_type: Option<&str>,
+        body: Bytes,
+    ) -> SlabResult<Bytes> {
+        let resp = self
+            .send_s3_request(s3, method, key, content_type, body)
+            .await?;
+
         resp.bytes()
             .await
             .map_err(|e| SlabError::internal(format!("s3 read body failed: {e}")))
+    }
+
+    /// Sign and send a `SigV4` S3 `GET` request and expose the response payload as a streaming
+    /// [`Body`].
+    async fn s3_get_stream(&self, s3: &S3Config, key: &str) -> SlabResult<Body> {
+        let resp = self
+            .send_s3_request(s3, "GET", key, None, Bytes::new())
+            .await?;
+
+        let stream = stream::try_unfold(resp, |mut resp| async move {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => Ok(Some((chunk, resp))),
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            }
+        });
+        Ok(Body::from_stream(stream))
     }
 }
 
@@ -1098,6 +1514,359 @@ mod tests {
         assert_eq!(compat_bytes.as_ref(), b"private-screenshot");
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn put_stream_and_get_stream_multi_chunk_roundtrip() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let root_dir = std::env::temp_dir().join(format!("slabs_stream_rt_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone());
+
+        // > 64 KiB total across multiple chunks so both put_stream and get_stream span chunks.
+        let chunk1 = Bytes::from(vec![b'a'; 40 * 1024]);
+        let chunk2 = Bytes::from(vec![b'b'; 50 * 1024]);
+        let chunk3 = Bytes::from(vec![b'c'; 17 * 1024 + 13]);
+        let mut expected = Vec::with_capacity(chunk1.len() + chunk2.len() + chunk3.len());
+        expected.extend_from_slice(&chunk1);
+        expected.extend_from_slice(&chunk2);
+        expected.extend_from_slice(&chunk3);
+
+        let upload = stream::iter(vec![
+            Ok::<Bytes, &'static str>(chunk1),
+            Ok(Bytes::new()),
+            Ok(chunk2),
+            Ok(chunk3),
+        ]);
+
+        let meta = storage
+            .put_stream("archive.bin", Some("application/octet-stream"), upload)
+            .await
+            .unwrap();
+        assert_eq!(meta.filename, "archive.bin");
+        assert_eq!(meta.content_type, "application/octet-stream");
+        assert_eq!(meta.byte_size, i64::try_from(expected.len()).unwrap());
+        assert_eq!(meta.checksum_sha256, sha256_hex(&expected));
+        assert_eq!(meta.scope, None);
+
+        let (fetched_meta, body) = storage.get_stream(&meta.id).await.unwrap();
+        assert_eq!(fetched_meta.id, meta.id);
+        assert_eq!(fetched_meta.checksum_sha256, meta.checksum_sha256);
+        let streamed = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(streamed.as_ref(), expected.as_slice());
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn put_scoped_stream_and_get_scoped_stream_isolate_by_scope() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let root_dir = std::env::temp_dir().join(format!("slabs_stream_scope_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone());
+
+        // Reject invalid scopes identically to put_scoped.
+        assert!(storage
+            .put_scoped_stream(
+                "   ",
+                "a.txt",
+                Some("text/plain"),
+                stream::iter(vec![Ok::<Bytes, &'static str>(Bytes::from_static(b"x"))]),
+            )
+            .await
+            .is_err());
+        assert!(storage
+            .put_scoped_stream(
+                "bad\nscope",
+                "a.txt",
+                Some("text/plain"),
+                stream::iter(vec![Ok::<Bytes, &'static str>(Bytes::from_static(b"x"))]),
+            )
+            .await
+            .is_err());
+
+        let unscoped = storage
+            .put_stream(
+                "public.txt",
+                Some("text/plain"),
+                stream::iter(vec![
+                    Ok::<Bytes, &'static str>(Bytes::from_static(b"hello-")),
+                    Ok(Bytes::from_static(b"public")),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unscoped.scope, None);
+
+        let scoped = storage
+            .put_scoped_stream(
+                "  bug_report  ",
+                "trace.log",
+                Some("text/plain"),
+                stream::iter(vec![
+                    Ok::<Bytes, &'static str>(Bytes::from_static(b"secret-")),
+                    Ok(Bytes::from_static(b"trace")),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped.scope.as_deref(), Some("bug_report"));
+
+        // Wrong scopes return Ok(None).
+        assert!(storage
+            .get_scoped_stream(&scoped.id, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .get_scoped_stream(&scoped.id, Some("other"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .get_scoped_stream(&unscoped.id, Some("bug_report"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .get_scoped_stream("blb_does_not_exist", None)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Matching scopes stream exact bytes.
+        let (meta, body) = storage
+            .get_scoped_stream(&scoped.id, Some("bug_report"))
+            .await
+            .unwrap()
+            .expect("matching scope should stream");
+        assert_eq!(meta.scope.as_deref(), Some("bug_report"));
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"secret-trace");
+
+        let (pub_meta, pub_body) = storage
+            .get_scoped_stream(&unscoped.id, None)
+            .await
+            .unwrap()
+            .expect("None scope should stream unscoped blob");
+        assert_eq!(pub_meta.scope, None);
+        let pub_bytes = axum::body::to_bytes(pub_body, usize::MAX).await.unwrap();
+        assert_eq!(pub_bytes.as_ref(), b"hello-public");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn put_stream_rejects_oversized_and_stream_errors_without_orphan_temp_files() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let root_dir = std::env::temp_dir().join(format!("slabs_stream_limit_{}", id::new("tst")));
+        let storage = Storage::new(db, root_dir.clone()).with_max_blob_bytes(32);
+
+        // Oversized multi-chunk upload fails early with 400 Bad Request.
+        let oversized = stream::iter(vec![
+            Ok::<Bytes, &'static str>(Bytes::from(vec![1u8; 16])),
+            Ok(Bytes::from(vec![2u8; 16])),
+            Ok(Bytes::from(vec![3u8; 1])),
+            Ok(Bytes::from(vec![4u8; 1024])),
+        ]);
+        let err = storage
+            .put_stream("too_big.bin", None, oversized)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        // Stream failure also cleans up any temporary file.
+        let failing = stream::iter(vec![
+            Ok::<Bytes, &'static str>(Bytes::from_static(b"partial")),
+            Err("connection reset"),
+        ]);
+        let err = storage
+            .put_stream("broken.bin", None, failing)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        // Verify no .tmp_* files remain in root_dir.
+        let entries: Vec<String> = std::fs::read_dir(&root_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".tmp_")),
+            "found orphan temp files: {entries:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn safe_stream_response_sets_security_headers_and_content_length() {
+        let make_meta = |filename: &str, ct: &str, byte_size: i64| BlobMeta {
+            id: "blb_stream_1".into(),
+            filename: filename.into(),
+            content_type: ct.into(),
+            byte_size,
+            checksum_sha256: "deadbeef".into(),
+            storage_key: "de/blb_stream_1".into(),
+            scope: None,
+            created_at: "2026-01-01T00:00:00.000000Z".into(),
+        };
+
+        let svg = make_meta("evil.svg", "image/svg+xml", 6);
+        let svg_resp = svg.into_safe_stream_response(Body::from("<svg/>"), true);
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            svg_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "attachment; filename=\"evil.svg\""
+        );
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(svg_resp.headers().get(header::CONTENT_LENGTH).unwrap(), "6");
+        let svg_body = axum::body::to_bytes(svg_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(svg_body.as_ref(), b"<svg/>");
+
+        let png = make_meta("avatar.png", "image/png", 9);
+        let png_inline = png.into_safe_stream_response(Body::from("png-bytes"), true);
+        assert_eq!(
+            png_inline
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap(),
+            "inline; filename=\"avatar.png\""
+        );
+        assert_eq!(
+            png_inline
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            png_inline
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(
+            png_inline.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "9"
+        );
+
+        let png_attachment = png.into_safe_stream_response(Body::from("png-bytes"), false);
+        assert_eq!(
+            png_attachment
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap(),
+            "attachment; filename=\"avatar.png\""
+        );
+
+        let unknown_len = make_meta("unknown.bin", "application/octet-stream", -1);
+        let unknown_resp = unknown_len.into_safe_stream_response(Body::from("x"), true);
+        assert!(unknown_resp.headers().get(header::CONTENT_LENGTH).is_none());
+    }
+
+    #[tokio::test]
+    async fn s3_put_stream_and_get_stream_roundtrip() {
+        let store: MockS3Store = Arc::new(Mutex::new(HashMap::new()));
+
+        let app =
+            Router::new()
+                .route(
+                    "/{bucket}/{*key}",
+                    put(
+                        |State(st): State<MockS3Store>,
+                         Path((bucket, key)): Path<(String, String)>,
+                         headers: HeaderMap,
+                         body: Bytes| async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=ak_stream/"));
+                            st.lock()
+                                .unwrap()
+                                .insert(format!("{bucket}/{key}"), (auth, body));
+                            StatusCode::OK
+                        },
+                    )
+                    .get(
+                        |State(st): State<MockS3Store>,
+                         Path((bucket, key)): Path<(String, String)>| async move {
+                            match st.lock().unwrap().get(&format!("{bucket}/{key}")) {
+                                Some((_, bytes)) => (StatusCode::OK, bytes.clone()),
+                                None => (StatusCode::NOT_FOUND, Bytes::new()),
+                            }
+                        },
+                    ),
+                )
+                .with_state(store);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let storage = Storage::with_backend(
+            db,
+            StorageBackend::S3(S3Config {
+                endpoint: format!("http://{addr}"),
+                region: "us-east-1".into(),
+                bucket: "slabs-stream".into(),
+                access_key_id: "ak_stream".into(),
+                secret_access_key: "sk_stream".into(),
+            }),
+        )
+        .with_max_blob_bytes(64);
+
+        let upload = stream::iter(vec![
+            Ok::<Bytes, &'static str>(Bytes::from_static(b"s3-stream-")),
+            Ok(Bytes::from_static(b"roundtrip")),
+        ]);
+        let meta = storage
+            .put_stream("note.txt", Some("text/plain"), upload)
+            .await
+            .unwrap();
+        assert_eq!(meta.byte_size, 19);
+        assert_eq!(meta.checksum_sha256, sha256_hex(b"s3-stream-roundtrip"));
+
+        let (_meta, body) = storage.get_stream(&meta.id).await.unwrap();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"s3-stream-roundtrip");
+
+        // Oversized S3 stream upload rejected with 400.
+        let too_big = stream::iter(vec![
+            Ok::<Bytes, &'static str>(Bytes::from(vec![0u8; 40])),
+            Ok(Bytes::from(vec![1u8; 25])),
+        ]);
+        let err = storage
+            .put_stream("huge.bin", None, too_big)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
     }
 }
 

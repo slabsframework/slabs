@@ -158,6 +158,7 @@ impl SlabsApp {
         let mut worker_handles = self
             .job_registry
             .spawn_workers_with_shutdown(&self.ctx, &shutdown_rx);
+        worker_handles.push(self.ctx.spawn_housekeeping_with_shutdown(&shutdown_rx));
         if !self.schedules.is_empty() {
             worker_handles.extend(self.job_registry.spawn_schedules_with_shutdown(
                 &self.ctx,

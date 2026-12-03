@@ -51,7 +51,9 @@
 
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, FromRequestParts, MatchedPath, Path, Query, Request, State},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, Request, State,
+    },
     handler::Handler,
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
@@ -100,6 +102,8 @@ const MAX_RATE_LIMIT_ENTRIES: usize = 50_000;
 const RATE_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 const INCIDENT_PROTOCOL_VERSION: &str = "slabs.incident.v1";
 const MAX_TRACKED_ROUTES: usize = 2048;
+const HOUSEKEEPING_STARTUP_DELAY_SECS: u64 = 5;
+const HOUSEKEEPING_INTERVAL_SECS: u64 = 3600;
 const LATENCY_BUCKETS_MS: [u64; 8] = [10, 25, 50, 100, 250, 500, 1000, 2500];
 const BASECOAT_CSS: &str = concat!(
     "@view-transition { navigation: auto; }\n",
@@ -579,6 +583,145 @@ impl AppCtx {
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
     }
+
+    /// Runs one pass of automatic system-table maintenance, sweeping expired sessions,
+    /// expired magic links, expired cache entries, expired webhook idempotency keys,
+    /// old completed jobs, and stale active incidents.
+    ///
+    /// Individual sweep failures are logged without aborting the remaining sweeps.
+    pub async fn run_housekeeping_once(&self) -> HousekeepingReport {
+        let mut report = HousekeepingReport::default();
+
+        match self.auth.cleanup_expired_sessions().await {
+            Ok(n) => report.expired_sessions = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to clean expired sessions");
+            }
+        }
+        match self.auth.cleanup_expired_magic_links().await {
+            Ok(n) => report.expired_magic_links = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to clean expired magic links");
+            }
+        }
+        match self.cache.purge_expired().await {
+            Ok(n) => report.expired_cache = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to purge expired cache entries");
+            }
+        }
+        match self.webhooks.purge_expired_idempotency_keys().await {
+            Ok(n) => report.expired_idempotency_keys = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to purge expired idempotency keys");
+            }
+        }
+        match self
+            .jobs
+            .purge_completed(self.config.job_retention_days)
+            .await
+        {
+            Ok(n) => report.purged_jobs = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to purge completed jobs");
+            }
+        }
+        if self.config.incident_stale_days > 0 {
+            match self
+                .incidents
+                .close_stale(self.config.incident_stale_days)
+                .await
+            {
+                Ok(n) => report.closed_stale_incidents = n,
+                Err(err) => {
+                    tracing::error!(error = %err, "housekeeping failed to close stale incidents");
+                }
+            }
+        }
+
+        if report.total() > 0 {
+            tracing::info!(
+                expired_sessions = report.expired_sessions,
+                expired_magic_links = report.expired_magic_links,
+                expired_cache = report.expired_cache,
+                expired_idempotency_keys = report.expired_idempotency_keys,
+                purged_jobs = report.purged_jobs,
+                closed_stale_incidents = report.closed_stale_incidents,
+                "system table housekeeping sweep completed"
+            );
+        }
+
+        report
+    }
+
+    /// Spawn a background housekeeping task that runs 5 seconds after startup and every hour
+    /// thereafter, stopping cleanly when `shutdown` is signaled.
+    pub fn spawn_housekeeping_with_shutdown(
+        &self,
+        shutdown: &watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let ctx = self.clone();
+        let mut rx = shutdown.clone();
+        tokio::spawn(async move {
+            let startup_delay = Duration::from_secs(HOUSEKEEPING_STARTUP_DELAY_SECS);
+            let interval = Duration::from_secs(HOUSEKEEPING_INTERVAL_SECS);
+
+            tokio::select! {
+                () = tokio::time::sleep(startup_delay) => {}
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        return;
+                    }
+                }
+            }
+
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                let _ = ctx.run_housekeeping_once().await;
+
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Counts of rows swept during one [`AppCtx::run_housekeeping_once`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HousekeepingReport {
+    /// Expired rows removed from `slabs_sessions`.
+    pub expired_sessions: u64,
+    /// Expired rows removed from `slabs_magic_links`.
+    pub expired_magic_links: u64,
+    /// Expired rows removed from `slabs_cache`.
+    pub expired_cache: u64,
+    /// Expired rows removed from `slabs_idempotency_keys`.
+    pub expired_idempotency_keys: u64,
+    /// Old completed rows removed from `slabs_jobs`.
+    pub purged_jobs: u64,
+    /// Stale active incidents auto-resolved in `slabs_incidents`.
+    pub closed_stale_incidents: u64,
+}
+
+impl HousekeepingReport {
+    /// Total number of rows cleaned or closed across all system tables.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.expired_sessions
+            + self.expired_magic_links
+            + self.expired_cache
+            + self.expired_idempotency_keys
+            + self.purged_jobs
+            + self.closed_stale_incidents
+    }
 }
 
 /// Self-contained HTTP Transaction Script definition returned by `pub fn slab() -> SlabDef`.
@@ -604,6 +747,8 @@ pub struct SlabDef {
     ///
     /// Only enable on server-to-server inbound webhook receivers that verify their own HMAC signature.
     pub skip_csrf: bool,
+    /// Optional per-slab request body size limit in bytes overriding `SLABS_MAX_BODY_BYTES`.
+    pub max_body_bytes: Option<usize>,
     /// Axum method router wrapping the slab's handler.
     pub router: MethodRouter<AppCtx>,
 }
@@ -664,6 +809,7 @@ impl SlabDef {
             input_schema: None,
             output_schema: None,
             skip_csrf: false,
+            max_body_bytes: None,
             path,
             router,
         }
@@ -714,6 +860,16 @@ impl SlabDef {
     #[must_use]
     pub fn skip_csrf(mut self) -> Self {
         self.skip_csrf = true;
+        self
+    }
+
+    /// Override the request body size limit (in bytes) for this slab.
+    ///
+    /// Takes precedence over `SLABS_MAX_BODY_BYTES`, allowing upload slabs to accept larger
+    /// payloads (or stricter endpoints to enforce tighter caps) without changing the global limit.
+    #[must_use]
+    pub fn max_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_body_bytes = Some(max_bytes);
         self
     }
 
@@ -972,7 +1128,6 @@ impl JobRegistry {
             Some(ctx.incidents.clone()),
             ctx.config.slow_job_ms,
             ctx.config.git_sha.clone(),
-            ctx.config.incident_stale_days,
         )
     }
 
@@ -1053,6 +1208,7 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         jobs: jobs.iter().map(JobDef::meta).collect(),
     });
 
+    let max_body_bytes = ctx.config.max_body_bytes;
     let mut grouped: BTreeMap<String, MethodRouter<AppCtx>> = BTreeMap::new();
     let mut skip_csrf_routes: HashSet<(String, String)> = HashSet::new();
     for slab in slabs {
@@ -1062,13 +1218,18 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         let source_file = derive_slab_source_file(&slab);
         ctx.metrics
             .register_route_source(&slab.method, &slab.path, source_file);
+        let limit = slab.max_body_bytes.unwrap_or(max_body_bytes);
+        let slab_router: MethodRouter<AppCtx> = slab
+            .router
+            .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(limit))
+            .layer(RequestBodyLimitLayer::new(limit));
         match grouped.entry(slab.path) {
             Entry::Occupied(mut existing) => {
                 let taken = std::mem::take(existing.get_mut());
-                *existing.get_mut() = taken.merge(slab.router);
+                *existing.get_mut() = taken.merge(slab_router);
             }
             Entry::Vacant(slot) => {
-                slot.insert(slab.router);
+                slot.insert(slab_router);
             }
         }
     }
@@ -1082,17 +1243,18 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         router = router.route(&path, method_router);
     }
 
+    let mut system_router: Router<AppCtx> = Router::new();
     if !has_custom_health {
-        router = router.route("/health", get(health_handler));
+        system_router = system_router.route("/health", get(health_handler));
     }
     if !has_custom_health_live {
-        router = router.route("/health/live", get(health_live_handler));
+        system_router = system_router.route("/health/live", get(health_live_handler));
     }
     if !has_custom_health_ready {
-        router = router.route("/health/ready", get(health_ready_handler));
+        system_router = system_router.route("/health/ready", get(health_ready_handler));
     }
 
-    router = router
+    system_router = system_router
         .route("/_slabs/health", get(health_handler))
         .route("/_slabs/metrics", get(metrics_handler))
         .route("/_slabs/incidents", get(list_incidents_handler))
@@ -1119,7 +1281,7 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
 
     if ctx.config.env.is_dev_or_test() {
         let openapi_manifest = manifest.clone();
-        router = router
+        system_router = system_router
             .route(
                 "/_slabs/manifest",
                 get(move || {
@@ -1137,7 +1299,12 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
             .route("/_slabs/mail", get(dev_mail_outbox_handler));
     }
 
-    let max_body_bytes = ctx.config.max_body_bytes;
+    router = router.merge(
+        system_router
+            .layer(DefaultBodyLimit::max(max_body_bytes))
+            .layer(RequestBodyLimitLayer::new(max_body_bytes)),
+    );
+
     let cookie_secure = ctx.config.cookie_secure;
     let cors_origins: Vec<HeaderValue> = ctx
         .config
@@ -1168,7 +1335,6 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         .route_layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
         .with_state(ctx)
         .layer(CompressionLayer::new())
-        .layer(RequestBodyLimitLayer::new(max_body_bytes))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -3533,5 +3699,162 @@ mod tests {
             resolve_mail_from(None, "campfire"),
             "noreply@campfire.local"
         );
+    }
+
+    #[tokio::test]
+    async fn per_slab_max_body_bytes_can_raise_and_lower_limit_independently() {
+        async fn echo_len(body: Bytes) -> String {
+            body.len().to_string()
+        }
+
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_body_limit_{}",
+            slabs_core::id::new("test")
+        ));
+        let mut config = AppConfig::for_test("bodylimit", storage_dir.clone());
+        config.max_body_bytes = 64;
+
+        let ctx = AppCtx::connect(config).await.unwrap();
+        ctx.db.init_system_tables().await.unwrap();
+
+        let app = build_router(
+            ctx,
+            vec![
+                SlabDef::post("/default", echo_len).skip_csrf(),
+                SlabDef::post("/upload", echo_len)
+                    .skip_csrf()
+                    .max_body_bytes(256),
+                SlabDef::post("/tiny", echo_len)
+                    .skip_csrf()
+                    .max_body_bytes(16),
+            ],
+            &[],
+        );
+
+        let send = |uri: &'static str, len: usize| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .body(Body::from(vec![b'a'; len]))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                resp.status()
+            }
+        };
+
+        assert_eq!(send("/default", 40).await, StatusCode::OK);
+        assert_eq!(send("/default", 100).await, StatusCode::PAYLOAD_TOO_LARGE);
+
+        assert_eq!(send("/upload", 100).await, StatusCode::OK);
+        assert_eq!(send("/upload", 300).await, StatusCode::PAYLOAD_TOO_LARGE);
+
+        assert_eq!(send("/tiny", 12).await, StatusCode::OK);
+        assert_eq!(send("/tiny", 32).await, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_sweeps_all_expired_system_tables() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_housekeeping_{}",
+            slabs_core::id::new("test")
+        ));
+        let config = AppConfig::for_test("housekeep", storage_dir.clone());
+        let ctx = AppCtx::connect(config).await.unwrap();
+        ctx.db.init_system_tables().await.unwrap();
+
+        let past = "2020-01-01T00:00:00.000000Z";
+        let future = "2099-01-01T00:00:00.000000Z";
+
+        sqlx::query(
+            "INSERT INTO slabs_sessions (id, user_id, role, token_hash, expires_at, created_at)
+             VALUES ('ses_old', 'u1', 'member', 'h_old', ?, ?),
+                    ('ses_new', 'u1', 'member', 'h_new', ?, ?)",
+        )
+        .bind(past)
+        .bind(past)
+        .bind(future)
+        .bind(past)
+        .execute(ctx.db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO slabs_magic_links (id, email, purpose, code_hash, expires_at, created_at)
+             VALUES ('ml_old', 'a@b.com', 'sign_in', 'c_old', ?, ?),
+                    ('ml_new', 'a@b.com', 'sign_in', 'c_new', ?, ?)",
+        )
+        .bind(past)
+        .bind(past)
+        .bind(future)
+        .bind(past)
+        .execute(ctx.db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO slabs_cache (cache_key, value_text, expires_at, updated_at)
+             VALUES ('k_old', '1', ?, ?),
+                    ('k_new', '2', ?, ?)",
+        )
+        .bind(past)
+        .bind(past)
+        .bind(future)
+        .bind(past)
+        .execute(ctx.db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO slabs_idempotency_keys (scope, key, response_json, expires_at, created_at)
+             VALUES ('s', 'idem_old', '{}', ?, ?),
+                    ('s', 'idem_new', '{}', ?, ?)",
+        )
+        .bind(past)
+        .bind(past)
+        .bind(future)
+        .bind(past)
+        .execute(ctx.db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO slabs_jobs (id, job_name, queue, payload_json, status, attempts, max_attempts, run_at, created_at, updated_at)
+             VALUES ('job_old', 'j', 'default', '{}', 'done', 1, 5, ?, ?, ?),
+                    ('job_pending', 'j', 'default', '{}', 'pending', 0, 5, ?, ?, ?)",
+        )
+        .bind(past)
+        .bind(past)
+        .bind(past)
+        .bind(future)
+        .bind(future)
+        .bind(future)
+        .execute(ctx.db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO slabs_incidents (id, fingerprint, kind, source_file, error_message, context_json, occurrences, status, first_seen_at, last_seen_at, recent_occurrences_json)
+             VALUES ('inc_old', 'fp_old', 'http_5xx', 'slabs/a/b.rs', 'boom', '{}', 1, 'open', ?, ?, '[]')",
+        )
+        .bind(past)
+        .bind(past)
+        .execute(ctx.db.pool())
+        .await
+        .unwrap();
+
+        let report = ctx.run_housekeeping_once().await;
+        assert_eq!(report.expired_sessions, 1);
+        assert_eq!(report.expired_magic_links, 1);
+        assert_eq!(report.expired_cache, 1);
+        assert_eq!(report.expired_idempotency_keys, 1);
+        assert_eq!(report.purged_jobs, 1);
+        assert_eq!(report.closed_stale_incidents, 1);
+        assert_eq!(report.total(), 6);
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 }

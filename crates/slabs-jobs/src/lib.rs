@@ -64,8 +64,6 @@ const MAX_ERROR_BYTES: usize = 4096;
 const JOB_LEASE_SECONDS: i64 = 300;
 const JOB_TIMEOUT_SECONDS: u64 = 300;
 const STALE_RECLAIM_INTERVAL_SECS: u64 = 30;
-const STALE_INCIDENT_SWEEP_STARTUP_DELAY_SECS: u64 = 5;
-const STALE_INCIDENT_SWEEP_INTERVAL_SECS: u64 = 3600;
 
 fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
@@ -400,6 +398,30 @@ impl Jobs {
         Ok(())
     }
 
+    /// Permanently delete completed (`status = 'done'`) jobs whose `updated_at` is older than
+    /// `older_than_days` days.
+    ///
+    /// Passing `0` disables pruning and returns `Ok(0)`. Returns the number of rows deleted.
+    pub async fn purge_completed(&self, older_than_days: u64) -> SlabResult<u64> {
+        if older_than_days == 0 {
+            return Ok(0);
+        }
+        let days = i64::try_from(older_than_days).unwrap_or(i64::MAX);
+        let cutoff = Duration::try_days(days)
+            .and_then(|delta| Utc::now().checked_sub_signed(delta))
+            .ok_or_else(|| SlabError::internal("job retention cutoff timestamp overflow"))?;
+        let cutoff_str = format_utc(cutoff);
+        let res = sqlx::query(
+            "DELETE FROM slabs_jobs
+             WHERE status = 'done'
+               AND updated_at < ?",
+        )
+        .bind(&cutoff_str)
+        .execute(self.db.writer())
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Return up to `limit` (clamped to `1..=500`) jobs ordered from newest to oldest `created_at`
     /// using the read pool.
     pub async fn list_recent(&self, limit: i64) -> SlabResult<Vec<JobRecord>> {
@@ -441,7 +463,6 @@ impl Jobs {
             None,
             5_000,
             None,
-            30,
         )
     }
 
@@ -456,9 +477,6 @@ impl Jobs {
     /// - All other errors retry via [`Jobs::mark_failed`].
     /// - When `incidents` is `Some(...)`, any job transitioning to `dead` records a `"job_dead"`
     ///   incident, and any job finishing in `>= slow_job_ms` records a `"slow_job"` incident.
-    /// - On worker 0's housekeeping loop (5s after startup and every hour thereafter), when
-    ///   `incidents` is `Some(...)` and `incident_stale_days > 0`, calls [`Incidents::close_stale`]
-    ///   to auto-resolve stale active incidents.
     ///
     /// Returns the spawned [`tokio::task::JoinHandle`]s so callers can await graceful drain.
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
@@ -471,7 +489,6 @@ impl Jobs {
         incidents: Option<Incidents>,
         slow_job_ms: u64,
         git_sha: Option<String>,
-        incident_stale_days: u64,
     ) -> Vec<tokio::task::JoinHandle<()>>
     where
         F: Fn(JobRecord) -> Fut + Send + Sync + 'static,
@@ -491,10 +508,6 @@ impl Jobs {
             let handle = tokio::spawn(async move {
                 let mut last_reclaim = tokio::time::Instant::now();
                 let reclaim_interval = std::time::Duration::from_secs(STALE_RECLAIM_INTERVAL_SECS);
-                let mut next_incident_sweep = tokio::time::Instant::now()
-                    + std::time::Duration::from_secs(STALE_INCIDENT_SWEEP_STARTUP_DELAY_SECS);
-                let incident_sweep_interval =
-                    std::time::Duration::from_secs(STALE_INCIDENT_SWEEP_INTERVAL_SECS);
 
                 loop {
                     if *rx.borrow() {
@@ -509,33 +522,6 @@ impl Jobs {
                                 error = %err,
                                 "failed to reclaim stale jobs"
                             );
-                        }
-                    }
-
-                    if worker_idx == 0
-                        && incident_stale_days > 0
-                        && tokio::time::Instant::now() >= next_incident_sweep
-                    {
-                        next_incident_sweep = tokio::time::Instant::now() + incident_sweep_interval;
-                        if let Some(ref inc) = incidents {
-                            match inc.close_stale(incident_stale_days).await {
-                                Ok(closed) if closed > 0 => {
-                                    tracing::info!(
-                                        worker = worker_idx,
-                                        closed,
-                                        stale_days = incident_stale_days,
-                                        "auto-closed stale incidents"
-                                    );
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    tracing::error!(
-                                        worker = worker_idx,
-                                        error = %err,
-                                        "failed to auto-close stale incidents"
-                                    );
-                                }
-                            }
                         }
                     }
 
@@ -1064,7 +1050,6 @@ mod tests {
             Some(incidents.clone()),
             10,
             Some("sha_test_jobs".into()),
-            30,
         );
 
         for _ in 0..60 {
@@ -1118,5 +1103,47 @@ mod tests {
         assert_eq!(slow_ctx["job_type"], "heavy_report");
         assert_eq!(slow_ctx["threshold_ms"], 10);
         assert!(slow_ctx["latency_ms"].as_u64().unwrap() >= 10);
+    }
+
+    #[tokio::test]
+    async fn purge_completed_removes_only_old_done_jobs_and_respects_zero() {
+        let (db, jobs) = setup_jobs().await;
+
+        let old_done_id = jobs.enqueue("old_done", json!({})).await.unwrap();
+        let recent_done_id = jobs.enqueue("recent_done", json!({})).await.unwrap();
+        let old_dead_id = jobs.enqueue("old_dead", json!({})).await.unwrap();
+        let old_pending_id = jobs.enqueue("old_pending", json!({})).await.unwrap();
+
+        // Mark first two done and third dead; leave fourth pending
+        let j1 = jobs.claim_next().await.unwrap().unwrap();
+        jobs.mark_done(&j1.id).await.unwrap();
+        let j2 = jobs.claim_next().await.unwrap().unwrap();
+        jobs.mark_done(&j2.id).await.unwrap();
+        let j3 = jobs.claim_next().await.unwrap().unwrap();
+        jobs.mark_dead(&j3.id, "fatal").await.unwrap();
+
+        let ten_days_ago = format_utc(Utc::now() - Duration::days(10));
+        sqlx::query("UPDATE slabs_jobs SET updated_at = ? WHERE id IN (?, ?, ?)")
+            .bind(&ten_days_ago)
+            .bind(&old_done_id)
+            .bind(&old_dead_id)
+            .bind(&old_pending_id)
+            .execute(db.writer())
+            .await
+            .unwrap();
+
+        // 0 disables pruning
+        assert_eq!(jobs.purge_completed(0).await.unwrap(), 0);
+        assert_eq!(jobs.list_recent(10).await.unwrap().len(), 4);
+
+        // Purging completed jobs older than 7 days deletes only old_done_id
+        assert_eq!(jobs.purge_completed(7).await.unwrap(), 1);
+
+        let remaining = jobs.list_recent(10).await.unwrap();
+        assert_eq!(remaining.len(), 3);
+        assert!(!remaining.iter().any(|r| r.id == old_done_id));
+        assert!(remaining.iter().any(|r| r.id == recent_done_id));
+        assert!(remaining.iter().any(|r| r.id == old_dead_id));
+        assert!(remaining.iter().any(|r| r.id == old_pending_id));
     }
 }

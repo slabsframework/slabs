@@ -1,12 +1,12 @@
 //! Raw-SQL database library for Slabs.
 //!
-//! This crate owns the tuned `SQLite` WAL wrapper ([`Db`]), the optional `PostgreSQL` wrapper ([`PgDb`]),
-//! URL engine detection ([`DbEngine`]), framework system schemas ([`SYSTEM_SCHEMA_SQL`], [`POSTGRES_SYSTEM_SCHEMA_SQL`]),
+//! This crate owns the database facade ([`Db`]), engine adapter boundary ([`DbAdapter`], [`SqliteAdapter`]),
+//! URL engine detection ([`DbEngine`]), framework system schema ([`SYSTEM_SCHEMA_SQL`]),
 //! and FTS5 query escaping ([`fts5_query`]). It also re-exports [`QueryBuilder`] for dynamic parameterized SQL.
 //!
 //! # Owned types and system tables
 //!
-//! Calling [`Db::init_system_tables`], [`Db::migrate`], or [`Db::migrate_dir`] (and the matching [`PgDb`] methods)
+//! Calling [`Db::init_system_tables`], [`Db::migrate`], or [`Db::migrate_dir`]
 //! creates these 12 framework tables if they do not exist:
 //!
 //! - `slabs_sessions`
@@ -66,11 +66,9 @@
 use slabs_core::{SlabError, SlabResult};
 use sqlx::{
     migrate::Migrator,
-    postgres::PgPoolOptions,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    PgPool, Postgres, Sqlite, SqlitePool, Transaction,
+    Sqlite, SqlitePool, Transaction,
 };
-use std::fmt::Write as _;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -217,160 +215,6 @@ CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
     key TEXT NOT NULL,
     response_json TEXT,
     expires_at TEXT,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (scope, key)
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_idempotency_keys_expires_at ON slabs_idempotency_keys(expires_at);
-
-CREATE TABLE IF NOT EXISTS slabs_audit_log (
-    id TEXT PRIMARY KEY NOT NULL,
-    actor_id TEXT,
-    action TEXT NOT NULL,
-    target_type TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_audit_log_target ON slabs_audit_log (target_type, target_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS slabs_incidents (
-    id TEXT PRIMARY KEY,
-    fingerprint TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL,
-    source_file TEXT NOT NULL,
-    route_pattern TEXT,
-    status_code INTEGER,
-    error_message TEXT NOT NULL,
-    detail TEXT,
-    context_json TEXT NOT NULL,
-    git_sha TEXT,
-    occurrences INTEGER NOT NULL DEFAULT 1,
-    status TEXT NOT NULL DEFAULT 'open',
-    resolved_in_sha TEXT,
-    recent_occurrences_json TEXT NOT NULL DEFAULT '[]',
-    first_seen_at TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_incidents_status_seen
-    ON slabs_incidents (status, last_seen_at DESC);
-";
-
-/// Framework-owned `PostgreSQL` DDL for the 12 system tables and their indexes.
-///
-/// Uses `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` column types.
-/// Applied idempotently by [`PgDb::init_system_tables`], [`PgDb::migrate`], and [`PgDb::migrate_dir`].
-pub const POSTGRES_SYSTEM_SCHEMA_SQL: &str = r"
-CREATE TABLE IF NOT EXISTS slabs_sessions (
-    id TEXT PRIMARY KEY NOT NULL,
-    user_id TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'member',
-    token_hash TEXT NOT NULL UNIQUE,
-    expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_sessions_user_id ON slabs_sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_slabs_sessions_expires_at ON slabs_sessions(expires_at);
-
-CREATE TABLE IF NOT EXISTS slabs_magic_links (
-    id TEXT PRIMARY KEY NOT NULL,
-    email TEXT NOT NULL,
-    purpose TEXT NOT NULL DEFAULT 'sign_in',
-    code_hash TEXT NOT NULL UNIQUE,
-    expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_magic_links_expires_at ON slabs_magic_links(expires_at);
-
-CREATE TABLE IF NOT EXISTS slabs_access_tokens (
-    id TEXT PRIMARY KEY NOT NULL,
-    user_id TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'member',
-    description TEXT NOT NULL DEFAULT '',
-    permission TEXT NOT NULL DEFAULT 'write',
-    token_hash TEXT NOT NULL UNIQUE,
-    last_used_at TIMESTAMPTZ,
-    expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_access_tokens_user_id ON slabs_access_tokens(user_id);
-
-CREATE TABLE IF NOT EXISTS slabs_jobs (
-    id TEXT PRIMARY KEY NOT NULL,
-    job_name TEXT NOT NULL,
-    queue TEXT NOT NULL DEFAULT 'default',
-    payload_json JSONB NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    attempts BIGINT NOT NULL DEFAULT 0,
-    max_attempts BIGINT NOT NULL DEFAULT 5,
-    run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    locked_until TIMESTAMPTZ,
-    last_error TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_jobs_poll ON slabs_jobs(status, run_at, created_at);
-CREATE INDEX IF NOT EXISTS idx_slabs_jobs_locked_until ON slabs_jobs(status, locked_until);
-
-CREATE TABLE IF NOT EXISTS slabs_cache (
-    cache_key TEXT PRIMARY KEY NOT NULL,
-    value_text TEXT NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_cache_expires_at ON slabs_cache(expires_at);
-
-CREATE TABLE IF NOT EXISTS slabs_mail_outbox (
-    id TEXT PRIMARY KEY NOT NULL,
-    from_addr TEXT NOT NULL,
-    to_addr TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    text_body TEXT NOT NULL,
-    html_body TEXT,
-    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS slabs_blobs (
-    id TEXT PRIMARY KEY NOT NULL,
-    filename TEXT NOT NULL,
-    content_type TEXT NOT NULL,
-    byte_size BIGINT NOT NULL,
-    checksum_sha256 TEXT NOT NULL,
-    storage_key TEXT NOT NULL UNIQUE,
-    scope TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS slabs_webhooks (
-    id TEXT PRIMARY KEY NOT NULL,
-    scope_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    url TEXT NOT NULL,
-    signing_secret TEXT NOT NULL,
-    subscribed_actions_json JSONB NOT NULL,
-    active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_webhooks_scope ON slabs_webhooks(scope_id, active);
-
-CREATE TABLE IF NOT EXISTS slabs_webhook_deliveries (
-    id TEXT PRIMARY KEY NOT NULL,
-    webhook_id TEXT NOT NULL REFERENCES slabs_webhooks(id) ON DELETE CASCADE,
-    action TEXT NOT NULL,
-    payload_json JSONB NOT NULL,
-    signature TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    response_status INTEGER,
-    last_error TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    delivered_at TIMESTAMPTZ
-);
-CREATE INDEX IF NOT EXISTS idx_slabs_webhook_deliveries_webhook ON slabs_webhook_deliveries(webhook_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
-    scope TEXT NOT NULL,
-    key TEXT NOT NULL,
-    response_json TEXT,
-    expires_at TIMESTAMPTZ,
     created_at TEXT NOT NULL,
     PRIMARY KEY (scope, key)
 );
@@ -1064,26 +908,26 @@ impl Incidents {
     }
 }
 
-/// Raw-SQL `SQLite` database wrapper tuned for concurrent WAL workloads.
+/// `SQLite` database adapter tuned for concurrent WAL workloads.
 ///
 /// Holds two pools on file-backed databases:
-/// - A single-connection writer pool (`max_connections(1)`) used by [`Db::writer`], [`Db::pool`], and [`Db::begin`] (`BEGIN IMMEDIATE`).
-/// - A 16-connection read-only pool used by [`Db::reader`] for parallel `SELECT` queries.
+/// - A single-connection writer pool (`max_connections(1)`) used by [`SqliteAdapter::writer`], [`SqliteAdapter::pool`], and [`SqliteAdapter::begin`] (`BEGIN IMMEDIATE`).
+/// - A 16-connection read-only pool used by [`SqliteAdapter::reader`] for parallel `SELECT` queries.
 ///
 /// In-memory databases (`sqlite::memory:` or `mode=memory`) share the single writer pool for both reads and writes.
 #[derive(Debug, Clone)]
-pub struct Db {
+pub struct SqliteAdapter {
     read_pool: SqlitePool,
     write_pool: SqlitePool,
 }
 
-impl Db {
+impl SqliteAdapter {
     /// Connects to a `SQLite` database with tuned WAL pragmas and split read/write pools.
     ///
     /// Creates the database file when missing and enables `foreign_keys = ON`, `synchronous = NORMAL`,
-    /// `cache_size = -64000`, and `temp_store = MEMORY`. File-backed databases also enable
-    /// `journal_mode = WAL`, `mmap_size = 268435456`, and a separate 16-connection read-only pool.
-    /// Returns [`SlabError::Internal`] if `database_url` cannot be parsed.
+    /// `cache_size = -64000`, `temp_store = MEMORY`, `trusted_schema = OFF`, and `secure_delete = ON`.
+    /// File-backed databases also enable `journal_mode = WAL`, `mmap_size = 268435456`, and a separate
+    /// 16-connection read-only pool. Returns [`SlabError::Internal`] if `database_url` cannot be parsed.
     pub async fn connect(database_url: &str) -> SlabResult<Self> {
         let is_memory = database_url == "sqlite::memory:" || database_url.contains("mode=memory");
 
@@ -1139,32 +983,24 @@ impl Db {
     }
 
     /// Returns the default pool, which aliases the single-connection writer pool.
-    ///
-    /// Prefer [`Db::reader`] for read-only `SELECT` queries so reads run concurrently on file-backed databases.
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
         &self.write_pool
     }
 
     /// Returns the concurrent read-only WAL pool (up to 16 connections on file-backed databases).
-    ///
-    /// Use this pool for `SELECT` queries. Executing write statements on a file-backed reader pool fails.
     #[must_use]
     pub fn reader(&self) -> &SqlitePool {
         &self.read_pool
     }
 
     /// Returns the dedicated single-connection writer pool (`max_connections(1)`).
-    ///
-    /// Serializes writes in-process with a 10-second `busy_timeout` to prevent `SQLITE_BUSY` thrashing.
     #[must_use]
     pub fn writer(&self) -> &SqlitePool {
         &self.write_pool
     }
 
     /// Opens an explicit `BEGIN IMMEDIATE` transaction on the single writer connection.
-    ///
-    /// Acquires the write lock at transaction start, avoiding deferred lock-upgrade `SQLITE_BUSY_SNAPSHOT` errors.
     pub async fn begin(&self) -> SlabResult<Transaction<'_, Sqlite>> {
         Ok(self.write_pool.begin_with("BEGIN IMMEDIATE").await?)
     }
@@ -1208,8 +1044,6 @@ impl Db {
     }
 
     /// Creates system tables if missing and runs all pending migrations from `migrator` on the writer pool.
-    ///
-    /// Wraps migration failures in [`SlabError::Internal`].
     pub async fn migrate(&self, migrator: &Migrator) -> SlabResult<()> {
         self.init_system_tables().await?;
         migrator
@@ -1220,8 +1054,6 @@ impl Db {
     }
 
     /// Creates system tables if missing and runs all SQL migrations located in `dir` on the writer pool.
-    ///
-    /// Wraps directory load and migration failures in [`SlabError::Internal`].
     pub async fn migrate_dir(&self, dir: &Path) -> SlabResult<()> {
         self.init_system_tables().await?;
         let migrator = Migrator::new(dir)
@@ -1231,8 +1063,6 @@ impl Db {
     }
 
     /// Exports the current `SQLite` schema DDL from `sqlite_master` on the read pool.
-    ///
-    /// Excludes internal `sqlite_%` and `_sqlx_%` objects and orders statements by table, index, trigger, then view.
     pub async fn dump_schema_sql(&self) -> SlabResult<String> {
         let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT type, name, sql
@@ -1269,8 +1099,6 @@ impl Db {
     }
 
     /// Reads a `.sql` file from disk and executes its statements atomically inside a `SQLite` transaction.
-    ///
-    /// Intended for seed scripts such as `slabs db seed`. Empty or whitespace-only files are a no-op.
     pub async fn execute_sql_file(&self, path: &Path) -> SlabResult<()> {
         let sql = std::fs::read_to_string(path).map_err(|e| {
             SlabError::internal(format!("failed to read SQL file {}: {e}", path.display()))
@@ -1294,9 +1122,6 @@ impl Db {
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer pool and cleanly closes
     /// both the reader and writer connection pools.
-    ///
-    /// Logs a warning if the checkpoint fails rather than panicking so graceful
-    /// shutdown always completes cleanly.
     pub async fn checkpoint_and_close(&self) {
         if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.write_pool)
@@ -1310,9 +1135,6 @@ impl Db {
 
     /// Runs `SQLite` `EXPLAIN QUERY PLAN` for a single read-only `SELECT` or `WITH` statement
     /// against the read pool and returns each plan `detail` line.
-    ///
-    /// Rejects empty SQL, queries containing `;`, and statements not starting with `SELECT` or
-    /// `WITH` (case-insensitive) with [`SlabError::BadRequest`].
     pub async fn explain_query_plan(&self, sql: &str) -> SlabResult<Vec<String>> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
@@ -1353,166 +1175,189 @@ impl Db {
             .await?;
         Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
     }
+
+    /// Validates a single SQL statement offline against the loaded `SQLite` schema without executing it.
+    ///
+    /// Rejects empty SQL or multi-statement SQL containing `;` with [`SlabError::BadRequest`], then
+    /// prepares the statement on the read pool to verify syntax, table names, and column names for
+    /// `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `WITH` statements.
+    pub async fn validate_sql(&self, sql: &str) -> SlabResult<()> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(SlabError::bad_request("SQL query cannot be empty"));
+        }
+        if trimmed.contains(';') {
+            return Err(SlabError::bad_request(
+                "SQL query must be a single statement without semicolons",
+            ));
+        }
+
+        let _stmt = sqlx::Executor::prepare(self.reader(), trimmed).await?;
+        Ok(())
+    }
 }
 
-fn quote_pg_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-/// Raw-SQL `PostgreSQL` database wrapper for multi-node deployments.
+/// Engine-specific database adapter backing [`Db`].
+///
+/// Marked `#[non_exhaustive]` so additional database engines can plug into [`Db`]
+/// without breaking downstream callers.
 #[derive(Debug, Clone)]
-pub struct PgDb {
-    pool: PgPool,
+#[non_exhaustive]
+pub enum DbAdapter {
+    /// Embedded `SQLite` WAL adapter.
+    Sqlite(SqliteAdapter),
 }
 
-impl PgDb {
-    /// Connects to a `PostgreSQL` database with up to 20 pooled connections, a 5-second acquire
-    /// timeout, a 5-minute idle timeout, and a 30-minute maximum connection lifetime.
-    pub async fn connect(database_url: &str) -> SlabResult<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(20)
-            .acquire_timeout(Duration::from_secs(5))
-            .idle_timeout(Duration::from_secs(300))
-            .max_lifetime(Duration::from_secs(1800))
-            .connect(database_url)
-            .await?;
-        Ok(Self { pool })
-    }
-
-    /// Returns the underlying `sqlx` `PostgreSQL` connection pool.
+impl DbAdapter {
+    /// Returns the [`DbEngine`] implemented by this adapter.
     #[must_use]
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
+    pub fn engine(&self) -> DbEngine {
+        match self {
+            Self::Sqlite(_) => DbEngine::Sqlite,
+        }
+    }
+}
+
+/// Raw-SQL database facade backed by an explicit [`DbAdapter`] boundary.
+///
+/// Delegates `SQLite` WAL tuning, pool management, migrations, schema introspection,
+/// and query validation to [`SqliteAdapter`].
+#[derive(Debug, Clone)]
+pub struct Db {
+    adapter: DbAdapter,
+}
+
+impl Db {
+    /// Connects to the database specified by `database_url`.
+    ///
+    /// Detects the target engine via [`DbEngine::detect`]. For [`DbEngine::Sqlite`], connects via
+    /// [`SqliteAdapter::connect`]. For [`DbEngine::Postgres`], fails closed immediately with
+    /// [`SlabError::BadRequest`] so `SQLite` never creates a stray file named `postgres:`.
+    pub async fn connect(database_url: &str) -> SlabResult<Self> {
+        match DbEngine::detect(database_url) {
+            DbEngine::Sqlite => Ok(Self {
+                adapter: DbAdapter::Sqlite(SqliteAdapter::connect(database_url).await?),
+            }),
+            DbEngine::Postgres => Err(SlabError::bad_request(
+                "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL",
+            )),
+        }
     }
 
-    /// Begins a new `PostgreSQL` transaction on the pool.
-    pub async fn begin(&self) -> SlabResult<Transaction<'_, Postgres>> {
-        Ok(self.pool.begin().await?)
+    /// Returns a reference to the underlying [`DbAdapter`].
+    #[must_use]
+    pub fn adapter(&self) -> &DbAdapter {
+        &self.adapter
     }
 
-    /// Executes [`POSTGRES_SYSTEM_SCHEMA_SQL`] to create all 12 system tables idempotently,
+    /// Returns the active [`DbEngine`] for this connection.
+    #[must_use]
+    pub fn engine(&self) -> DbEngine {
+        self.adapter.engine()
+    }
+
+    fn sqlite(&self) -> &SqliteAdapter {
+        match &self.adapter {
+            DbAdapter::Sqlite(sqlite) => sqlite,
+        }
+    }
+
+    /// Returns the default pool, which aliases the single-connection writer pool.
+    ///
+    /// Prefer [`Db::reader`] for read-only `SELECT` queries so reads run concurrently on file-backed databases.
+    #[must_use]
+    pub fn pool(&self) -> &SqlitePool {
+        self.sqlite().pool()
+    }
+
+    /// Returns the concurrent read-only WAL pool (up to 16 connections on file-backed databases).
+    ///
+    /// Use this pool for `SELECT` queries. Executing write statements on a file-backed reader pool fails.
+    #[must_use]
+    pub fn reader(&self) -> &SqlitePool {
+        self.sqlite().reader()
+    }
+
+    /// Returns the dedicated single-connection writer pool (`max_connections(1)`).
+    ///
+    /// Serializes writes in-process with a 10-second `busy_timeout` to prevent `SQLITE_BUSY` thrashing.
+    #[must_use]
+    pub fn writer(&self) -> &SqlitePool {
+        self.sqlite().writer()
+    }
+
+    /// Opens an explicit `BEGIN IMMEDIATE` transaction on the single writer connection.
+    ///
+    /// Acquires the write lock at transaction start, avoiding deferred lock-upgrade `SQLITE_BUSY_SNAPSHOT` errors.
+    pub async fn begin(&self) -> SlabResult<Transaction<'_, Sqlite>> {
+        self.sqlite().begin().await
+    }
+
+    /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 12 system tables idempotently,
     /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, and `slabs_incidents`
     /// tables in place when needed.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
-        sqlx::raw_sql(
-            "ALTER TABLE IF EXISTS slabs_jobs ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
-             ALTER TABLE IF EXISTS slabs_idempotency_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
-             ALTER TABLE IF EXISTS slabs_blobs ADD COLUMN IF NOT EXISTS scope TEXT;
-             ALTER TABLE IF EXISTS slabs_incidents ADD COLUMN IF NOT EXISTS recent_occurrences_json TEXT NOT NULL DEFAULT '[]';",
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::raw_sql(POSTGRES_SYSTEM_SCHEMA_SQL)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.sqlite().init_system_tables().await
     }
 
-    /// Creates system tables if missing and runs all pending migrations from `migrator`.
+    /// Creates system tables if missing and runs all pending migrations from `migrator` on the writer pool.
     ///
     /// Wraps migration failures in [`SlabError::Internal`].
     pub async fn migrate(&self, migrator: &Migrator) -> SlabResult<()> {
-        self.init_system_tables().await?;
-        migrator
-            .run(&self.pool)
-            .await
-            .map_err(|e| SlabError::internal(format!("postgres migration failed: {e}")))?;
-        Ok(())
+        self.sqlite().migrate(migrator).await
     }
 
-    /// Creates system tables if missing and runs all SQL migrations located in `dir`.
+    /// Creates system tables if missing and runs all SQL migrations located in `dir` on the writer pool.
     ///
     /// Wraps directory load and migration failures in [`SlabError::Internal`].
     pub async fn migrate_dir(&self, dir: &Path) -> SlabResult<()> {
-        self.init_system_tables().await?;
-        let migrator = Migrator::new(dir)
-            .await
-            .map_err(|e| SlabError::internal(format!("failed to load migrations: {e}")))?;
-        self.migrate(&migrator).await
+        self.sqlite().migrate_dir(dir).await
     }
 
-    /// Exports `public` schema tables and indexes from `information_schema.columns` and `pg_indexes`.
+    /// Exports the current `SQLite` schema DDL from `sqlite_master` on the read pool.
     ///
-    /// Excludes `_sqlx_%` internal migration tables.
+    /// Excludes internal `sqlite_%` and `_sqlx_%` objects and orders statements by table, index, trigger, then view.
     pub async fn dump_schema_sql(&self) -> SlabResult<String> {
-        let cols: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT table_name, column_name, data_type, is_nullable, column_default
-             FROM information_schema.columns
-             WHERE table_schema = 'public'
-               AND table_name NOT LIKE '_sqlx_%'
-             ORDER BY table_name ASC, ordinal_position ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let indexes: Vec<(String,)> = sqlx::query_as(
-            "SELECT indexdef
-             FROM pg_indexes
-             WHERE schemaname = 'public'
-               AND tablename NOT LIKE '_sqlx_%'
-             ORDER BY tablename ASC, indexname ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut out = String::from(
-            "-- Auto-generated by slabs-db (PostgreSQL). Single-file schema truth for humans and agents.\n\n",
-        );
-
-        let mut current_table: Option<String> = None;
-        for (table, col, dtype, nullable, default) in cols {
-            if current_table.as_deref() == Some(table.as_str()) {
-                out.push_str(",\n");
-            } else {
-                if current_table.is_some() {
-                    out.push_str(");\n\n");
-                }
-                let quoted_table = quote_pg_ident(&table);
-                let _ = writeln!(out, "CREATE TABLE {quoted_table} (");
-                current_table = Some(table);
-            }
-            let quoted_col = quote_pg_ident(&col);
-            let _ = write!(out, "    {quoted_col} {dtype}");
-            if nullable == "NO" {
-                out.push_str(" NOT NULL");
-            }
-            if let Some(def) = default {
-                let _ = write!(out, " DEFAULT {def}");
-            }
-        }
-        if current_table.is_some() {
-            out.push_str("\n);\n\n");
-        }
-
-        for (indexdef,) in indexes {
-            out.push_str(&indexdef);
-            if !indexdef.ends_with(';') {
-                out.push(';');
-            }
-            out.push_str("\n\n");
-        }
-
-        Ok(out)
+        self.sqlite().dump_schema_sql().await
     }
 
-    /// Reads a `.sql` file from disk and executes its statements against the `PostgreSQL` pool.
+    /// Reads a `.sql` file from disk and executes its statements atomically inside a `SQLite` transaction.
     ///
     /// Intended for seed scripts such as `slabs db seed`. Empty or whitespace-only files are a no-op.
     pub async fn execute_sql_file(&self, path: &Path) -> SlabResult<()> {
-        let sql = std::fs::read_to_string(path).map_err(|e| {
-            SlabError::internal(format!("failed to read SQL file {}: {e}", path.display()))
-        })?;
-        if sql.trim().is_empty() {
-            return Ok(());
-        }
-        sqlx::raw_sql(&sql).execute(&self.pool).await?;
-        Ok(())
+        self.sqlite().execute_sql_file(path).await
     }
 
-    /// Executes `SELECT 1` against the `PostgreSQL` pool to verify database connectivity.
+    /// Executes `SELECT 1` against the read pool to verify database connectivity.
     pub async fn ping(&self) -> SlabResult<()> {
-        let _: (i32,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
-        Ok(())
+        self.sqlite().ping().await
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer pool and cleanly closes
+    /// both the reader and writer connection pools.
+    ///
+    /// Logs a warning if the checkpoint fails rather than panicking so graceful
+    /// shutdown always completes cleanly.
+    pub async fn checkpoint_and_close(&self) {
+        self.sqlite().checkpoint_and_close().await;
+    }
+
+    /// Runs `SQLite` `EXPLAIN QUERY PLAN` for a single read-only `SELECT` or `WITH` statement
+    /// against the read pool and returns each plan `detail` line.
+    ///
+    /// Rejects empty SQL, queries containing `;`, and statements not starting with `SELECT` or
+    /// `WITH` (case-insensitive) with [`SlabError::BadRequest`].
+    pub async fn explain_query_plan(&self, sql: &str) -> SlabResult<Vec<String>> {
+        self.sqlite().explain_query_plan(sql).await
+    }
+
+    /// Validates a single SQL statement offline against the loaded schema without executing it.
+    ///
+    /// Rejects empty SQL or multi-statement SQL containing `;` with [`SlabError::BadRequest`], then
+    /// prepares the statement to verify syntax, table names, and column names for `SELECT`,
+    /// `INSERT`, `UPDATE`, `DELETE`, and `WITH` statements.
+    pub async fn validate_sql(&self, sql: &str) -> SlabResult<()> {
+        self.sqlite().validate_sql(sql).await
     }
 }
 
@@ -1736,11 +1581,9 @@ mod tests {
         let missing = std::env::temp_dir().join("slabs_definitely_missing_seed.sql");
         assert!(db.execute_sql_file(&missing).await.is_err());
 
-        // Both system schemas declare the new v0.2.0 system tables
+        // System schema declares the system tables
         assert!(SYSTEM_SCHEMA_SQL.contains("slabs_idempotency_keys"));
         assert!(SYSTEM_SCHEMA_SQL.contains("slabs_audit_log"));
-        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("slabs_idempotency_keys"));
-        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("slabs_audit_log"));
     }
 
     #[test]
@@ -1849,7 +1692,6 @@ mod tests {
                 .unwrap();
         assert!(blob_cols.iter().any(|(c,)| c == "scope"));
         assert!(SYSTEM_SCHEMA_SQL.contains("scope TEXT"));
-        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("scope TEXT"));
 
         let incident_cols: Vec<(String,)> =
             sqlx::query_as("SELECT name FROM pragma_table_info('slabs_incidents')")
@@ -1863,10 +1705,8 @@ mod tests {
             "missing upgraded column recent_occurrences_json"
         );
         assert!(SYSTEM_SCHEMA_SQL.contains("recent_occurrences_json"));
-        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("recent_occurrences_json"));
         for removed in ["assignee", "external_issue_key", "external_issue_url"] {
             assert!(!SYSTEM_SCHEMA_SQL.contains(removed));
-            assert!(!POSTGRES_SYSTEM_SCHEMA_SQL.contains(removed));
         }
 
         // Verify security pragmas
@@ -1957,12 +1797,6 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    #[test]
-    fn quote_pg_ident_escapes_double_quotes() {
-        assert_eq!(quote_pg_ident("users"), "\"users\"");
-        assert_eq!(quote_pg_ident("weird\"name"), "\"weird\"\"name\"");
-    }
-
     #[tokio::test]
     async fn incidents_record_deduplicate_list_get_resolve_and_reopen() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -1970,7 +1804,6 @@ mod tests {
         let incidents = Incidents::new(db.clone());
 
         assert!(SYSTEM_SCHEMA_SQL.contains("slabs_incidents"));
-        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("slabs_incidents"));
 
         // Multibyte UTF-8 strings exceeding limits truncate cleanly on char boundaries
         let long_msg = "é".repeat(700); // 1400 bytes > 1024
@@ -2380,6 +2213,108 @@ mod tests {
         assert_eq!(body, "hello wal");
         reopened.checkpoint_and_close().await;
 
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn connect_reports_engine_and_rejects_postgres_urls() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        assert_eq!(db.engine(), DbEngine::Sqlite);
+        assert!(matches!(db.adapter(), DbAdapter::Sqlite(_)));
+
+        for pg_url in [
+            "postgres://user:pass@localhost:5432/slabs",
+            "postgresql://localhost/slabs",
+        ] {
+            let err = Db::connect(pg_url).await.unwrap_err();
+            assert_eq!(err.status_code().as_u16(), 400);
+            assert!(
+                err.to_string()
+                    .contains("PostgreSQL adapter is not enabled in Slabs 0.6"),
+                "unexpected error message: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_sql_verifies_queries_against_schema_without_executing() {
+        let path = std::env::temp_dir().join(format!(
+            "slabs_validate_sql_{}.db",
+            slabs_core::id::new("db")
+        ));
+        let url = format!("sqlite://{}", path.display());
+        let db = Db::connect(&url).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+
+        // Valid SELECT, WITH, INSERT, UPDATE, and DELETE pass without executing
+        db.validate_sql("SELECT id, title FROM tasks WHERE done = ?")
+            .await
+            .unwrap();
+        db.validate_sql(
+            "WITH pending AS (SELECT id FROM tasks WHERE done = 0) SELECT id FROM pending",
+        )
+        .await
+        .unwrap();
+        db.validate_sql("INSERT INTO tasks (id, title, done) VALUES (?, ?, ?)")
+            .await
+            .unwrap();
+        db.validate_sql("UPDATE tasks SET done = 1 WHERE id = ?")
+            .await
+            .unwrap();
+        db.validate_sql("DELETE FROM tasks WHERE id = ?")
+            .await
+            .unwrap();
+
+        // None of the validated mutations were executed
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM tasks")
+            .fetch_one(db.reader())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Empty SQL, multi-statement SQL, misspelled column/table, and syntax errors fail
+        assert_eq!(
+            db.validate_sql("   ")
+                .await
+                .unwrap_err()
+                .status_code()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            db.validate_sql("SELECT id FROM tasks; DROP TABLE tasks")
+                .await
+                .unwrap_err()
+                .status_code()
+                .as_u16(),
+            400
+        );
+        assert!(db
+            .validate_sql("SELECT nonexistent_col FROM tasks")
+            .await
+            .is_err());
+        assert!(db
+            .validate_sql("SELECT id FROM nonexistent_table")
+            .await
+            .is_err());
+        assert!(db
+            .validate_sql("INSERT INTO tasks (id, bogus_col) VALUES (?, ?)")
+            .await
+            .is_err());
+        assert!(db.validate_sql("SELEC id FROM tasks").await.is_err());
+
+        db.checkpoint_and_close().await;
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));

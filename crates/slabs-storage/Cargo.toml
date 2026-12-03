@@ -19,6 +19,7 @@ images = ["dep:image"]
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
 image = { workspace = true, optional = true }
