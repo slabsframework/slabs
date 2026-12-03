@@ -6,7 +6,15 @@ BOOK_DIR="${1:-book}"
 DOCS_DIR="docs"
 
 mkdir -p "$BOOK_DIR/raw"
-cp -R "$DOCS_DIR/tutorials" "$DOCS_DIR/how-to" "$DOCS_DIR/reference" "$DOCS_DIR/explanation" "$BOOK_DIR/raw/"
+cp -R \
+    "$DOCS_DIR/introduction.md" \
+    "$DOCS_DIR/getting-started" \
+    "$DOCS_DIR/basics" \
+    "$DOCS_DIR/database" \
+    "$DOCS_DIR/security" \
+    "$DOCS_DIR/operations" \
+    "$DOCS_DIR/reference" \
+    "$BOOK_DIR/raw/"
 
 LLMS_TXT="$BOOK_DIR/llms.txt"
 LLMS_FULL="$BOOK_DIR/llms-full.txt"
@@ -17,6 +25,7 @@ cat <<EOF > "$LLMS_TXT"
 > MIT-licensed, batteries-included Rust web framework (v0.7.2) built for parallel AI agents and humans.
 
 - Site: $BASE_URL/
+- Homepage: https://sogamoso.github.io/slabs-website/
 - Full concatenated handbook: $BASE_URL/llms-full.txt
 - Framework repository: https://github.com/sogamoso/slabs
 - Example apps: https://github.com/sogamoso/slabs-examples
@@ -40,29 +49,112 @@ emit_section() {
     done
 }
 
-emit_section "Tutorials" \
-    "tutorials/first-slabs-app.md" \
-    "tutorials/realtime-htmx-sse.md"
+emit_section "Getting Started" \
+    "introduction.md" \
+    "getting-started/first-app.md" \
+    "getting-started/principles.md" \
+    "getting-started/directory-structure.md" \
+    "getting-started/development.md" \
+    "getting-started/deployment.md"
 
-emit_section "How-to guides" \
-    "how-to/atomic-transactions-and-jobs.md" \
-    "how-to/authentication-and-rate-limits.md" \
-    "how-to/compile-time-sql-and-postgres.md" \
-    "how-to/agent-skills.md" \
-    "how-to/incidents-and-performance.md" \
-    "how-to/formatting-linting-ci.md" \
-    "how-to/pwa-and-production-deploy.md"
+emit_section "The Basics" \
+    "basics/html-and-frontend.md" \
+    "basics/realtime.md"
+
+emit_section "Database" \
+    "database/sqlite-wal.md" \
+    "database/sql-and-migrations.md" \
+    "database/transactions-and-jobs.md"
+
+emit_section "Security" \
+    "security/authentication.md"
+
+emit_section "Operations and AI Agents" \
+    "operations/incidents-and-performance.md" \
+    "operations/agent-skills.md"
 
 emit_section "Reference" \
     "reference/crates-and-appctx.md" \
     "reference/cli-and-env.md" \
-    "reference/system-tables-and-routes.md"
-
-emit_section "Explanation" \
-    "explanation/principles.md" \
-    "explanation/transaction-scripts-for-agents.md" \
-    "explanation/sqlite-wal-split-pools.md" \
-    "explanation/html-over-the-wire.md" \
-    "explanation/glossary-and-adrs.md"
+    "reference/system-tables-and-routes.md" \
+    "reference/glossary.md"
 
 echo "Generated $LLMS_TXT, $LLMS_FULL, and raw Markdown copies in $BOOK_DIR/raw/"
+
+if [ -f "versions.json" ]; then
+    cp "versions.json" "$BOOK_DIR/versions.json"
+fi
+
+if [ "${SLABS_SKIP_VERSIONS:-0}" = "1" ] || [ ! -f "versions.json" ]; then
+    exit 0
+fi
+
+MDBOOK_BIN="${MDBOOK_BIN:-mdbook}"
+if ! command -v "$MDBOOK_BIN" >/dev/null 2>&1; then
+    if command -v mise >/dev/null 2>&1; then
+        MDBOOK_BIN="$(mise which mdbook 2>/dev/null || true)"
+    fi
+fi
+
+if [ -z "$MDBOOK_BIN" ] || ! command -v "$MDBOOK_BIN" >/dev/null 2>&1; then
+    echo "Warning: mdbook not found in PATH; skipping versioned builds." >&2
+    exit 0
+fi
+
+ABS_BOOK_DIR="$(cd "$BOOK_DIR" && pwd)"
+LATEST_VER="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' versions.json | head -n 1)"
+VERSIONS="$(awk '/"versions"/,/\]/' versions.json | grep -o '"v[0-9][^"]*"' | tr -d '"')"
+
+build_version() {
+    ver="$1"
+    tmp_dir="$(mktemp -d)"
+
+    if [ "$ver" = "$LATEST_VER" ]; then
+        cp book.toml "$tmp_dir/book.toml"
+        cp -R docs "$tmp_dir/docs"
+        cp -R theme "$tmp_dir/theme"
+        if [ -d scripts ]; then
+            cp -R scripts "$tmp_dir/scripts"
+        fi
+    else
+        if ! git rev-parse -q --verify "refs/tags/$ver" >/dev/null 2>&1; then
+            git fetch --quiet --no-recurse-submodules origin "refs/tags/$ver:refs/tags/$ver" 2>/dev/null || true
+        fi
+        if ! git rev-parse -q --verify "refs/tags/$ver" >/dev/null 2>&1; then
+            echo "Warning: git tag $ver not found; skipping archived version." >&2
+            rm -rf "$tmp_dir"
+            return 0
+        fi
+        git archive "$ver" | tar -x -C "$tmp_dir"
+        rm -rf "$tmp_dir/theme"
+        cp -R theme "$tmp_dir/theme"
+    fi
+
+    sed "s|site-url = \"/slabs-docs/\"|site-url = \"/slabs-docs/$ver/\"|" "$tmp_dir/book.toml" > "$tmp_dir/book.toml.tmp"
+    mv "$tmp_dir/book.toml.tmp" "$tmp_dir/book.toml"
+
+    if ! grep -q '\[output\.html\.playground\]' "$tmp_dir/book.toml"; then
+        printf '\n[output.html.playground]\nrunnable = false\n' >> "$tmp_dir/book.toml"
+    fi
+
+    rm -rf "$ABS_BOOK_DIR/$ver"
+    "$MDBOOK_BIN" build "$tmp_dir" -d "$ABS_BOOK_DIR/$ver"
+
+    if [ -f "$tmp_dir/scripts/build-llms.sh" ]; then
+        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_DOCS_BASE_URL="$BASE_URL/$ver" sh scripts/build-llms.sh "$ABS_BOOK_DIR/$ver")
+    else
+        mkdir -p "$ABS_BOOK_DIR/$ver/raw"
+        for item in introduction.md getting-started basics database security operations reference tutorials how-to explanation; do
+            if [ -e "$tmp_dir/docs/$item" ]; then
+                cp -R "$tmp_dir/docs/$item" "$ABS_BOOK_DIR/$ver/raw/"
+            fi
+        done
+    fi
+
+    rm -rf "$tmp_dir"
+    echo "Built versioned documentation snapshot at $ABS_BOOK_DIR/$ver/"
+}
+
+for ver in $VERSIONS; do
+    build_version "$ver"
+done

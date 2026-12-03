@@ -28,4 +28,18 @@ use-boolean-and = true
 runnable = false
 
 [output.html.redirect]
-"/explanation/doctrine.html" = "principles.html"
+"/tutorials/first-slabs-app.html" = "../getting-started/first-app.html"
+"/tutorials/realtime-htmx-sse.html" = "../basics/realtime.html"
+"/explanation/doctrine.html" = "../getting-started/principles.html"
+"/explanation/principles.html" = "../getting-started/principles.html"
+"/explanation/transaction-scripts-for-agents.html" = "../getting-started/directory-structure.html"
+"/explanation/html-over-the-wire.html" = "../basics/html-and-frontend.html"
+"/explanation/sqlite-wal-split-pools.html" = "../database/sqlite-wal.html"
+"/explanation/glossary-and-adrs.html" = "../reference/glossary.html"
+"/how-to/atomic-transactions-and-jobs.html" = "../database/transactions-and-jobs.html"
+"/how-to/authentication-and-rate-limits.html" = "../security/authentication.html"
+"/how-to/compile-time-sql-and-postgres.html" = "../database/sql-and-migrations.html"
+"/how-to/agent-skills.html" = "../operations/agent-skills.html"
+"/how-to/incidents-and-performance.html" = "../operations/incidents-and-performance.html"
+"/how-to/formatting-linting-ci.html" = "../getting-started/development.html"
+"/how-to/pwa-and-production-deploy.html" = "../getting-started/deployment.html"

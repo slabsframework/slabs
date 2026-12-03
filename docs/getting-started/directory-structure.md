@@ -1,4 +1,4 @@
-# Why Transaction Scripts work for parallel AI agents
+# Directory structure and Transaction Scripts
 
 Slabs organizes every application around Martin Fowler's Transaction Script pattern. Every HTTP endpoint lives in one file (`slabs/<feature>/<action>.rs`) and every background job lives in one file (`jobs/<name>.rs`). That layout removes the shared files and indirection layers that stall parallel work by both human teams and AI coding agents. See [The Slabs principles](principles.md) for all eight engineering choices behind the framework.
 

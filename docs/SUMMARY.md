@@ -2,31 +2,37 @@
 
 [Introduction](introduction.md)
 
-# Tutorials
+# Getting Started
 
-- [Build your first Slabs app in 10 minutes](tutorials/first-slabs-app.md)
-- [Add live updates with SSE, HTMX, and Idiomorph](tutorials/realtime-htmx-sse.md)
+- [Build your first app](getting-started/first-app.md)
+- [Principles](getting-started/principles.md)
+- [Directory structure](getting-started/directory-structure.md)
+- [Development and CI](getting-started/development.md)
+- [Deployment](getting-started/deployment.md)
 
-# How-to guides
+# The Basics
 
-- [Write an atomic transaction with a background job](how-to/atomic-transactions-and-jobs.md)
-- [Authenticate with sessions, magic links, and Bearer tokens](how-to/authentication-and-rate-limits.md)
-- [Verify raw SQL offline, at compile time, and with SQLite](how-to/compile-time-sql-and-postgres.md)
-- [Use Slabs agent skills in your workflow](how-to/agent-skills.md)
-- [Track incidents, bug reports, and performance](how-to/incidents-and-performance.md)
-- [Format, lint, and test Slabs apps in CI](how-to/formatting-linting-ci.md)
-- [Ship a Progressive Web App and deploy to production](how-to/pwa-and-production-deploy.md)
+- [Server HTML and frontend](basics/html-and-frontend.md)
+- [Real-time SSE and WebSockets](basics/realtime.md)
+
+# Database
+
+- [SQLite WAL split pools](database/sqlite-wal.md)
+- [Raw SQL, migrations, and schema](database/sql-and-migrations.md)
+- [Transactions, jobs, and blobs](database/transactions-and-jobs.md)
+
+# Security
+
+- [Authentication, CSRF, and rate limits](security/authentication.md)
+
+# Operations and AI Agents
+
+- [Incidents, bug reports, and metrics](operations/incidents-and-performance.md)
+- [Agent skills and workflows](operations/agent-skills.md)
 
 # Reference
 
 - [Workspace crates and AppCtx](reference/crates-and-appctx.md)
-- [CLI commands and environment variables](reference/cli-and-env.md)
-- [System tables, built-in routes, middleware, and error codes](reference/system-tables-and-routes.md)
-
-# Explanation
-
-- [The Slabs principles](explanation/principles.md)
-- [Why Transaction Scripts work for parallel AI agents](explanation/transaction-scripts-for-agents.md)
-- [SQLite WAL split pools and BEGIN IMMEDIATE](explanation/sqlite-wal-split-pools.md)
-- [HTML over the wire with Maud, Tailwind v4, Basecoat, HTMX, and Alpine](explanation/html-over-the-wire.md)
-- [Glossary](explanation/glossary-and-adrs.md)
+- [CLI commands and environment](reference/cli-and-env.md)
+- [System tables, routes, and errors](reference/system-tables-and-routes.md)
+- [Glossary](reference/glossary.md)

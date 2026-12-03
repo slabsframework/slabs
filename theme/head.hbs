@@ -1,3 +1,38 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>
+(function () {
+  var html = document.documentElement;
+  var saved = null;
+  try {
+    saved = localStorage.getItem("slabs-theme");
+    if (saved !== "light" && saved !== "dark") {
+      var legacy = localStorage.getItem("mdbook-theme");
+      if (legacy === "coal" || legacy === "navy" || legacy === "ayu") {
+        saved = "dark";
+        localStorage.setItem("slabs-theme", "dark");
+        localStorage.setItem("mdbook-theme", "coal");
+      } else if (legacy === "light" || legacy === "rust") {
+        saved = "light";
+        localStorage.setItem("slabs-theme", "light");
+        localStorage.setItem("mdbook-theme", "light");
+      } else {
+        saved = null;
+      }
+    } else {
+      localStorage.setItem("mdbook-theme", saved === "dark" ? "coal" : "light");
+    }
+  } catch (_) {}
+
+  var effective =
+    saved ||
+    (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light");
+  var mdbookClass = effective === "dark" ? "coal" : "light";
+  html.classList.remove("light", "rust", "coal", "navy", "ayu");
+  html.classList.add(mdbookClass);
+  html.setAttribute("data-theme", effective);
+})();
+</script>

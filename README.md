@@ -1,11 +1,12 @@
 # Slabs documentation
 
-Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework (`v0.7.2`), built with [`mdBook`](https://rust-lang.github.io/mdBook/) and hosted on GitHub Pages.
+Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework, version `v0.7.2`, built with [mdBook](https://rust-lang.github.io/mdBook/) and deployed to GitHub Pages.
 
-- Live website: [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/)
-- Agent endpoints: [`llms.txt`](https://sogamoso.github.io/slabs-docs/llms.txt) and [`llms-full.txt`](https://sogamoso.github.io/slabs-docs/llms-full.txt)
-- Framework repository: [`sogamoso/slabs`](https://github.com/sogamoso/slabs)
-- Reference apps (Campfire, Fizzy, Writebook): [`sogamoso/slabs-examples`](https://github.com/sogamoso/slabs-examples)
+- Documentation site lives at [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/).
+- Project homepage lives at [sogamoso.github.io/slabs-website](https://sogamoso.github.io/slabs-website/).
+- Agent exports live at [llms.txt](https://sogamoso.github.io/slabs-docs/llms.txt) and [llms-full.txt](https://sogamoso.github.io/slabs-docs/llms-full.txt).
+- Framework source lives at [sogamoso/slabs](https://github.com/sogamoso/slabs).
+- Example applications live at [sogamoso/slabs-examples](https://github.com/sogamoso/slabs-examples).
 
 ## Quickstart
 
@@ -17,41 +18,37 @@ mise install
 # Serve locally with live reload at http://localhost:3000
 mise exec -- mdbook serve --open
 
-# Build production static output + llms.txt + llms-full.txt + raw Markdown
+# Build production static output, agent exports, and versioned snapshots
 mise exec -- mdbook build
 sh scripts/build-llms.sh book
 ```
 
 ## Documentation layout
 
-All 16 Diataxis pages in `docs/` follow the [Diataxis](https://diataxis.fr/) layout:
+Pages in `docs/` are grouped into six topic sections:
 
-| Quadrant | Directory | Topics |
+| Section | Directory | Topics |
 | --- | --- | --- |
-| Tutorials | `docs/tutorials/` | Building your first Slabs app; live SSE updates with HTMX, Idiomorph, and online presence. |
-| How-to guides | `docs/how-to/` | Atomic transactions, Optimistic Offline Lock, auto-discovered job schedules, per-slab body limits, and streaming blobs; auth/CSRF/rate limits; offline `[sql]` schema and `?`/`.bind` validation, clean domain-only `schema.sql`, compile-time `sqlx::query!`, FTS5 escaping, and the SQLite `DbAdapter` boundary; five Slabs agent skills; incident tracking and performance; `slabs check` (`--changed`, `--slab`, `--explain`, `--verbose`, `possible-idor`, fail-on-zero-tests), `slabs manifest --diff`, and `slabs dev --ephemeral`; and production deployment with `slabs deploy init`, container-built Tailwind v4, Litestream, and automatic housekeeping. |
-| Reference | `docs/reference/` | All 16 workspace crates and `AppCtx`, CLI subcommands and environment variables, SQLite system tables, built-in routes, middleware stack, and error codes. |
-| Explanation | `docs/explanation/` | The Slabs principles, why Transaction Scripts work for parallel AI agents, SQLite WAL split pools, HTML over the wire, and Glossary. |
+| Getting Started | `docs/getting-started/` | First app tutorial, Slabs principles, directory structure and Transaction Scripts, development checks and CI, deployment and PWA. |
+| The Basics | `docs/basics/` | Server-rendered HTML with Maud, Tailwind v4, Basecoat, HTMX, Idiomorph, and Alpine; real-time SSE and WebSockets. |
+| Database | `docs/database/` | SQLite WAL split pools and `BEGIN IMMEDIATE`, raw SQL verification and migrations, atomic transactions, background jobs, and streaming blobs. |
+| Security | `docs/security/` | Argon2id sessions, magic links, Bearer tokens, Fetch Metadata CSRF checks, and rate limits. |
+| Operations and AI Agents | `docs/operations/` | Incident tracking, bug reports, `/_slabs/metrics`, and bundled agent skills. |
+| Reference | `docs/reference/` | Workspace crates and `AppCtx`, CLI commands and environment variables, system tables and built-in routes, and Glossary. |
 
-## Theme and branding
+## Versioned builds and theming
 
-The site uses two themes (Light and Dark, plus System default) styled strictly from the Rust Foundation Brand Guide (`#1E2650`, `#D34516`, `#28607F`, `#67737A`, `#61784D`) in `theme/custom.css`, paired with the carved-stencil `SLABS` wordmark and responsive monochrome Rust Orange favicon (`theme/favicon.svg`).
+`versions.json` defines the latest release and archived versions (`v0.7.2`, `v0.7.1`, `v0.7.0`, and `v0.6.0`). After `mdbook build`, `scripts/build-llms.sh` writes `book/versions.json`, builds versioned snapshots under `book/<version>/` from git tags with the current `theme/` overlaid, and generates `llms.txt`, `llms-full.txt`, and `raw/` Markdown copies.
 
-## Agent-friendly static exports
-
-After `mdbook build`, `scripts/build-llms.sh` writes plain-text files into the static GitHub Pages output:
-
-- `/llms.txt` lists every page with its raw Markdown URL.
-- `/llms-full.txt` concatenates the full documentation handbook for one-shot context loading.
-- `/raw/<section>/<slug>.md` contains the raw Markdown source for every page.
+The theme follows the Rust Foundation palette (`#1E2650`, `#D34516`, `#28607F`, `#67737A`, and `#61784D`) in `theme/custom.css`. An inline script in `theme/head.hbs` selects Light or Dark mode from `localStorage` or `prefers-color-scheme` before first paint, and `theme/theme-switcher.js` mounts the top-bar Homepage link, version selector, Light/Dark toggle, and outdated-version notice banner.
 
 ## Deployment
 
-Pushes to `main` run [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml), which builds the site with `mdBook` 0.5.4, runs `scripts/build-llms.sh`, and deploys `book/` via `actions/deploy-pages`.
+Pushes to `main` run [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml), which builds the site with `mdBook` 0.5.4, runs `sh scripts/build-llms.sh book`, and deploys `book/` via `actions/deploy-pages`.
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md) before editing docs. Run `mise exec -- mdbook build && sh scripts/build-llms.sh book` before opening a pull request.
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) before opening a pull request.
 
 ## License
 
