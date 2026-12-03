@@ -199,6 +199,37 @@ Every slab test boots an isolated in-memory SQLite database (`sqlite::memory:`) 
 mise exec -- cargo nextest run
 ```
 
+`slabs-test` provides session helpers and chainable response assertions so co-located tests stay concise:
+
+```rust
+let cookie = app.acting_as("usr_alice", "admin").await;
+app.get_with_cookie("/dashboard", &cookie)
+    .await
+    .assert_ok()
+    .assert_contains("Dashboard");
+
+let token = app.acting_as_bearer("usr_bob", "member", "read").await;
+app.get_with_bearer("/api/cards", &token)
+    .await
+    .assert_ok();
+```
+
+Available response assertions include `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_redirect`, `assert_contains`, and `assert_header`.
+
+## Keep development builds fast and small
+
+`slabs new app` configures `Cargo.toml` to keep full line numbers for your application code while stripping debug symbols from third-party dependencies:
+
+```toml
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+```
+
+This reduces linker time and disk usage when multiple agents compile in separate Git worktrees.
+
 ## Compile Tailwind CSS v4 with zero merge conflicts
 
 Tailwind CSS v4 scans `slabs/` via `@source "../slabs";` in `assets/input.css`. Projects created with `slabs new app` add `assets/styles/app.css` to `.gitignore` so parallel UI edits never conflict on generated CSS. Compile locally with `slabs css` (or continuously via `slabs dev`):

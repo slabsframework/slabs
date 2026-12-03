@@ -1,6 +1,6 @@
 # Slabs documentation
 
-Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQLite queries, explicit transactions, and server-rendered HTML. This site documents Slabs `v0.7.2` across six sections: Getting Started, The Basics, Database, Security, Operations and AI Agents, and Reference. For the project overview, visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/).
+Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQLite queries, explicit transactions, and server-rendered HTML. This site documents Slabs `v0.8.0` across six sections: Getting Started, The Basics, Database, Security, Operations and AI Agents, and Reference. For the project overview, visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/).
 
 ## Prerequisites
 
@@ -40,8 +40,9 @@ slabs dev
 
 ## Version and source
 
-This documentation covers Slabs `v0.7.2`. Use the version selector in the top bar to switch to archived releases such as `v0.7.1`, `v0.7.0`, or `v0.6.0`.
+This documentation covers Slabs `v0.8.0`. Use the version selector in the top bar to switch to archived releases such as `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
 
+- Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.
 - Framework source lives at [sogamoso/slabs](https://github.com/sogamoso/slabs).
 - Example applications live at [sogamoso/slabs-examples](https://github.com/sogamoso/slabs-examples).
 - Documentation source lives at [sogamoso/slabs-docs](https://github.com/sogamoso/slabs-docs).

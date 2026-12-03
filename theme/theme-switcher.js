@@ -1,8 +1,8 @@
 // Unified Light/Dark theme toggle, Homepage link, Version Picker, and outdated-version banner.
 (function () {
   var DEFAULT_VERSIONS = {
-    latest: "v0.7.2",
-    versions: ["v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
+    latest: "v0.8.0",
+    versions: ["v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
   };
   var HOMEPAGE_URL = "https://sogamoso.github.io/slabs-website/";
   var DOCS_SITE_PREFIX = "/slabs-docs";

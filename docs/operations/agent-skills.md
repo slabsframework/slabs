@@ -37,6 +37,25 @@ The [Slabs repository](https://github.com/sogamoso/slabs) ships five skills unde
 2. Add `CLAUDE.md` at your application root containing `@AGENTS.md`.
 3. Copy `skills/add-slab/`, `skills/add-migration/`, `skills/review-slab/`, `skills/deploy-app/`, and `skills/fix-incident/` from `sogamoso/slabs` into `.agents/skills/` and symlink `.claude/skills -> ../.agents/skills` (so Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot all discover the same files automatically).
 
+## Version-matched offline documentation
+
+`slabs-framework` bundles the complete Markdown documentation matching the exact crate version pinned in your `Cargo.lock`. Instead of relying on memorized signatures or web searches, agents can read the installed guides offline from any Slabs project directory:
+
+```bash
+# Print the directory containing the bundled Markdown docs for your Cargo.lock version
+slabs docs path
+
+# List all bundled topics and relative paths
+slabs docs list
+
+# Read the index or a specific guide directly
+slabs docs read
+slabs docs read authentication
+slabs docs read database/sqlite-wal
+```
+
+`slabs docs` uses `cargo metadata` so it works identically on macOS, Linux, and Windows across crates.io packages, Git dependencies, and local path checkouts.
+
 ## Keep skills focused as your app grows
 
 Add a new skill only for a repeatable, multi-step procedure with clear verification commands (such as adding a billing webhook or rotating keys). Keep each `SKILL.md` short, concrete, and scoped to one task. Move one-line rules that apply to every edit back into `AGENTS.md`.

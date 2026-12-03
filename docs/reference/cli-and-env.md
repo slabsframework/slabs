@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.7.2`.
+This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.8.0`.
 
 ## CLI global options
 
@@ -20,7 +20,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 
 | Command | Flags | Action |
 | --- | --- | --- |
-| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`#[cfg(test)]` `test_app()`, `.with_schedules(collect_schedules())` in `src/lib.rs`, starter and PWA slabs, `.gitignore` ignoring compiled `assets/styles/app.css`, `cargo-chef` + Tailwind CSS `v4.1.4` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.agents/skills/` + `.claude/skills` symlink, `CLAUDE.md`, and least-privilege CI). |
+| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`#[cfg(test)]` `test_app()`, `.with_schedules(collect_schedules())` in `src/lib.rs`, `[profile.dev.package."*"] debug = false`, starter and PWA slabs, `.gitignore` ignoring compiled `assets/styles/app.css`, `cargo-chef` + Tailwind CSS `v4.1.4` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.agents/skills/` + `.claude/skills` symlink, `CLAUDE.md`, and least-privilege CI). |
 | `slabs new slab <feature> <name>` | `--method <verb>` (default `post`), `--path <route>` (default `/api/<feature>/<name>`) | Validate identifiers and route syntax, then create `slabs/<feature>/<name>.rs` with a starter guard and co-located test without editing any existing file. |
 | `slabs new bug-report` | None | Scaffold `slabs/support/report_bug.rs` with a zero-JS HTML/HTMX multipart form (up to 3 image, video, or file attachments stored via `ctx.storage.put_scoped("bug_report", ...)`), server-side `user_id`, sanitized `Referer` path, `User-Agent`, `ctx.incidents` recording, and co-located tests. |
 | `slabs new job <name>` | None | Create `jobs/<name>.rs` without editing any existing file. Export optional `pub fn schedule() -> ScheduleDef` to auto-register a recurring schedule via `collect_schedules()`. |
@@ -30,6 +30,9 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs manifest` | `--json`, `--write <path>`, `--diff <snapshot_or_git_ref>` | Emit a deterministic route, auth guard, SQL table, job, and test contract summary for `--app-dir`. `--write <path>` saves a snapshot file. `--diff <snapshot_or_git_ref>` compares against a snapshot or git ref and flags removed routes and `[SECURITY]` auth guard downgrades. |
 | `slabs doctor` | None | Check the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, and the `[security]` static scan summary. |
 | `slabs deploy init` | `--target <kamal\|fly\|vps>`, `--app <name>`, `--force` | Generate single-writer SQLite and Litestream deployment templates (`config/deploy.yml` for Kamal 2 with `boot.limit: 1` and `kamal-proxy` buffering, `fly.toml` for Fly.io with `strategy = "immediate"`, or `deploy/Caddyfile` plus a hardened `systemd` unit for a bare Linux VPS). |
+| `slabs docs path` | None | Print the path to the offline Markdown documentation directory bundled inside the `slabs-framework` version pinned in `Cargo.lock`. |
+| `slabs docs list` | None | List all bundled offline Markdown documentation topics for the installed `slabs-framework` version. |
+| `slabs docs read [topic]` | None | Print `INDEX.md` (when `topic` is omitted) or the matching bundled Markdown guide (by exact path, filename stem, or unique substring) to stdout. |
 | `slabs list` | None | Print all compile-time discovered slabs and background jobs in `--app-dir`. |
 | `slabs css` | `--watch` | Compile `assets/input.css` to `assets/styles/app.css` with the standalone `tailwindcss` v4 binary (minified one-shot by default, or continuous with `--watch`). |
 | `slabs dev` | `--package <name>` / `-p`, `--bind <addr>`, `--ephemeral` | Compile Tailwind CSS, run `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent). With `--ephemeral`, boots a throwaway SQLite database seeded from `seeds.sql` on `127.0.0.1:0`, prints `SLABS_EPHEMERAL_URL`, and cleans up temporary files on exit. |
@@ -64,6 +67,7 @@ The local verification commands operate directly on the repository without exter
 | `PORT` | Unset | Fallback port honored when `SLABS_BIND` is unset (used by Render, Railway, and local multi-app runs). |
 | `DATABASE_URL` | `sqlite://{app_name}.db?mode=rwc` | SQLite connection URL. `sqlite::memory:` uses a shared in-memory connection. `postgres://` and `postgresql://` URLs fail closed in `Db::connect` with `400 Bad Request` in `v0.7.0`. |
 | `SLABS_SECRET_KEY` | Ephemeral random 32-byte key in dev/test; required in staging/prod | Signing key for cookies, magic links, tokens, and HMAC digests. In `staging` and `production`, boot fails if unset, shorter than 32 bytes, or equal to the legacy dev sentinel. |
+| `SLABS_PREVIOUS_SECRET_KEYS` | Unset | Optional comma-separated previous signing keys accepted during HMAC verification (`verify_with_domain`, `verify_token`, flash cookies, and CSRF tokens) for zero-downtime key rotation. Each entry must be at least 32 bytes in `staging` and `production`. |
 | `SLABS_STORAGE_DIR` | `./storage/{app_name}` | Local filesystem root for `StorageBackend::Local`. |
 | `SLABS_ASSETS_DIR` | `./assets` (or `./examples/{app_name}/assets`) | Directory scanned at boot by `Assets::from_dir`. |
 | `SLABS_JOB_POLL_MS` | `500` | Background job worker poll interval in milliseconds (minimum `50`). |

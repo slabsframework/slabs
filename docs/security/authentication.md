@@ -194,6 +194,17 @@ Ok(meta.into_safe_stream_response(body, true))
 
 When you need signing or verification without a database handle (such as in unit tests), construct a stateless handle with `Auth::for_signing(secret_key, cookie_secure)`.
 
+## Rotate `SLABS_SECRET_KEY` without logging users out
+
+Replacing `SLABS_SECRET_KEY` immediately invalidates every active signed token, CSRF token, and flash cookie signed with the old key. To rotate keys without disruption:
+
+1. Generate a new random key of at least 32 bytes (`openssl rand -hex 32`).
+2. Set `SLABS_SECRET_KEY` to the new key and set `SLABS_PREVIOUS_SECRET_KEYS` to the old key (comma-separated if you keep more than one).
+3. Deploy the change. Slabs signs all new tokens and cookies with `SLABS_SECRET_KEY` and verifies incoming signatures against `SLABS_SECRET_KEY` first, then each entry in `SLABS_PREVIOUS_SECRET_KEYS`.
+4. After your token and cookie lifetimes expire, remove the old key from `SLABS_PREVIOUS_SECRET_KEYS` and redeploy.
+
+In `staging` and `production`, `AppConfig::validate()` rejects any `SLABS_PREVIOUS_SECRET_KEYS` entry shorter than 32 bytes or equal to the development sentinel.
+
 ## Show one-shot flash banners across redirects
 
 Use `Flash`, `htmx::flash_redirect`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in SQLite.
