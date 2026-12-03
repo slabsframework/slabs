@@ -1,27 +1,35 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.7.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.9.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+
+## Rustdoc API reference
+
+Browse the full type signatures, traits, modules, and compiled doctests on [docs.rs/slabs-framework](https://docs.rs/slabs-framework/latest/slabs/). To open API documentation locally matching your exact `Cargo.lock`, run:
+
+```bash
+cargo doc --open
+```
 
 ## Workspace crates
 
-| Crate | Responsibility |
-| --- | --- |
-| `slabs-framework` (imported as `slabs`) | Top-level facade re-exporting all sub-crates, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::with_schedules`, `SlabsApp::serve`, and `init_tracing()`. |
-| `slabs-build` | Build-script scanner (`slabs_build::discover()`) that scans `slabs/<feature>/*.rs` and `jobs/*.rs` and writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()`, `collect_jobs()`, and `collect_schedules()` for jobs exporting `pub fn schedule() -> ScheduleDef`). |
-| `slabs-core` | Prefixed ULIDs (`id::new`), URL slugs (`slug::slugify`), fractional list positions (`position::between`), SHA-256 digests (`fingerprint`), multi-field validator (`Validate`), `#[non_exhaustive]` `SlabError` and `SlabResult`, `AppEnv`, fail-closed `AppConfig::validate()`, and OpenAPI types (`AppManifest`, `AppManifest::to_openapi_3_1`, `RouteMeta`, `JobMeta`). |
-| `slabs-db` | Database facade (`Db`), SQLite WAL adapter (`SqliteAdapter`), `#[non_exhaustive]` `DbAdapter` (`Db::adapter`, `Db::engine`), `DbEngine`, 12-table SQLite system schema (`SYSTEM_SCHEMA_SQL`, including `slabs_incidents`), `Incidents` store, `Db::validate_sql`, `Db::explain_query_plan`, `QueryBuilder`, `fts5_query`, cursor pagination (`Pagination`, `CursorPage`), transactional audit logging (`AuditLog`, `AuditEntry`), `execute_sql_file`, `dump_schema_sql` (domain-only DDL), and `dump_full_schema_sql` (full DDL including `slabs_*` system tables). |
-| `slabs-auth` | Async Argon2id password hashing (`hash_password`, `verify_password`, `verify_password_constant_time`), `__Host-slabs_session` and `slabs_session` cookies, email/purpose-bound 6-character magic links with lockout, SHA-256 `slb_` Bearer access tokens, expiring signed tokens (`sign_token`, `verify_token`), `Auth::for_signing`, and secret-redacting `Debug`. |
-| `slabs-http` | Axum 0.8 router builder (`build_router`), `AppCtx` (including `run_housekeeping_once`, `spawn_housekeeping_with_shutdown`, and `HousekeepingReport`), `SlabDef` (with `input_schema`, `output_schema`, `skip_csrf`, and per-route `max_body_bytes`), `JobDef`, `ScheduleDef`, `JobRegistry`, `RateLimiter`, `client_ip`, Fetch Metadata and Origin CSRF middleware, `/health/live`, `/health/ready`, `/_slabs/metrics`, the four Bearer-protected `/_slabs/incidents*` endpoints, dev-only `/_slabs/manifest`, `/_slabs/openapi.json`, and `/_slabs/mail`, vendored UI assets, and Tower middleware stack. |
-| `slabs-html` | Maud `html!` macro re-export, `document(...)` HTML5 shell with PWA metadata and service-worker registration, safe `render_markdown`, safe `json_script`, `htmx` helpers (with relative-path guard on `htmx::redirect` and `htmx::flash_redirect`), `redirect_external`, signed flash cookies (`Flash`, `FlashKind`, `flash_banner`), `escape`, and HMAC CSRF helpers (`csrf_token`, `verify_csrf`). |
-| `slabs-assets` | Content-hashed in-memory static asset store (`/assets/{hash}/{*path}`) with `stylesheet_urls()` and `behavior_urls()`. |
-| `slabs-jobs` | SQLite-backed durable job queue (`Jobs`) with `enqueue_in_tx`, `enqueue_with_options_in_tx`, atomic `claim_next`, exponential backoff, dead-lettering, and `purge_completed`. |
-| `slabs-mail` | Transactional mailer (`Mailer`, `Email`, `SentEmail`) with Resend HTTP API, SMTP (`lettre`), and SQLite `OutboxOnly` transports. |
-| `slabs-storage` | Local disk storage (`StorageBackend::Local`), path-style AWS SigV4 S3 backend (`StorageBackend::S3`) backed by `slabs_blobs`, streaming blob I/O (`put_stream`, `put_scoped_stream`, `get_stream`, `get_scoped_stream`), hardened `BlobMeta::into_safe_response` and `BlobMeta::into_safe_stream_response`, and optional image resizing (`features = ["images"]`, `Storage::put_resized_image`). |
-| `slabs-cache` | SQLite TTL key-value cache (`Cache`) supporting string and JSON entries (`set`, `get`, `set_json`, `get_json`, `delete`, `purge_expired`). |
-| `slabs-realtime` | In-process `tokio::sync::broadcast` topic hub (`Realtime`) with `sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, online presence (`track_presence`, `list_presence`, `PresenceGuard`, `PresenceEntry`), and `validate_ws_origin`. |
-| `slabs-webhooks` | Outbound HMAC-SHA256 signed webhooks (`Webhooks`) with `register`, `dispatch_in_tx`, `deliver_http` (with SSRF-safe DNS resolver blocking non-global IPv4/IPv6 addresses at connect time), and inbound verification (`verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`, `purge_expired_idempotency_keys`). |
-| `slabs-test` | Isolated parallel test runner (`TestApp::boot`) with in-memory SQLite, temporary storage directory, cookie helpers (handling both `slabs_session` and `__Host-slabs_session`), `drain_jobs`, `run_job_now`, and `sent_emails`. |
-| `slabs-cli` | Command-line tool (`slabs`) for app/slab/bug-report/job/timestamped-migration creation, `slabs doctor`, `slabs deploy init --target <kamal\|fly\|vps>`, `slabs incidents`, `slabs check` (with automatic offline `[sql]` schema and `?`/`.bind(...)` count checks, `possible-idor`, compact output with `--verbose` / `-v`, strict `--changed` / `--slab` test gates with `--no-tests=fail`, `--explain`, and `--strict-explain`), `slabs manifest --diff`, `slabs dev --ephemeral`, `slabs fmt`, Tailwind builds, SQLite database tasks, and route listing. |
+| Crate | API docs | Responsibility |
+| --- | --- | --- |
+| `slabs-framework` (imported as `slabs`) | [docs.rs](https://docs.rs/slabs-framework/latest/slabs/) | Top-level facade re-exporting all sub-crates, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::with_schedules`, `SlabsApp::serve`, and `init_tracing()`. |
+| `slabs-build` | [docs.rs](https://docs.rs/slabs-build/latest/slabs_build/) | Build-script scanner (`slabs_build::discover()`) that scans `slabs/<feature>/*.rs` and `jobs/*.rs` and writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()`, `collect_jobs()`, and `collect_schedules()` for jobs exporting `pub fn schedule() -> ScheduleDef`). |
+| `slabs-core` | [docs.rs](https://docs.rs/slabs-core/latest/slabs_core/) | Prefixed ULIDs (`id::new`), URL slugs (`slug::slugify`), fractional list positions (`position::between`), SHA-256 digests (`fingerprint`), multi-field validator (`Validate`), `#[non_exhaustive]` `SlabError` and `SlabResult`, `AppEnv`, typed `AppConfig::with_*` builders, fail-closed `AppConfig::validate()`, unknown `SLABS_*` detection, and OpenAPI types (`AppManifest`, `AppManifest::to_openapi_3_1`, `RouteMeta`, `JobMeta`). |
+| `slabs-db` | [docs.rs](https://docs.rs/slabs-db/latest/slabs_db/) | Database facade (`Db`), SQLite WAL adapter (`SqliteAdapter`), `#[non_exhaustive]` `DbAdapter` (`Db::adapter`, `Db::engine`), `DbEngine`, 12-table SQLite system schema (`SYSTEM_SCHEMA_SQL`, including `slabs_incidents`), `Incidents` store, `Db::validate_sql`, `Db::explain_query_plan`, `QueryBuilder`, `fts5_query`, cursor pagination (`Pagination`, `CursorPage`), transactional audit logging (`AuditLog`, `AuditEntry`), `execute_sql_file`, `dump_schema_sql` (domain-only DDL), and `dump_full_schema_sql` (full DDL including `slabs_*` system tables). |
+| `slabs-auth` | [docs.rs](https://docs.rs/slabs-auth/latest/slabs_auth/) | Async Argon2id password hashing (`hash_password`, `verify_password`, `verify_password_constant_time`), `__Host-slabs_session` and `slabs_session` cookies, email/purpose-bound 6-character magic links with lockout, SHA-256 `slb_` Bearer access tokens, expiring signed tokens (`sign_token`, `verify_token`), key rotation (`SLABS_PREVIOUS_SECRET_KEYS`), `Auth::for_signing`, and secret-redacting `Debug`. |
+| `slabs-http` | [docs.rs](https://docs.rs/slabs-http/latest/slabs_http/) | Axum 0.8 router builder (`build_router`), `AppCtx` (including `run_housekeeping_once`, `spawn_housekeeping_with_shutdown`, and `HousekeepingReport`), `SlabDef` (with `public`, `input_schema`, `output_schema`, `skip_csrf`, and per-route `max_body_bytes`), `JobDef`, `ScheduleDef`, `JobRegistry`, `RateLimiter`, `client_ip`, Fetch Metadata and Origin CSRF middleware, `/health/live`, `/health/ready`, `/_slabs/metrics`, the four Bearer-protected `/_slabs/incidents*` endpoints, dev-only `/_slabs/manifest`, `/_slabs/openapi.json`, and `/_slabs/mail`, vendored UI assets, and Tower middleware stack. |
+| `slabs-html` | [docs.rs](https://docs.rs/slabs-html/latest/slabs_html/) | Maud `html!` macro re-export, `document(...)` HTML5 shell with PWA metadata and service-worker registration, safe `render_markdown`, safe `json_script`, `htmx` helpers (with relative-path guard on `htmx::redirect` and `htmx::flash_redirect`), `redirect_external`, signed flash cookies (`Flash`, `FlashKind`, `flash_banner`), `escape`, and HMAC CSRF helpers (`csrf_token`, `verify_csrf`). |
+| `slabs-assets` | [docs.rs](https://docs.rs/slabs-assets/latest/slabs_assets/) | Content-hashed in-memory static asset store (`/assets/{hash}/{*path}`) with `stylesheet_urls()` and `behavior_urls()`. |
+| `slabs-jobs` | [docs.rs](https://docs.rs/slabs-jobs/latest/slabs_jobs/) | SQLite-backed durable job queue (`Jobs`) with `enqueue_in_tx`, `enqueue_with_options_in_tx`, atomic `claim_next`, exponential backoff, dead-lettering, and `purge_completed`. |
+| `slabs-mail` | [docs.rs](https://docs.rs/slabs-mail/latest/slabs_mail/) | Transactional mailer (`Mailer`, `Email`, `SentEmail`) with Resend HTTP API, SMTP (`lettre`), and SQLite `OutboxOnly` transports. |
+| `slabs-storage` | [docs.rs](https://docs.rs/slabs-storage/latest/slabs_storage/) | Local disk storage (`StorageBackend::Local`), path-style AWS SigV4 S3 backend (`StorageBackend::S3`) backed by `slabs_blobs`, streaming blob I/O (`put_stream`, `put_scoped_stream`, `get_stream`, `get_scoped_stream`), hardened `BlobMeta::into_safe_response` and `BlobMeta::into_safe_stream_response`, and optional image resizing (`features = ["images"]`, `Storage::put_resized_image`). |
+| `slabs-cache` | [docs.rs](https://docs.rs/slabs-cache/latest/slabs_cache/) | SQLite TTL key-value cache (`Cache`) supporting string and JSON entries (`set`, `get`, `set_json`, `get_json`, `delete`, `purge_expired`). |
+| `slabs-realtime` | [docs.rs](https://docs.rs/slabs-realtime/latest/slabs_realtime/) | In-process `tokio::sync::broadcast` topic hub (`Realtime`) with `sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, online presence (`track_presence`, `list_presence`, `PresenceGuard`, `PresenceEntry`), and `validate_ws_origin`. |
+| `slabs-webhooks` | [docs.rs](https://docs.rs/slabs-webhooks/latest/slabs_webhooks/) | Outbound HMAC-SHA256 signed webhooks (`Webhooks`) with `register`, `dispatch_in_tx`, `deliver_http` (with SSRF-safe DNS resolver blocking non-global IPv4/IPv6 addresses at connect time), and inbound verification (`verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`, `purge_expired_idempotency_keys`). |
+| `slabs-test` | [docs.rs](https://docs.rs/slabs-test/latest/slabs_test/) | Isolated parallel test runner (`TestApp::boot`) with in-memory SQLite, temporary storage directory, `acting_as` / `acting_as_bearer`, chainable `TestResponse::assert_*` helpers, `drain_jobs`, `run_job_now`, and `sent_emails`. |
+| `slabs-cli` | [crates.io](https://crates.io/crates/slabs-cli) | Command-line tool (`slabs`) for app/slab/bug-report/job/timestamped-migration creation, `slabs docs`, `slabs doctor`, `slabs deploy init --target <kamal\|fly\|vps>`, `slabs incidents`, `slabs check` (with `missing-auth-guard`, `possible-idor`, automatic offline `[sql]` schema and `?`/`.bind(...)` count checks, `--explain`, and `--strict-explain`), `slabs manifest --diff --fail-on-auth-downgrade`, `slabs dev --ephemeral`, `slabs fmt`, Tailwind builds, SQLite database tasks, and route listing. |
 
 ## `AppCtx` fields
 
@@ -84,7 +92,7 @@ Enable image decoding and thumbnail resizing by turning on the `images` feature 
 
 ```toml
 [dependencies]
-slabs = { package = "slabs-framework", version = "0.7", features = ["images"] }
+slabs = { package = "slabs-framework", version = "0.9", features = ["images"] }
 ```
 
 With `images` enabled, `ctx.storage.put_resized_image(filename, data, max_width, max_height)` decodes uploaded bytes on a blocking worker thread, scales the image to fit within `max_width` by `max_height` while keeping aspect ratio, re-encodes as PNG, normalizes the filename extension to `.png`, and saves it through `Storage::put`.
@@ -98,7 +106,7 @@ With `images` enabled, `ctx.storage.put_resized_image(filename, data, max_width,
 - `SlabDef::put(path, handler)`
 - `SlabDef::patch(path, handler)`
 - `SlabDef::delete(path, handler)`
-- Builder methods: `.name("feature.action")`, `.feature("feature")`, `.summary("...")`, `.input_schema(serde_json::Value)`, `.output_schema(serde_json::Value)`, `.skip_csrf()`, `.max_body_bytes(usize)`
+- Builder methods: `.name("feature.action")`, `.feature("feature")`, `.summary("...")`, `.public()`, `.input_schema(serde_json::Value)`, `.output_schema(serde_json::Value)`, `.skip_csrf()`, `.max_body_bytes(usize)`
 
 `.max_body_bytes(limit)` overrides `SLABS_MAX_BODY_BYTES` for that individual slab by layering both Axum's `DefaultBodyLimit` and Tower's `RequestBodyLimitLayer` with `limit`, allowing upload slabs to accept larger payloads (or stricter JSON endpoints to enforce tighter caps) without changing the global default.
 

@@ -8,6 +8,7 @@
   var HOMEPAGE_URL = "https://sogamoso.github.io/slabs-website/";
   var DOCS_REPO_URL = "https://github.com/sogamoso/slabs-docs";
   var CRATE_URL = "https://crates.io/crates/slabs-framework";
+  var API_DOCS_BASE_URL = "https://docs.rs/slabs-framework";
   var MDBOOK_VERSION = "v0.5.4";
   var DOCS_SITE_PREFIX = "/slabs-docs";
 
@@ -113,10 +114,26 @@
     return "docs/" + clean;
   }
 
+  function resolveApiDocsUrl(loc, latest) {
+    var ver = loc.currentVersion || latest || DEFAULT_VERSIONS.latest;
+    if (!ver || ver === "main") {
+      return API_DOCS_BASE_URL + "/latest/slabs/";
+    }
+    return API_DOCS_BASE_URL + "/" + ver.replace(/^v/, "") + "/slabs/";
+  }
+
+  function updateApiDocsLink(loc, latest) {
+    var apiLink = document.getElementById("slabs-api-docs-link");
+    if (apiLink) {
+      apiLink.href = resolveApiDocsUrl(loc, latest);
+    }
+  }
+
   function updateGithubSourceLink(loc, latest) {
-    var gitBtn =
+    var gitEl =
       document.getElementById("git-repository-button") ||
       document.querySelector('.right-buttons a[href*="github.com/sogamoso/slabs-docs"]');
+    var gitBtn = gitEl ? gitEl.closest("a") || gitEl : null;
     if (!gitBtn) return;
 
     var tag = loc.currentVersion || latest || DEFAULT_VERSIONS.latest;
@@ -221,6 +238,7 @@
     };
 
     updateGithubSourceLink(loc, latest);
+    updateApiDocsLink(loc, latest);
     renderOutdatedBanner(loc, latest);
   }
 
@@ -366,6 +384,7 @@
 
       var items = [
         { text: "Crates.io", href: CRATE_URL },
+        { id: "slabs-api-docs-link", text: "API Docs", href: resolveApiDocsUrl(loc, DEFAULT_VERSIONS.latest) },
         { text: "View this page's llms.txt", href: pageLlmsHref },
         { text: "View llms-full.txt", href: fullLlmsHref },
         { text: "Download PDF version", href: pdfHref },
@@ -373,6 +392,7 @@
 
       items.forEach(function (item) {
         var a = document.createElement("a");
+        if (item.id) a.id = item.id;
         a.href = item.href;
         a.textContent = item.text;
         a.target = "_blank";
