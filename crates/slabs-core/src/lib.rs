@@ -37,6 +37,7 @@
 //! - `SLABS_BIND`: bind address. Defaults to `"127.0.0.1:3000"`.
 //! - `DATABASE_URL`: database connection string. Defaults to `"sqlite://{app_name}.db?mode=rwc"`.
 //! - `SLABS_SECRET_KEY`: signing key for cookies, tokens, and HMAC digests. Generates an ephemeral 32-byte key in dev/test; required (>= 32 bytes) in staging/production.
+//! - `SLABS_PREVIOUS_SECRET_KEYS`: optional comma-separated previous signing keys accepted during verification for zero-downtime key rotation (each >= 32 bytes in staging/production).
 //! - `SLABS_STORAGE_DIR`: local blob directory. Defaults to `"./storage/{app_name}"`.
 //! - `SLABS_ASSETS_DIR`: static assets directory. Defaults to `"./assets"` when present, otherwise `"./examples/{app_name}/assets"`.
 //! - `SLABS_JOB_POLL_MS`: background worker poll interval in milliseconds. Defaults to `500`.
@@ -589,6 +590,9 @@ pub struct AppConfig {
     /// Secret key for signing cookies, tokens, and HMAC digests (`SLABS_SECRET_KEY`).
     #[serde(default, skip_serializing)]
     pub secret_key: String,
+    /// Optional previous secret keys accepted during verification for zero-downtime key rotation (`SLABS_PREVIOUS_SECRET_KEYS`, comma-separated).
+    #[serde(default, skip_serializing)]
+    pub previous_secret_keys: Vec<String>,
     /// Directory where uploaded blobs and local storage files are written (`SLABS_STORAGE_DIR`).
     pub storage_dir: PathBuf,
     /// Directory containing static assets such as CSS and JS files (`SLABS_ASSETS_DIR`).
@@ -642,12 +646,18 @@ impl fmt::Debug for AppConfig {
             self.incident_webhook_url.as_ref().map(|_| "[CONFIGURED]");
         let redacted_incident_webhook_secret =
             self.incident_webhook_secret.as_ref().map(|_| "[REDACTED]");
+        let redacted_previous_keys = if self.previous_secret_keys.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[REDACTED ({})]", self.previous_secret_keys.len())
+        };
         f.debug_struct("AppConfig")
             .field("env", &self.env)
             .field("app_name", &self.app_name)
             .field("bind_addr", &self.bind_addr)
             .field("database_url", &redacted_db_url)
             .field("secret_key", &"[REDACTED]")
+            .field("previous_secret_keys", &redacted_previous_keys)
             .field("storage_dir", &self.storage_dir)
             .field("assets_dir", &self.assets_dir)
             .field("job_poll_interval_ms", &self.job_poll_interval_ms)
@@ -705,6 +715,17 @@ impl AppConfig {
             _ => String::new(),
         };
 
+        let previous_secret_keys = std::env::var("SLABS_PREVIOUS_SECRET_KEYS").map_or_else(
+            |_| Vec::new(),
+            |raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            },
+        );
+
         let cors_origins = std::env::var("SLABS_CORS_ORIGINS").map_or_else(
             |_| Vec::new(),
             |raw| {
@@ -751,6 +772,7 @@ impl AppConfig {
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| format!("sqlite://{app_name}.db?mode=rwc")),
             secret_key,
+            previous_secret_keys,
             storage_dir: std::env::var("SLABS_STORAGE_DIR").map_or_else(
                 |_| PathBuf::from(format!("./storage/{app_name}")),
                 PathBuf::from,
@@ -830,6 +852,7 @@ impl AppConfig {
             bind_addr: "127.0.0.1:0".into(),
             database_url: "sqlite::memory:".into(),
             secret_key: "test-only-slabs-secret-key-at-least-32-bytes-long!".into(),
+            previous_secret_keys: Vec::new(),
             storage_dir,
             assets_dir,
             job_poll_interval_ms: 50,
@@ -855,8 +878,8 @@ impl AppConfig {
 
     /// Validates configuration invariants, failing closed in staging and production environments.
     ///
-    /// Rejects missing, short (`< 32` bytes), or sentinel `SLABS_SECRET_KEY` values when
-    /// `self.env.is_prod_like()` is `true`.
+    /// Rejects missing, short (`< 32` bytes), or sentinel `SLABS_SECRET_KEY` values (as well as
+    /// short or sentinel entries in `SLABS_PREVIOUS_SECRET_KEYS`) when `self.env.is_prod_like()` is `true`.
     pub fn validate(&self) -> SlabResult<()> {
         if self.env.is_prod_like() {
             let trimmed = self.secret_key.trim();
@@ -865,6 +888,15 @@ impl AppConfig {
                     "invalid SLABS_SECRET_KEY for {} environment: set SLABS_SECRET_KEY to a unique secret of at least 32 bytes",
                     self.env.as_str()
                 )));
+            }
+            for prev in &self.previous_secret_keys {
+                let prev_trimmed = prev.trim();
+                if prev_trimmed.len() < 32 || prev_trimmed == Self::DEV_SECRET_FALLBACK_SENTINEL {
+                    return Err(SlabError::internal(format!(
+                        "invalid SLABS_PREVIOUS_SECRET_KEYS entry for {} environment: each previous key must be a unique secret of at least 32 bytes",
+                        self.env.as_str()
+                    )));
+                }
             }
         }
         Ok(())
@@ -1179,6 +1211,7 @@ mod tests {
         assert_eq!(config.incident_stale_days, 30);
 
         config.secret_key = "super-secret-signing-key-value-32-bytes!".into();
+        config.previous_secret_keys = vec!["old-super-secret-signing-key-value-32-bytes!".into()];
         config.metrics_token = Some("metrics-bearer-secret".into());
         config.database_url = "postgres://app_user:db_super_secret@db.internal:5432/slabs".into();
         config.incident_webhook_url =
@@ -1187,6 +1220,7 @@ mod tests {
 
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("super-secret-signing-key-value-32-bytes!"));
+        assert!(!rendered.contains("old-super-secret-signing-key-value-32-bytes!"));
         assert!(!rendered.contains("metrics-bearer-secret"));
         assert!(!rendered.contains("db_super_secret"));
         assert!(!rendered.contains("topsecret123"));
@@ -1198,12 +1232,29 @@ mod tests {
         assert!(rendered.contains("incident_stale_days: 30"));
         assert!(rendered.contains("job_retention_days: 7"));
         assert!(rendered.contains("secret_key: \"[REDACTED]\""));
+        assert!(rendered.contains("previous_secret_keys: \"[REDACTED (1)]\""));
 
         let serialized = serde_json::to_value(&config).unwrap();
         assert!(serialized.get("secret_key").is_none());
+        assert!(serialized.get("previous_secret_keys").is_none());
         assert!(serialized.get("metrics_token").is_none());
         assert!(serialized.get("incident_webhook_url").is_none());
         assert!(serialized.get("incident_webhook_secret").is_none());
+    }
+
+    #[test]
+    fn app_config_validates_previous_secret_keys_in_prod() {
+        let mut cfg = AppConfig::for_test("demo", PathBuf::from("./tmp"));
+        cfg.env = AppEnv::Production;
+        cfg.secret_key = "a".repeat(32);
+        cfg.previous_secret_keys = vec!["too-short".into()];
+        assert!(cfg.validate().is_err());
+
+        cfg.previous_secret_keys = vec![AppConfig::DEV_SECRET_FALLBACK_SENTINEL.into()];
+        assert!(cfg.validate().is_err());
+
+        cfg.previous_secret_keys = vec!["b".repeat(32), "c".repeat(48)];
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

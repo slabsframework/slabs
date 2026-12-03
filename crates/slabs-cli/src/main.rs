@@ -176,6 +176,11 @@ enum Commands {
         #[command(subcommand)]
         action: IncidentsAction,
     },
+    /// Read offline version-matched framework Markdown documentation bundled in `slabs-framework`
+    Docs {
+        #[command(subcommand)]
+        action: DocsAction,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +354,19 @@ enum IncidentsAction {
         /// Output raw JSON for AI agents and scripts
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DocsAction {
+    /// Print the directory containing offline Markdown docs for the `slabs-framework` version in `Cargo.lock`
+    Path,
+    /// List all bundled Markdown documentation topics for the installed `slabs-framework` version
+    List,
+    /// Print `INDEX.md` (when `topic` is omitted) or the matching bundled Markdown guide to stdout
+    Read {
+        /// Optional topic name, stem, or relative path (for example `authentication` or `database/sqlite-wal`)
+        topic: Option<String>,
     },
 }
 
@@ -670,6 +688,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             IncidentsAction::Perf { url, token, json } => {
                 run_incidents_perf(&url, token.as_deref(), json).await?;
+            }
+        },
+        Commands::Docs { action } => match action {
+            DocsAction::Path => {
+                let docs_dir = resolve_bundled_docs_dir(&cli.app_dir)?;
+                println!("{}", docs_dir.display());
+            }
+            DocsAction::List => {
+                let docs_dir = resolve_bundled_docs_dir(&cli.app_dir)?;
+                for (rel, title) in list_bundled_doc_topics(&docs_dir)? {
+                    println!("{rel}\t{title}");
+                }
+            }
+            DocsAction::Read { topic } => {
+                let docs_dir = resolve_bundled_docs_dir(&cli.app_dir)?;
+                let target = find_bundled_doc_file(&docs_dir, topic.as_deref())?;
+                let content = fs::read_to_string(&target)?;
+                print!("{content}");
             }
         },
     }
@@ -1503,11 +1539,18 @@ fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>
     fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
     fs::create_dir_all(dir.join(".claude"))?;
 
+    let dep_ver = env!("CARGO_PKG_VERSION");
     let cargo_toml = format!(
         r#"[package]
 name = "{name}"
 version = "0.1.0"
 edition = "2021"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [dependencies]
 axum = {{ version = "0.8", features = ["ws", "multipart"] }}
@@ -1515,13 +1558,13 @@ axum-extra = {{ version = "0.10", features = ["cookie"] }}
 maud = {{ version = "0.27", features = ["axum"] }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
-slabs-framework = "0.5"
+slabs-framework = "{dep_ver}"
 sqlx = {{ version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "migrate", "chrono", "json", "macros"] }}
 tokio = {{ version = "1", features = ["full"] }}
 tracing = "0.1"
 
 [build-dependencies]
-slabs-build = "0.5"
+slabs-build = "{dep_ver}"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -1987,6 +2030,7 @@ jobs:
 - One use case is one self-contained slab in `slabs/<feature>/<action>.rs` (auto-discovered at compile time).
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
+- Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
 - Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`), with `.claude/skills` linked to `.agents/skills` for Claude Code.
 - Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs` before finishing changes.
 "
@@ -4503,6 +4547,34 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "SLABS_ENV / SLABS_SECRET_KEY",
                 &format!("SLABS_ENV={slabs_env} requires SLABS_SECRET_KEY (>= 32 random bytes)"),
             ),
+        }
+        if let Ok(raw_prev) = std::env::var("SLABS_PREVIOUS_SECRET_KEYS") {
+            let prev_keys: Vec<&str> = raw_prev
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let invalid = prev_keys
+                .iter()
+                .any(|k| k.len() < 32 || k.contains(dev_sentinel));
+            if invalid {
+                record(
+                    "FAIL",
+                    "SLABS_PREVIOUS_SECRET_KEYS",
+                    &format!(
+                        "SLABS_ENV={slabs_env} requires every SLABS_PREVIOUS_SECRET_KEYS entry to be a non-default secret of at least 32 bytes"
+                    ),
+                );
+            } else if !prev_keys.is_empty() {
+                record(
+                    "PASS",
+                    "SLABS_PREVIOUS_SECRET_KEYS",
+                    &format!(
+                        "{} previous secret key(s) configured for rotation (>= 32 bytes each)",
+                        prev_keys.len()
+                    ),
+                );
+            }
         }
     } else {
         record(
@@ -7809,6 +7881,172 @@ fn format_perf_table(payload: &Value) -> String {
 }
 
 // ============================================================================
+// Offline version-matched documentation (`slabs docs path|list|read`)
+// ============================================================================
+
+fn resolve_bundled_docs_dir(app_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let manifest = app_dir.join("Cargo.toml");
+    if manifest.is_file() {
+        let output = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1"])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .output()?;
+        if output.status.success() {
+            let meta: Value = serde_json::from_slice(&output.stdout)?;
+            if let Some(packages) = meta.get("packages").and_then(Value::as_array) {
+                for pkg in packages {
+                    if pkg.get("name").and_then(Value::as_str) == Some("slabs-framework") {
+                        if let Some(mp) = pkg.get("manifest_path").and_then(Value::as_str) {
+                            let crate_dir =
+                                Path::new(mp).parent().unwrap_or_else(|| Path::new("."));
+                            let docs_dir = crate_dir.join("docs");
+                            if docs_dir.is_dir() {
+                                return Ok(docs_dir);
+                            }
+                            let version = pkg
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            return Err(format!(
+                                "installed `slabs-framework` v{version} at {} does not bundle offline docs (upgrade to >= 0.8.0)",
+                                crate_dir.display()
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let workspace_fallback = app_dir.join("crates/slabs/docs");
+    if workspace_fallback.is_dir() {
+        return Ok(workspace_fallback);
+    }
+
+    Err(format!(
+        "could not locate `slabs-framework` offline docs from {} (run inside a Slabs app directory with `slabs-framework >= 0.8.0`)",
+        app_dir.display()
+    )
+    .into())
+}
+
+fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_markdown_files(root, &path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn list_bundled_doc_topics(
+    docs_dir: &Path,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut rels = Vec::new();
+    collect_markdown_files(docs_dir, docs_dir, &mut rels)?;
+    rels.sort();
+    let mut topics = Vec::with_capacity(rels.len());
+    for rel in rels {
+        let full = docs_dir.join(&rel);
+        let content = fs::read_to_string(&full)?;
+        let title = content
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('#')
+            .trim()
+            .to_string();
+        topics.push((rel, title));
+    }
+    Ok(topics)
+}
+
+fn find_bundled_doc_file(
+    docs_dir: &Path,
+    topic: Option<&str>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let Some(raw_topic) = topic.map(str::trim).filter(|s| !s.is_empty()) else {
+        let index = docs_dir.join("INDEX.md");
+        if index.is_file() {
+            return Ok(index);
+        }
+        return Err(format!("missing INDEX.md in {}", docs_dir.display()).into());
+    };
+
+    if raw_topic.contains("..") {
+        return Err("topic must not contain `..`".into());
+    }
+
+    let query = raw_topic.trim_start_matches('/').to_ascii_lowercase();
+    let query_no_ext = query.strip_suffix(".md").unwrap_or(&query);
+
+    let topics = list_bundled_doc_topics(docs_dir)?;
+
+    // 1. Exact relative path match (with or without `.md`)
+    for (rel, _) in &topics {
+        let rel_lower = rel.to_ascii_lowercase();
+        let rel_no_ext = rel_lower.strip_suffix(".md").unwrap_or(&rel_lower);
+        if rel_lower == query || rel_no_ext == query_no_ext {
+            return Ok(docs_dir.join(rel));
+        }
+    }
+
+    // 2. Exact filename stem match (e.g. `authentication` -> `security/authentication.md`)
+    let stem_matches: Vec<&String> = topics
+        .iter()
+        .filter_map(|(rel, _)| {
+            let stem = Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            (stem == query_no_ext).then_some(rel)
+        })
+        .collect();
+    if stem_matches.len() == 1 {
+        return Ok(docs_dir.join(stem_matches[0]));
+    }
+
+    // 3. Unique substring match on relative path
+    let sub_matches: Vec<&String> = topics
+        .iter()
+        .filter_map(|(rel, _)| {
+            rel.to_ascii_lowercase()
+                .contains(query_no_ext)
+                .then_some(rel)
+        })
+        .collect();
+    if sub_matches.len() == 1 {
+        return Ok(docs_dir.join(sub_matches[0]));
+    }
+
+    if sub_matches.len() > 1 {
+        let choices = sub_matches
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("ambiguous docs topic `{raw_topic}`; matches: {choices}").into());
+    }
+
+    let available = topics
+        .iter()
+        .map(|(rel, _)| rel.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!("unknown docs topic `{raw_topic}`; available: {available}").into())
+}
+
+// ============================================================================
 // Bundled agent skills for `slabs new app`
 // ============================================================================
 
@@ -7821,9 +8059,9 @@ description: End-to-end procedure for creating a new self-contained HTTP Transac
 
 Follow every step in order. Do not create `models/`, `controllers/`, `repositories/`, `services/`, or a central `routes.rs`, and do not edit `src/lib.rs` to wire up routes, jobs, or schedules. See `PRINCIPLES.md` for the design rules behind this layout.
 
-## 1. Inspect the schema
+## 1. Inspect the schema and version-matched docs
 
-Read domain-only `schema.sql` in the application directory before writing any SQL. Confirm exact table names, column types, foreign keys, and indexes. (Framework `slabs_*` system tables are managed automatically.)
+Read domain-only `schema.sql` in the application directory before writing any SQL. Confirm exact table names, column types, foreign keys, and indexes. (Framework `slabs_*` system tables are managed automatically.) If you need exact framework signatures for your `Cargo.lock` version, run `slabs docs read <topic>` (or `slabs docs list`).
 
 ## 2. Create the slab file
 
@@ -7858,7 +8096,7 @@ Structure the file from top to bottom:
 
 ## 4. Add a co-located test
 
-Add `#[cfg(test)] mod tests` at the bottom of the same slab file using `crate::test_app().await` with at least one `#[test]` or `#[tokio::test]`. Assert status codes, database state or JSON/HTML output, and at least one unauthorized or invalid-input case. `slabs check --slab` and `slabs check --changed` fail on zero tests when a targeted slab has no co-located test.
+Add `#[cfg(test)] mod tests` at the bottom of the same slab file using `crate::test_app().await` with at least one `#[test]` or `#[tokio::test]`. Use `app.acting_as(user_id, role).await` or `app.acting_as_bearer(...)` plus chainable assertions (`assert_ok()`, `assert_created()`, `assert_unauthorized()`, `assert_contains(...)`, `assert_redirect(...)`) to verify status codes, database state or JSON/HTML output, and at least one unauthorized or invalid-input case. `slabs check --slab` and `slabs check --changed` fail on zero tests when a targeted slab has no co-located test.
 
 ## 5. Verify before finishing
 
@@ -8017,6 +8255,7 @@ Confirm all required production environment variables are set in your target sec
 
 - `SLABS_ENV=production` (enables fail-closed boot checks)
 - `SLABS_SECRET_KEY` (at least 32 random bytes, for example `openssl rand -hex 32`; Slabs refuses to boot in `staging` or `production` with a short or default key)
+- `SLABS_PREVIOUS_SECRET_KEYS` (optional comma-separated previous signing keys accepted during verification for zero-downtime key rotation; each key must be at least 32 bytes in `staging` or `production`)
 - `SLABS_COOKIE_SECURE=true` (requires HTTPS for session and flash cookies)
 - `SLABS_TRUST_PROXY=true` (only when running behind a trusted reverse proxy such as `kamal-proxy`, Fly Proxy, Railway, Render, or Caddy)
 - `SLABS_METRICS_TOKEN` (protects `/_slabs/metrics` and `/_slabs/incidents` for post-deploy verification and incident triage)
@@ -8783,9 +9022,11 @@ ENV SLABS_ENV=development
         );
 
         let cargo_toml = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
+        let expected_ver = env!("CARGO_PKG_VERSION");
         assert!(cargo_toml.contains("unsafe_code = \"forbid\""));
-        assert!(cargo_toml.contains("slabs-framework = \"0.5\""));
-        assert!(cargo_toml.contains("slabs-build = \"0.5\""));
+        assert!(cargo_toml.contains("[profile.dev.package.\"*\"]\ndebug = false"));
+        assert!(cargo_toml.contains(&format!("slabs-framework = \"{expected_ver}\"")));
+        assert!(cargo_toml.contains(&format!("slabs-build = \"{expected_ver}\"")));
         assert!(!cargo_toml.contains("git = "));
 
         let bug_slab = fs::read_to_string(app_dir.join("slabs/support/report_bug.rs")).unwrap();
@@ -10458,5 +10699,58 @@ async fn handle(ctx: AppCtx) {
                 }
             } if url == "sqlite://live.db"
         ));
+    }
+
+    #[test]
+    fn docs_cli_flags_and_bundled_docs_resolution_work() {
+        let path_cmd = Cli::try_parse_from(["slabs", "docs", "path"]).unwrap();
+        assert!(matches!(
+            path_cmd.command,
+            Commands::Docs {
+                action: DocsAction::Path
+            }
+        ));
+
+        let list_cmd = Cli::try_parse_from(["slabs", "docs", "list"]).unwrap();
+        assert!(matches!(
+            list_cmd.command,
+            Commands::Docs {
+                action: DocsAction::List
+            }
+        ));
+
+        let read_cmd = Cli::try_parse_from(["slabs", "docs", "read", "authentication"]).unwrap();
+        assert!(matches!(
+            read_cmd.command,
+            Commands::Docs {
+                action: DocsAction::Read {
+                    topic: Some(ref t)
+                }
+            } if t == "authentication"
+        ));
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let docs_dir = resolve_bundled_docs_dir(repo_root).expect("bundled docs dir");
+        assert!(docs_dir.join("INDEX.md").is_file());
+
+        let topics = list_bundled_doc_topics(&docs_dir).expect("list topics");
+        assert!(topics.len() >= 18);
+
+        assert_eq!(
+            find_bundled_doc_file(&docs_dir, None).unwrap(),
+            docs_dir.join("INDEX.md")
+        );
+        assert_eq!(
+            find_bundled_doc_file(&docs_dir, Some("authentication")).unwrap(),
+            docs_dir.join("security/authentication.md")
+        );
+        assert_eq!(
+            find_bundled_doc_file(&docs_dir, Some("database/sqlite-wal")).unwrap(),
+            docs_dir.join("database/sqlite-wal.md")
+        );
+        assert!(find_bundled_doc_file(&docs_dir, Some("../Cargo.toml")).is_err());
     }
 }

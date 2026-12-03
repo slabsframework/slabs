@@ -212,6 +212,7 @@ impl fmt::Debug for AccessTokenIssued {
 pub struct Auth {
     db: Option<Db>,
     secret_key: String,
+    previous_secret_keys: Vec<String>,
     cookie_secure: bool,
     password_permits: Arc<Semaphore>,
     magic_link_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
@@ -222,6 +223,10 @@ impl fmt::Debug for Auth {
         f.debug_struct("Auth")
             .field("db", &self.db)
             .field("secret_key", &"<redacted>")
+            .field(
+                "previous_secret_keys_count",
+                &self.previous_secret_keys.len(),
+            )
             .field("cookie_secure", &self.cookie_secure)
             .finish_non_exhaustive()
     }
@@ -239,6 +244,7 @@ impl Auth {
         Self {
             db: Some(db),
             secret_key: secret_key.into(),
+            previous_secret_keys: Vec::new(),
             cookie_secure,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
@@ -251,10 +257,25 @@ impl Auth {
         Self {
             db: None,
             secret_key: secret_key.into(),
+            previous_secret_keys: Vec::new(),
             cookie_secure,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attach previous secret keys accepted during signature verification for zero-downtime key rotation.
+    ///
+    /// New signatures always use the primary `secret_key`; verification checks the primary key
+    /// first and then each non-empty previous key in order.
+    #[must_use]
+    pub fn with_previous_secret_keys(mut self, keys: Vec<String>) -> Self {
+        self.previous_secret_keys = keys
+            .into_iter()
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .collect();
+        self
     }
 
     /// Return whether cookies emitted by this [`Auth`] instance should set the `Secure` attribute.
@@ -399,18 +420,25 @@ impl Auth {
     }
 
     /// Verify a domain-separated hex-encoded HMAC-SHA256 signature in constant time.
+    ///
+    /// Checks the active `secret_key` first, then any configured previous keys from
+    /// [`Auth::with_previous_secret_keys`] (`SLABS_PREVIOUS_SECRET_KEYS`) for zero-downtime rotation.
     pub fn verify_with_domain(&self, domain: &str, payload: &str, signature_hex: &str) -> bool {
         let Ok(sig_bytes) = hex::decode(signature_hex) else {
             return false;
         };
-        let Ok(mut mac) = HmacSha256::new_from_slice(self.secret_key.as_bytes()) else {
-            return false;
-        };
-        mac.update(b"slabs:v1:");
-        mac.update(domain.as_bytes());
-        mac.update(b"\0");
-        mac.update(payload.as_bytes());
-        mac.verify_slice(&sig_bytes).is_ok()
+        std::iter::once(self.secret_key.as_str())
+            .chain(self.previous_secret_keys.iter().map(String::as_str))
+            .any(|key| {
+                let Ok(mut mac) = HmacSha256::new_from_slice(key.as_bytes()) else {
+                    return false;
+                };
+                mac.update(b"slabs:v1:");
+                mac.update(domain.as_bytes());
+                mac.update(b"\0");
+                mac.update(payload.as_bytes());
+                mac.verify_slice(&sig_bytes).is_ok()
+            })
     }
 
     /// Compute a hex-encoded HMAC-SHA256 signature for `payload` under the `"raw"` domain.
@@ -1519,5 +1547,37 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn previous_secret_keys_verify_rotated_tokens_and_cookies() {
+        let old_key = "old-secret-key-at-least-thirty-two-bytes-1111";
+        let new_key = "new-secret-key-at-least-thirty-two-bytes-2222";
+        let old_auth = Auth::for_signing(old_key, false);
+
+        let old_sig = old_auth.sign_with_domain("flash:v1", "payload");
+        let old_token = old_auth
+            .sign_token("invite", &"usr_1", StdDuration::from_secs(300))
+            .unwrap();
+
+        let rotated =
+            Auth::for_signing(new_key, false).with_previous_secret_keys(vec![old_key.to_string()]);
+        assert!(rotated.verify_with_domain("flash:v1", "payload", &old_sig));
+        assert_eq!(
+            rotated
+                .verify_token::<String>("invite", &old_token)
+                .unwrap(),
+            "usr_1"
+        );
+
+        // New signatures use the new primary key, not the previous key.
+        let new_sig = rotated.sign_with_domain("flash:v1", "payload");
+        assert_ne!(new_sig, old_sig);
+        assert!(!old_auth.verify_with_domain("flash:v1", "payload", &new_sig));
+        assert!(rotated.verify_with_domain("flash:v1", "payload", &new_sig));
+
+        // Unknown keys still fail verification.
+        let unrelated = Auth::for_signing("unrelated-secret-key-at-least-32-bytes!", false);
+        assert!(!unrelated.verify_with_domain("flash:v1", "payload", &old_sig));
     }
 }

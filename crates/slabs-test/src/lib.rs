@@ -276,6 +276,34 @@ impl TestApp {
         self.request(req).await
     }
 
+    /// Create a test session for `user_id` with `role` and return the formatted `Cookie` header value.
+    ///
+    /// Pass the returned cookie string directly to [`TestApp::get_with_cookie`],
+    /// [`TestApp::post_json_with_cookie`], or [`TestApp::post_form_with_cookie`].
+    pub async fn acting_as(&self, user_id: &str, role: &str) -> String {
+        let (_session, cookie) = self
+            .ctx
+            .auth
+            .create_session(user_id, role, 7)
+            .await
+            .expect("failed to create test session");
+        format!("{}={}", cookie.name(), cookie.value())
+    }
+
+    /// Issue a test Bearer personal access token for `user_id` with `role` and `permission` (`"read"` or `"write"`).
+    ///
+    /// Pass the returned raw token directly to [`TestApp::get_with_bearer`] or
+    /// [`TestApp::post_json_with_bearer`].
+    pub async fn acting_as_bearer(&self, user_id: &str, role: &str, permission: &str) -> String {
+        let issued = self
+            .ctx
+            .auth
+            .issue_access_token(user_id, role, "test", permission)
+            .await
+            .expect("failed to issue test bearer token");
+        issued.token
+    }
+
     /// Run all ready queued background jobs and return the number completed.
     pub async fn drain_jobs(&self) -> usize {
         self.jobs
@@ -352,5 +380,147 @@ impl TestResponse {
             }
         }
         None
+    }
+
+    /// Assert that the response status equals `expected`, returning `&self` for chaining.
+    pub fn assert_status(&self, expected: StatusCode) -> &Self {
+        assert_eq!(
+            self.status,
+            expected,
+            "expected HTTP status {expected}, got {}\nbody: {}",
+            self.status,
+            self.text()
+        );
+        self
+    }
+
+    /// Assert `200 OK`, returning `&self` for chaining.
+    pub fn assert_ok(&self) -> &Self {
+        self.assert_status(StatusCode::OK)
+    }
+
+    /// Assert `201 Created`, returning `&self` for chaining.
+    pub fn assert_created(&self) -> &Self {
+        self.assert_status(StatusCode::CREATED)
+    }
+
+    /// Assert `204 No Content`, returning `&self` for chaining.
+    pub fn assert_no_content(&self) -> &Self {
+        self.assert_status(StatusCode::NO_CONTENT)
+    }
+
+    /// Assert `401 Unauthorized`, returning `&self` for chaining.
+    pub fn assert_unauthorized(&self) -> &Self {
+        self.assert_status(StatusCode::UNAUTHORIZED)
+    }
+
+    /// Assert `403 Forbidden`, returning `&self` for chaining.
+    pub fn assert_forbidden(&self) -> &Self {
+        self.assert_status(StatusCode::FORBIDDEN)
+    }
+
+    /// Assert `404 Not Found`, returning `&self` for chaining.
+    pub fn assert_not_found(&self) -> &Self {
+        self.assert_status(StatusCode::NOT_FOUND)
+    }
+
+    /// Assert `422 Unprocessable Entity`, returning `&self` for chaining.
+    pub fn assert_unprocessable(&self) -> &Self {
+        self.assert_status(StatusCode::UNPROCESSABLE_ENTITY)
+    }
+
+    /// Assert that the response redirects (3xx `Location` or HTMX `HX-Redirect`) to `expected_location`.
+    pub fn assert_redirect(&self, expected_location: &str) -> &Self {
+        let actual = self
+            .headers
+            .get(header::LOCATION)
+            .or_else(|| self.headers.get("hx-redirect"))
+            .and_then(|v| v.to_str().ok());
+        assert!(
+            self.status.is_redirection() || self.headers.contains_key("hx-redirect"),
+            "expected redirect status or HX-Redirect header, got status {}\nbody: {}",
+            self.status,
+            self.text()
+        );
+        assert_eq!(
+            actual,
+            Some(expected_location),
+            "expected redirect target {expected_location:?}, got {actual:?}"
+        );
+        self
+    }
+
+    /// Assert that the UTF-8 response body contains `needle`, returning `&self` for chaining.
+    pub fn assert_contains(&self, needle: &str) -> &Self {
+        let body = self.text();
+        assert!(
+            body.contains(needle),
+            "expected response body (status {}) to contain {needle:?}\nbody: {body}",
+            self.status
+        );
+        self
+    }
+
+    /// Assert that header `name` equals `expected`, returning `&self` for chaining.
+    pub fn assert_header(&self, name: &str, expected: &str) -> &Self {
+        let actual = self.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(
+            actual,
+            Some(expected),
+            "expected header {name:?} = {expected:?}, got {actual:?}"
+        );
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::State, http::HeaderMap};
+    use axum_extra::extract::CookieJar;
+    use slabs_core::SlabResult;
+
+    fn empty_migrator() -> Migrator {
+        Migrator {
+            migrations: std::borrow::Cow::Borrowed(&[]),
+            ignore_missing: true,
+            locking: true,
+            no_tx: false,
+        }
+    }
+
+    async fn whoami(
+        State(ctx): State<AppCtx>,
+        jar: CookieJar,
+        headers: HeaderMap,
+    ) -> SlabResult<String> {
+        let principal = ctx.auth.require_auth(&jar, &headers).await?;
+        Ok(format!("{}:{}", principal.user_id, principal.role))
+    }
+
+    #[tokio::test]
+    async fn acting_as_and_response_assertions_work_end_to_end() {
+        let migrator = empty_migrator();
+        let app = TestApp::boot(
+            "test-helpers",
+            &migrator,
+            vec![SlabDef::get("/whoami", whoami).name("auth.whoami")],
+            vec![],
+        )
+        .await;
+
+        app.get("/whoami").await.assert_unauthorized();
+
+        let cookie = app.acting_as("usr_alice", "admin").await;
+        app.get_with_cookie("/whoami", &cookie)
+            .await
+            .assert_ok()
+            .assert_contains("usr_alice:admin");
+
+        let token = app.acting_as_bearer("usr_bob", "member", "read").await;
+        app.get_with_bearer("/whoami", &token)
+            .await
+            .assert_ok()
+            .assert_contains("usr_bob:member");
     }
 }

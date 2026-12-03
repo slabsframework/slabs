@@ -24,6 +24,10 @@ slabs-mail.workspace = true
 sqlx.workspace = true
 tower.workspace = true
 
+[dev-dependencies]
+axum-extra.workspace = true
+tokio.workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

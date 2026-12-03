@@ -4,6 +4,7 @@
 
 A batteries-included Rust web framework built for parallel AI agents and humans. Every HTTP endpoint is a self-contained Transaction Script with raw SQL, explicit transactions, and compile-time discovery, so multiple contributors can ship features in parallel with zero merge conflicts.
 
+- **Homepage:** [sogamoso.github.io/slabs-website](https://sogamoso.github.io/slabs-website/)
 - **Architecture and principles:** [`PRINCIPLES.md`](PRINCIPLES.md)
 - **Live documentation site:** [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/) ([`sogamoso/slabs-docs`](https://github.com/sogamoso/slabs-docs))
 - **Full-stack example apps (Campfire, Fizzy, Writebook):** [`sogamoso/slabs-examples`](https://github.com/sogamoso/slabs-examples)
@@ -160,6 +161,7 @@ Run the CLI from this workspace with `mise exec -- cargo run -p slabs-cli -- [--
 | `slabs db dump-schema` | Regenerate `schema.sql` deterministically from an ephemeral in-memory SQLite migration pass (zero live DB required). |
 | `slabs db seed` | Apply an idempotent SQL seed script (`seeds.sql`) to SQLite. |
 | `slabs db prepare` | Generate offline `.sqlx/` metadata for compile-time checked `sqlx::query!`. |
+| `slabs docs <path\|list\|read [topic]>` | Locate, list, or read offline version-matched Markdown documentation bundled inside the `slabs-framework` version pinned in `Cargo.lock`. |
 | `slabs list` | Print all discovered slabs and jobs in an app directory. |
 
 ## Reference applications

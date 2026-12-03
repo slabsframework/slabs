@@ -531,7 +531,8 @@ impl AppCtx {
     /// Initialize database connections and all framework subsystems from `config`.
     pub async fn connect(config: AppConfig) -> SlabResult<Self> {
         let db = Db::connect(&config.database_url).await?;
-        let auth = Auth::new(db.clone(), config.secret_key.clone(), config.cookie_secure);
+        let auth = Auth::new(db.clone(), config.secret_key.clone(), config.cookie_secure)
+            .with_previous_secret_keys(config.previous_secret_keys.clone());
         let jobs = Jobs::new(db.clone());
         let mail_from = resolve_mail_from(
             std::env::var("SLABS_MAIL_FROM").ok().as_deref(),

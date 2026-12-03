@@ -1,0 +1,128 @@
+# Verify raw SQL offline, at compile time, and with SQLite
+
+Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. `slabs check` validates every static SQL query and its `?` placeholder vs chained `.bind(...)` count offline against your schema automatically. When you also want compile-time Rust type inference on columns, generate offline `.sqlx/` metadata with `slabs db prepare`.
+
+## Automatic offline SQL validation in `slabs check`
+
+Whenever an application has a `migrations/` directory or `schema.sql`, `slabs check` runs an automatic `[sql]` verification stage before Clippy and tests (in both full runs and targeted `--changed` or `--slab` runs):
+
+```bash
+slabs check
+slabs check --changed
+slabs check --slab rooms/create_room
+```
+
+The `[sql]` checker boots an ephemeral in-memory SQLite database, loads the 12 framework system tables plus `migrations/` (or `schema.sql`), extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query from `slabs/` and `jobs/` (outside `#[cfg(test)]`), prepares each statement with `Db::validate_sql` without executing it, and compares the query's `?` placeholder count against its chained `.bind(...)` calls.
+
+- Misspelled tables, missing columns, invalid SQL syntax, mismatched `VALUES` counts, and definite `?` vs `.bind(...)` count mismatches fail CI immediately without requiring `sqlx::query!` macros or `.sqlx/` cache files.
+- If a query intentionally references a virtual table created only at runtime or binds parameters through a custom helper, add an explicit opt-out comment on the same line or the line directly above it:
+
+```rust
+// slabs:allow-sql: virtual table created at runtime during import
+let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM runtime_import_stage WHERE batch_id = ?")
+    .bind(&batch_id)
+    .fetch_all(ctx.db.reader())
+    .await?;
+```
+
+Pair `[sql]` validation with `slabs check --explain` (or `--strict-explain`) to run SQLite `EXPLAIN QUERY PLAN` on static read queries (`SELECT` and `WITH`) and catch unintended full-table `SCAN`s before merge.
+
+## Keep `schema.sql` domain-only with `slabs db dump-schema`
+
+Generate new migrations with UTC timestamps so parallel agents never collide on sequential numbers:
+
+```bash
+slabs new migration add_card_labels
+# Creates migrations/<YYYYMMDDHHMMSS>_add_card_labels.sql (bumps +1s on collision)
+```
+
+`slabs db migrate` automatically refreshes `schema.sql` after applying local migrations (pass `--no-dump` or set `SLABS_ENV=production` to skip). You can also run `slabs db dump-schema` standalone with no database file: when `--database-url` is omitted, it migrates an ephemeral `sqlite::memory:` database from `migrations/` and writes deterministic domain-only DDL via `Db::dump_schema_sql()` (stripping SQLite FTS5 internal shadow tables and summarizing `slabs_*` system tables in a 2-line footer). `slabs check` verifies `schema.sql` against `migrations/` on every run and fails with `[SCHEMA]` if it has drifted. Call `Db::dump_full_schema_sql()` in Rust when you need the full DDL including `slabs_*` system tables.
+
+## Enable compile-time SQL checks with `slabs db prepare`
+
+If you want `rustc` to verify SQL column types and bind types at compile time, opt individual queries into `sqlx::query!` or `sqlx::query_as!`.
+
+### 1. Enable the `macros` feature on `sqlx`
+
+In your app's `Cargo.toml`, add `"macros"` to the `sqlx` feature list:
+
+```toml
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "sqlite",
+    "migrate",
+    "chrono",
+    "json",
+    "macros",
+] }
+```
+
+### 2. Write checked queries in your slab
+
+Use `sqlx::query!` or `sqlx::query_as!` against `ctx.db.reader()` or `&mut *tx`:
+
+```rust
+let row = sqlx::query!(
+    "SELECT id, title FROM doc_pages WHERE section = ? AND slug = ?",
+    section,
+    slug,
+)
+.fetch_optional(ctx.db.reader())
+.await?;
+```
+
+### 3. Generate offline `.sqlx/` metadata
+
+Run `slabs db prepare`. When `DATABASE_URL` is omitted, `slabs db prepare` creates a temporary SQLite file, runs `Db::init_system_tables()` and your `migrations/` directory, executes `cargo sqlx prepare`, and deletes the temporary file:
+
+```bash
+slabs db prepare
+```
+
+To target a specific package or an existing SQLite database file:
+
+```bash
+slabs --app-dir examples/fizzy db prepare --package fizzy
+DATABASE_URL="sqlite://app.db?mode=rwc" slabs db prepare
+```
+
+Commit the generated `.sqlx/` directory to git. During CI builds (`SQLX_OFFLINE=true`), `rustc` verifies every `sqlx::query!` call against `.sqlx/` without a database connection.
+
+## Escape FTS5 search queries safely
+
+On SQLite FTS5 tables, never pass raw user input directly to `MATCH ?`. Characters like unmatched quotes, `AND`, `NOT`, or column prefixes (`title:foo`) cause SQLite syntax errors. Pass input through `slabs::db::fts5_query`:
+
+```rust
+if let Some(expr) = slabs::db::fts5_query(user_input) {
+    let rows: Vec<SearchRow> = sqlx::query_as(
+        "SELECT p.slug, p.title
+         FROM doc_pages_fts fts
+         JOIN doc_pages p ON p.slug = fts.slug
+         WHERE doc_pages_fts MATCH ?
+         ORDER BY bm25(doc_pages_fts)
+         LIMIT 20",
+    )
+    .bind(&expr)
+    .fetch_all(ctx.db.reader())
+    .await?;
+}
+```
+
+`fts5_query` strips double quotes and ASCII control characters, splits on whitespace, caps tokens at 64 characters (up to 16 tokens), wraps each token as `"token"*`, and joins them with `AND`. Blank input returns `None`.
+
+## Understand the SQLite `DbAdapter` boundary
+
+Slabs `v0.7.0` is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
+
+```rust
+use slabs::db::{Db, DbAdapter, DbEngine};
+
+let db = Db::connect("sqlite://app.db?mode=rwc").await?;
+assert_eq!(db.engine(), DbEngine::Sqlite);
+assert!(matches!(db.adapter(), DbAdapter::Sqlite(_)));
+```
+
+- `Db::adapter()` exposes the active `DbAdapter` variant (`DbAdapter::Sqlite(SqliteAdapter)`), and `Db::engine()` returns `DbEngine::Sqlite`.
+- `Db::connect` checks `DbEngine::detect(database_url)` first and fails closed with `SlabError::BadRequest` (`400 Bad Request`) when given a `postgres://` or `postgresql://` URL, preventing SQLite from creating a stray local file named `postgres:`.
+- Full PostgreSQL adapter support is deferred to a future release. Keeping SQLite behind the `#[non_exhaustive]` `DbAdapter` boundary allows additional database engines to plug into `Db` later without breaking application callers.
