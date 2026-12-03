@@ -14,9 +14,14 @@
 //!   multipart bug-report slab (`slabs/<feature>/<name>.rs`) without editing any shared file.
 //! - `slabs new job <name>`: create `jobs/<name>.rs` without editing any shared file.
 //! - `slabs fmt [--check]`: format the crate and every `.rs` file in `slabs/` and `jobs/`.
-//! - `slabs check [--workspace] [--no-docs]`: run the full 6-step CI suite (formatting, static
-//!   `[security]` scan, Clippy with `-D warnings`, Rustdoc with `-D warnings`, doctests, and
-//!   `cargo nextest` or `cargo test`).
+//! - `slabs check [--workspace] [--no-docs] [--changed [--base <ref>]] [--slab <feature>/<action>] [--explain] [--strict-explain]`:
+//!   run the full 6-step CI suite (formatting, static `[security]` scan, optional `SQLite`
+//!   `EXPLAIN QUERY PLAN` check, Clippy with `-D warnings`, Rustdoc with `-D warnings`, doctests,
+//!   and `cargo nextest` or `cargo test`), or run sub-second selective verification on a single
+//!   slab or git-modified slabs.
+//! - `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]`: deterministically
+//!   parse discovered slabs and jobs into a route, auth, table, and job contract table or JSON
+//!   snapshot, and diff against a saved snapshot or git ref with `[SECURITY]` auth-weakening flags.
 //! - `slabs doctor`: check the local Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`,
 //!   `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and run the static security scan summary.
 //! - `slabs deploy init --target <kamal|fly|vps> [--db <sqlite|postgres>]`: generate zero-downtime
@@ -32,8 +37,9 @@
 //! - `slabs list`: print all auto-discovered slabs and background jobs in the app directory.
 //! - `slabs css [--watch]`: compile `assets/input.css` into `assets/styles/app.css` via the
 //!   standalone `tailwindcss` binary.
-//! - `slabs dev [--package <name>] [--bind <addr>]`: compile Tailwind CSS, start `tailwindcss
-//!   --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent).
+//! - `slabs dev [--package <name>] [--bind <addr>] [--ephemeral]`: compile Tailwind CSS, start
+//!   `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent),
+//!   or boot an isolated ephemeral seeded preview sandbox with `--ephemeral`.
 //! - `slabs incidents list [--url <base_url>] [--token <token>] [--status active|open|reopened|resolved|all] [--limit 50] [--json]`:
 //!   query `GET /_slabs/incidents` and print active, open, reopened, resolved, or all incidents.
 //! - `slabs incidents show <id> [--url <base_url>] [--token <token>] [--json]`:
@@ -57,6 +63,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use slabs_db::{Db, DbEngine, PgDb};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,6 +110,33 @@ enum Commands {
         /// Skip `cargo doc` and `cargo test --doc` steps
         #[arg(long)]
         no_docs: bool,
+        /// Only check slabs modified in git working tree (or since `--base`), falling back to full suite if shared files changed
+        #[arg(long)]
+        changed: bool,
+        /// Optional git ref to diff against when using `--changed` (for example `origin/main` or `HEAD~1`)
+        #[arg(long)]
+        base: Option<String>,
+        /// Check and test a single slab (`<feature>/<action>`, for example `rooms/send_message`)
+        #[arg(long)]
+        slab: Option<String>,
+        /// Run `SQLite` `EXPLAIN QUERY PLAN` on static read queries in `slabs/` and `jobs/`
+        #[arg(long)]
+        explain: bool,
+        /// Fail `slabs check` on unannotated full-table `SCAN`s (implies `--explain`)
+        #[arg(long)]
+        strict_explain: bool,
+    },
+    /// Generate or diff a deterministic route, auth, table, and job contract manifest
+    Manifest {
+        /// Output deterministic JSON instead of an aligned architectural table
+        #[arg(long)]
+        json: bool,
+        /// Write a deterministic sorted JSON snapshot to `<path>`
+        #[arg(long)]
+        write: Option<PathBuf>,
+        /// Diff the current manifest against a JSON snapshot file or a git ref (for example `HEAD` or `origin/main`)
+        #[arg(long)]
+        diff: Option<String>,
     },
     /// Diagnose local toolchain, security posture, schema, and production environment settings
     Doctor,
@@ -127,6 +161,9 @@ enum Commands {
         /// Bind address override (sets `SLABS_BIND`)
         #[arg(long)]
         bind: Option<String>,
+        /// Boot an isolated, migrated, seeded ephemeral preview sandbox and clean it up on exit
+        #[arg(long)]
+        ephemeral: bool,
     },
     /// Inspect production incidents and per-route performance metrics
     Incidents {
@@ -512,8 +549,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Fmt { check } => {
             run_fmt(&cli.app_dir, check).await?;
         }
-        Commands::Check { workspace, no_docs } => {
-            run_check(&cli.app_dir, workspace, no_docs).await?;
+        Commands::Check {
+            workspace,
+            no_docs,
+            changed,
+            base,
+            slab,
+            explain,
+            strict_explain,
+        } => {
+            if slab.is_some() && (changed || base.is_some()) {
+                return Err("cannot combine `--slab` with `--changed` or `--base`".into());
+            }
+            let target = if let Some(spec) = slab {
+                CheckTarget::Slab(spec)
+            } else if changed || base.is_some() {
+                CheckTarget::Changed { base }
+            } else {
+                CheckTarget::Full
+            };
+            let explain_mode = if strict_explain {
+                ExplainMode::Strict
+            } else if explain {
+                ExplainMode::Warn
+            } else {
+                ExplainMode::Off
+            };
+            let opts = CheckOptions {
+                workspace,
+                no_docs,
+                target,
+                explain: explain_mode,
+            };
+            run_check(&cli.app_dir, &opts).await?;
+        }
+        Commands::Manifest { json, write, diff } => {
+            run_manifest(&cli.app_dir, json, write.as_deref(), diff.as_deref())?;
         }
         Commands::Doctor => {
             run_doctor(&cli.app_dir).await?;
@@ -544,8 +615,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Css { watch } => {
             run_tailwind(&cli.app_dir, watch).await?;
         }
-        Commands::Dev { package, bind } => {
-            run_dev(&cli.app_dir, package, bind).await?;
+        Commands::Dev {
+            package,
+            bind,
+            ephemeral,
+        } => {
+            if ephemeral {
+                run_dev_ephemeral(&cli.app_dir, package, bind).await?;
+            } else {
+                run_dev(&cli.app_dir, package, bind).await?;
+            }
         }
         Commands::Incidents { action } => match action {
             IncidentsAction::List {
@@ -1316,13 +1395,13 @@ axum-extra = {{ version = "0.10", features = ["cookie"] }}
 maud = {{ version = "0.27", features = ["axum"] }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
-slabs-framework = "0.4"
+slabs-framework = "0.5"
 sqlx = {{ version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "migrate", "chrono", "json", "macros"] }}
 tokio = {{ version = "1", features = ["full"] }}
 tracing = "0.1"
 
 [build-dependencies]
-slabs-build = "0.4"
+slabs-build = "0.5"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -2238,18 +2317,441 @@ async fn run_fmt(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-async fn run_check(
-    app_dir: &Path,
-    workspace_flag: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplainMode {
+    Off,
+    Warn,
+    Strict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckTarget {
+    Full,
+    Changed { base: Option<String> },
+    Slab(String),
+}
+
+#[derive(Debug, Clone)]
+struct CheckOptions {
+    workspace: bool,
     no_docs: bool,
+    target: CheckTarget,
+    explain: ExplainMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedSlab {
+    feature: String,
+    action: String,
+    file: PathBuf,
+    crate_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangedSelection {
+    NoChanges,
+    OnlySlabs(Vec<SelectedSlab>),
+    SharedFilesChanged(Vec<PathBuf>),
+}
+
+fn parse_slab_selector(spec: &str) -> Result<(String, String), String> {
+    let trimmed = spec.trim().trim_end_matches(".rs");
+    let mut parts = trimmed.split('/');
+    let Some(feature) = parts.next() else {
+        return Err(format!(
+            "invalid `--slab` value `{spec}`: expected `<feature>/<action>`"
+        ));
+    };
+    let Some(action) = parts.next() else {
+        return Err(format!(
+            "invalid `--slab` value `{spec}`: expected `<feature>/<action>`"
+        ));
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "invalid `--slab` value `{spec}`: expected `<feature>/<action>`"
+        ));
+    }
+    validate_rust_ident(feature)?;
+    validate_rust_ident(action)?;
+    Ok((feature.to_string(), action.to_string()))
+}
+
+fn build_nextest_slab_filter(slabs: &[(String, String)]) -> String {
+    let mut unique: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (feature, action) in slabs {
+        unique.insert((feature.as_str(), action.as_str()));
+    }
+    unique
+        .into_iter()
+        .map(|(f, a)| format!("test(discovered_slabs::{f}::{a})"))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn validate_git_ref(git_ref: &str) -> Result<(), String> {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid git ref `{git_ref}`"));
+    }
+    Ok(())
+}
+
+fn extract_slab_from_path(path: &Path) -> Option<(String, String, PathBuf)> {
+    if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return None;
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    if stem == "mod" || stem.starts_with('_') || validate_rust_ident(stem).is_err() {
+        return None;
+    }
+    let feature_dir = path.parent()?;
+    let feature = feature_dir.file_name().and_then(|s| s.to_str())?;
+    if feature.starts_with('_') || feature.starts_with('.') || validate_rust_ident(feature).is_err()
+    {
+        return None;
+    }
+    let slabs_dir = feature_dir.parent()?;
+    if slabs_dir.file_name().and_then(|s| s.to_str()) != Some("slabs") {
+        return None;
+    }
+    let crate_dir = slabs_dir.parent()?.to_path_buf();
+    Some((feature.to_string(), stem.to_string(), crate_dir))
+}
+
+fn locate_single_slab(
+    app_dir: &Path,
+    is_workspace: bool,
+    feature: &str,
+    action: &str,
+) -> Result<SelectedSlab, Box<dyn std::error::Error>> {
+    let direct = app_dir
+        .join("slabs")
+        .join(feature)
+        .join(format!("{action}.rs"));
+    if direct.is_file() {
+        return Ok(SelectedSlab {
+            feature: feature.to_string(),
+            action: action.to_string(),
+            file: direct,
+            crate_dir: app_dir.to_path_buf(),
+        });
+    }
+
+    if is_workspace {
+        for member in discover_workspace_member_dirs(app_dir) {
+            let candidate = member
+                .join("slabs")
+                .join(feature)
+                .join(format!("{action}.rs"));
+            if candidate.is_file() {
+                return Ok(SelectedSlab {
+                    feature: feature.to_string(),
+                    action: action.to_string(),
+                    file: candidate,
+                    crate_dir: member,
+                });
+            }
+        }
+    }
+
+    Err(format!("slab not found: slabs/{feature}/{action}.rs").into())
+}
+
+fn parse_git_porcelain_paths(output: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in output.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let raw = &line[3..];
+        let target = raw.rsplit(" -> ").next().unwrap_or(raw).trim();
+        let unquoted = target
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(target);
+        if !unquoted.is_empty() {
+            paths.push(PathBuf::from(unquoted));
+        }
+    }
+    paths
+}
+
+fn collect_git_changed_paths(
+    app_dir: &Path,
+    base: Option<&str>,
+) -> Result<(PathBuf, Vec<PathBuf>), Box<dyn std::error::Error>> {
+    let top_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(app_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    if !top_out.status.success() {
+        return Err("`slabs check --changed` requires a git repository".into());
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+
+    let status_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(app_dir)
+        .args(["status", "--porcelain"])
+        .output()?;
+    if !status_out.status.success() {
+        return Err("`git status --porcelain` failed".into());
+    }
+
+    let mut changed: BTreeSet<PathBuf> =
+        parse_git_porcelain_paths(&String::from_utf8_lossy(&status_out.stdout))
+            .into_iter()
+            .collect();
+
+    if let Some(git_ref) = base {
+        validate_git_ref(git_ref)?;
+        let diff_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(app_dir)
+            .args(["diff", "--name-only", git_ref])
+            .output()?;
+        if !diff_out.status.success() {
+            return Err(format!(
+                "`git diff --name-only {git_ref}` failed: {}",
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            )
+            .into());
+        }
+        for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                changed.insert(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    Ok((repo_root, changed.into_iter().collect()))
+}
+
+fn classify_changed_paths(repo_root: &Path, rel_paths: &[PathBuf]) -> ChangedSelection {
+    if rel_paths.is_empty() {
+        return ChangedSelection::NoChanges;
+    }
+
+    let mut slabs = Vec::new();
+    let mut shared = Vec::new();
+
+    for rel in rel_paths {
+        let abs = repo_root.join(rel);
+        if abs.is_file() {
+            if let Some((feature, action, crate_dir)) = extract_slab_from_path(&abs) {
+                slabs.push(SelectedSlab {
+                    feature,
+                    action,
+                    file: abs,
+                    crate_dir,
+                });
+                continue;
+            }
+        }
+        shared.push(rel.clone());
+    }
+
+    if !shared.is_empty() {
+        ChangedSelection::SharedFilesChanged(shared)
+    } else if slabs.is_empty() {
+        ChangedSelection::NoChanges
+    } else {
+        slabs.sort_by(|a, b| a.file.cmp(&b.file));
+        slabs.dedup_by(|a, b| a.file == b.file);
+        ChangedSelection::OnlySlabs(slabs)
+    }
+}
+
+async fn has_cargo_nextest() -> bool {
+    Command::new("cargo")
+        .args(["nextest", "--version"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+async fn run_selective_slabs_check(
+    app_dir: &Path,
+    is_workspace: bool,
+    slabs: &[SelectedSlab],
+    explain: ExplainMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let manifest_path = app_dir.join("Cargo.toml");
-    let is_workspace = workspace_flag || manifest_is_workspace(&manifest_path);
-    let total_steps = if no_docs { 4 } else { 6 };
+    let files: Vec<PathBuf> = slabs.iter().map(|s| s.file.clone()).collect();
+    let total_steps = if explain == ExplainMode::Off { 3 } else { 4 };
+    let mut step = 1usize;
+
+    // 1. rustfmt --check ONLY on selected slab files
+    println!(
+        "[{step}/{total_steps}] Checking formatting on {} slab file(s)...",
+        files.len()
+    );
+    let mut rustfmt_cmd = Command::new("rustfmt");
+    rustfmt_cmd
+        .args(["--edition", "2021", "--check"])
+        .args(&files);
+    run_checked_command(&mut rustfmt_cmd, "rustfmt --edition 2021 --check").await?;
+    step += 1;
+
+    // 2. [security] scan ONLY on selected slab files
+    println!(
+        "[{step}/{total_steps}] [security] Scanning {} slab file(s)...",
+        files.len()
+    );
+    let mut report = SecurityReport::default();
+    for slab in slabs {
+        let pkg_name = infer_package_name_raw(&slab.crate_dir.join("Cargo.toml"));
+        scan_rust_file(
+            &slab.file,
+            FileArea::Slabs,
+            pkg_name.as_deref(),
+            &mut report,
+        )?;
+    }
+    print_security_report(&report);
+    if report.error_count() > 0 {
+        return Err(format!(
+            "[security] static analyzer failed with {} error(s) and {} warning(s)",
+            report.error_count(),
+            report.warning_count()
+        )
+        .into());
+    }
+    step += 1;
+
+    // Optional SQLite EXPLAIN QUERY PLAN gate
+    if explain != ExplainMode::Off {
+        println!("[{step}/{total_steps}] [explain] Checking SQLite query plans...");
+        run_explain_check(app_dir, &files, explain == ExplainMode::Strict).await?;
+        step += 1;
+    }
+
+    // 3/4. Targeted tests
+    let pairs: Vec<(String, String)> = slabs
+        .iter()
+        .map(|s| (s.feature.clone(), s.action.clone()))
+        .collect();
+    let filter_expr = build_nextest_slab_filter(&pairs);
+
+    let mut pkg_names: BTreeSet<String> = BTreeSet::new();
+    for slab in slabs {
+        if let Some(pkg) = infer_package_name_raw(&slab.crate_dir.join("Cargo.toml")) {
+            pkg_names.insert(pkg);
+        }
+    }
+
+    if has_cargo_nextest().await {
+        println!("[{step}/{total_steps}] Running targeted nextest: `{filter_expr}`...");
+        let mut test_cmd = Command::new("cargo");
+        test_cmd.args(["nextest", "run"]);
+        if manifest_path.exists() {
+            test_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        if is_workspace {
+            if pkg_names.len() == 1 {
+                if let Some(pkg) = pkg_names.iter().next() {
+                    test_cmd.args(["-p", pkg]);
+                }
+            } else {
+                test_cmd.arg("--workspace");
+            }
+        }
+        test_cmd.args(["-E", &filter_expr]);
+        run_checked_command(&mut test_cmd, "cargo nextest run").await?;
+    } else {
+        println!(
+            "[{step}/{total_steps}] Running targeted cargo test for {} slab(s)...",
+            pairs.len()
+        );
+        for (feature, action) in &pairs {
+            let mut test_cmd = Command::new("cargo");
+            test_cmd.arg("test");
+            if manifest_path.exists() {
+                test_cmd.arg("--manifest-path").arg(&manifest_path);
+            }
+            if is_workspace {
+                if pkg_names.len() == 1 {
+                    if let Some(pkg) = pkg_names.iter().next() {
+                        test_cmd.args(["-p", pkg]);
+                    }
+                } else {
+                    test_cmd.arg("--workspace");
+                }
+            }
+            test_cmd.arg(format!("discovered_slabs::{feature}::{action}"));
+            run_checked_command(&mut test_cmd, "cargo test").await?;
+        }
+    }
+
+    println!(
+        "Selective verification passed ({} slab(s) checked).",
+        slabs.len()
+    );
+    Ok(())
+}
+
+async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_path = app_dir.join("Cargo.toml");
+    let is_workspace = opts.workspace || manifest_is_workspace(&manifest_path);
+
+    match &opts.target {
+        CheckTarget::Slab(spec) => {
+            let (feature, action) = parse_slab_selector(spec)?;
+            let selected = locate_single_slab(app_dir, is_workspace, &feature, &action)?;
+            return run_selective_slabs_check(app_dir, is_workspace, &[selected], opts.explain)
+                .await;
+        }
+        CheckTarget::Changed { base } => {
+            let (repo_root, rel_paths) = collect_git_changed_paths(app_dir, base.as_deref())?;
+            match classify_changed_paths(&repo_root, &rel_paths) {
+                ChangedSelection::NoChanges => {
+                    println!("[check --changed] No modified files detected; nothing to verify.");
+                    return Ok(());
+                }
+                ChangedSelection::OnlySlabs(slabs) => {
+                    println!(
+                        "[check --changed] Only {} slab file(s) changed; running selective verification.",
+                        slabs.len()
+                    );
+                    return run_selective_slabs_check(app_dir, is_workspace, &slabs, opts.explain)
+                        .await;
+                }
+                ChangedSelection::SharedFilesChanged(shared) => {
+                    let preview: Vec<String> = shared
+                        .iter()
+                        .take(5)
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    let suffix = if shared.len() > 5 {
+                        format!(" (+{} more)", shared.len() - 5)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "[check --changed] Shared file(s) changed ({}{suffix}); running full check suite.",
+                        preview.join(", ")
+                    );
+                }
+            }
+        }
+        CheckTarget::Full => {}
+    }
+
+    let extra_explain = usize::from(opts.explain != ExplainMode::Off);
+    let total_steps = (if opts.no_docs { 4 } else { 6 }) + extra_explain;
     let mut step = 1usize;
 
     // 1. Formatting (crate/workspace + discovered slabs/ and jobs/)
     println!("[{step}/{total_steps}] Checking formatting...");
+    let discovered_files = collect_workspace_discovered_rs_files(app_dir)?;
     if is_workspace {
         let mut fmt_cmd = Command::new("cargo");
         fmt_cmd.args(["fmt", "--all"]);
@@ -2259,7 +2761,6 @@ async fn run_check(
         fmt_cmd.args(["--", "--check"]);
         run_checked_command(&mut fmt_cmd, "cargo fmt --all -- --check").await?;
 
-        let discovered_files = collect_workspace_discovered_rs_files(app_dir)?;
         if !discovered_files.is_empty() {
             let mut rustfmt_cmd = Command::new("rustfmt");
             rustfmt_cmd
@@ -2286,6 +2787,18 @@ async fn run_check(
     }
     step += 1;
 
+    // Optional SQLite EXPLAIN QUERY PLAN check
+    if opts.explain != ExplainMode::Off {
+        println!("[{step}/{total_steps}] [explain] Checking SQLite query plans...");
+        run_explain_check(
+            app_dir,
+            &discovered_files,
+            opts.explain == ExplainMode::Strict,
+        )
+        .await?;
+        step += 1;
+    }
+
     // 3. Clippy
     println!("[{step}/{total_steps}] Running clippy...");
     let mut clippy_cmd = Command::new("cargo");
@@ -2300,7 +2813,7 @@ async fn run_check(
     run_checked_command(&mut clippy_cmd, "cargo clippy").await?;
     step += 1;
 
-    if !no_docs {
+    if !opts.no_docs {
         // 4. Rustdoc
         println!("[{step}/{total_steps}] Building rustdoc...");
         let mut doc_cmd = Command::new("cargo");
@@ -2330,15 +2843,7 @@ async fn run_check(
     }
 
     // 6. Test suite (prefer cargo-nextest when available)
-    let has_nextest = Command::new("cargo")
-        .args(["nextest", "--version"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|s| s.success());
-
-    if has_nextest {
+    if has_cargo_nextest().await {
         println!("[{step}/{total_steps}] Running tests with cargo-nextest...");
         let mut test_cmd = Command::new("cargo");
         test_cmd.args(["nextest", "run"]);
@@ -2363,6 +2868,853 @@ async fn run_check(
     }
 
     println!("All {total_steps} checks passed.");
+    Ok(())
+}
+
+// ============================================================================
+// CI-time SQLite EXPLAIN QUERY PLAN analyzer (`slabs check --explain`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtractedSqlQuery {
+    line: usize,
+    sql: String,
+    allow_scan: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExplainFinding {
+    file: PathBuf,
+    line: usize,
+    plan_detail: String,
+    query_snippet: String,
+    index_hint: String,
+}
+
+#[derive(Debug, Default)]
+struct ExplainReport {
+    queries_checked: usize,
+    files_checked: usize,
+    findings: Vec<ExplainFinding>,
+}
+
+fn compute_cfg_test_lines(content: &str) -> Vec<bool> {
+    let code_lines = strip_rust_file_code_lines(content);
+    let mut in_test = Vec::with_capacity(code_lines.len());
+    let mut in_cfg_test = false;
+    let mut pending_cfg_test = false;
+    let mut test_brace_depth: i32 = 0;
+
+    for code in &code_lines {
+        if code.contains("#[cfg(test)]") && !in_cfg_test {
+            pending_cfg_test = true;
+        }
+        if pending_cfg_test {
+            let (opens, closes, saw_semi) = count_braces_and_semi(code);
+            if opens > 0 {
+                in_cfg_test = true;
+                pending_cfg_test = false;
+                test_brace_depth = opens - closes;
+                if test_brace_depth <= 0 {
+                    in_cfg_test = false;
+                    test_brace_depth = 0;
+                }
+            } else if saw_semi {
+                pending_cfg_test = false;
+            }
+            in_test.push(true);
+            continue;
+        }
+        if in_cfg_test {
+            in_test.push(true);
+            let (opens, closes, _) = count_braces_and_semi(code);
+            test_brace_depth += opens - closes;
+            if test_brace_depth <= 0 {
+                in_cfg_test = false;
+                test_brace_depth = 0;
+            }
+        } else {
+            in_test.push(false);
+        }
+    }
+    in_test
+}
+
+fn parse_rust_string_literal(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if start >= chars.len() {
+        return None;
+    }
+
+    // Raw string literal: `r"..."`, `r#"..."#`
+    if chars[start] == 'r' {
+        let mut hashes = 0usize;
+        let mut j = start + 1;
+        while j < chars.len() && chars[j] == '#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '"' {
+            let mut out = String::new();
+            let mut k = j + 1;
+            while k < chars.len() {
+                if chars[k] == '"' {
+                    let mut matched = 0usize;
+                    while matched < hashes
+                        && k + 1 + matched < chars.len()
+                        && chars[k + 1 + matched] == '#'
+                    {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        return Some((out, k + 1 + hashes));
+                    }
+                }
+                out.push(chars[k]);
+                k += 1;
+            }
+            return None;
+        }
+    }
+
+    // Normal string literal: `"..."`
+    if chars[start] != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 1;
+            if i >= chars.len() {
+                return None;
+            }
+            match chars[i] {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                '0' => out.push('\0'),
+                '\n' => {
+                    while i + 1 < chars.len() && matches!(chars[i + 1], ' ' | '\t') {
+                        i += 1;
+                    }
+                }
+                '\r' => {
+                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                        i += 1;
+                    }
+                    while i + 1 < chars.len() && matches!(chars[i + 1], ' ' | '\t') {
+                        i += 1;
+                    }
+                }
+                other => out.push(other),
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            return Some((out, i + 1));
+        }
+        out.push(ch);
+        i += 1;
+    }
+    None
+}
+
+fn skip_rust_ws_and_comments(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+        } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_turbofish(chars: &[char], start: usize) -> usize {
+    let i = skip_rust_ws_and_comments(chars, start);
+    if i + 2 >= chars.len() || chars[i] != ':' || chars[i + 1] != ':' || chars[i + 2] != '<' {
+        return start;
+    }
+    let mut j = i + 3;
+    let mut depth = 1usize;
+    while j < chars.len() && depth > 0 {
+        match chars[j] {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+fn skip_first_macro_arg_to_comma(chars: &[char], mut i: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            ',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                return Some(i + 1);
+            }
+            ')' if paren == 0 => return None,
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn chars_match_prefix(chars: &[char], pos: usize, pattern: &str) -> bool {
+    let pat_chars: Vec<char> = pattern.chars().collect();
+    if pos + pat_chars.len() > chars.len() {
+        return false;
+    }
+    chars[pos..pos + pat_chars.len()] == pat_chars[..]
+}
+
+fn line_has_allow_scan(lines: &[&str], line_no_1based: usize) -> bool {
+    let marker = "// slabs:allow-scan:";
+    let idx = line_no_1based.saturating_sub(1);
+    let here = lines.get(idx).is_some_and(|l| l.contains(marker));
+    let prev = idx > 0 && lines.get(idx - 1).is_some_and(|l| l.contains(marker));
+    here || prev
+}
+
+fn extract_sql_queries_from_source(
+    content: &str,
+    include_builders: bool,
+) -> Vec<ExtractedSqlQuery> {
+    let lines: Vec<&str> = content.lines().collect();
+    let test_lines = compute_cfg_test_lines(content);
+    let chars: Vec<char> = content.chars().collect();
+    let mut out = Vec::new();
+
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut string_escaped = false;
+    let mut raw_string_hashes: Option<usize> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+
+        if block_comment_depth > 0 {
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(hashes) = raw_string_hashes {
+            if ch == '"' {
+                let mut matched = 0usize;
+                while matched < hashes
+                    && i + 1 + matched < chars.len()
+                    && chars[i + 1 + matched] == '#'
+                {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    raw_string_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            if string_escaped {
+                string_escaped = false;
+            } else if ch == '\\' {
+                string_escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Line comment
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment start
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        // Char literal
+        if ch == '\'' {
+            if i + 2 < chars.len() && chars[i + 1] == '\\' {
+                if let Some(end) = chars[i + 2..].iter().position(|&c| c == '\'') {
+                    if end <= 6 {
+                        i += end + 3;
+                        continue;
+                    }
+                }
+            } else if i + 2 < chars.len() && chars[i + 2] == '\'' && chars[i + 1] != '\n' {
+                i += 3;
+                continue;
+            }
+        }
+
+        // Raw string start
+        if ch == 'r'
+            && (i == 0
+                || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != '_')
+                || (chars[i - 1] == 'b'
+                    && (i == 1 || (!chars[i - 2].is_alphanumeric() && chars[i - 2] != '_'))))
+        {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                raw_string_hashes = Some(hashes);
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // Normal string start
+        if ch == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        let in_test = test_lines
+            .get(line_no.saturating_sub(1))
+            .copied()
+            .unwrap_or(false);
+        if !in_test {
+            let word_start = i == 0 || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != '_');
+            if word_start {
+                let mut targets: Vec<(&str, bool)> = vec![
+                    ("sqlx::query_scalar!", false),
+                    ("sqlx::query_scalar", false),
+                    ("sqlx::query_as!", true),
+                    ("sqlx::query_as", false),
+                    ("sqlx::query!", false),
+                    ("sqlx::query", false),
+                ];
+                if include_builders {
+                    targets.push(("sqlx::raw_sql", false));
+                    targets.push(("QueryBuilder::new", false));
+                }
+
+                let mut matched_target: Option<(&str, bool)> = None;
+                for (pat, skip_type_arg) in targets {
+                    if chars_match_prefix(&chars, i, pat) {
+                        let after_idx = i + pat.chars().count();
+                        let next_ok = after_idx >= chars.len()
+                            || (!chars[after_idx].is_alphanumeric()
+                                && chars[after_idx] != '_'
+                                && chars[after_idx] != '!');
+                        if next_ok {
+                            matched_target = Some((pat, skip_type_arg));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((pat, skip_type_arg)) = matched_target {
+                    let call_line = line_no;
+                    let mut pos = i + pat.chars().count();
+                    if !pat.ends_with('!') {
+                        pos = skip_turbofish(&chars, pos);
+                    }
+                    pos = skip_rust_ws_and_comments(&chars, pos);
+                    if pos < chars.len() && chars[pos] == '(' {
+                        pos = skip_rust_ws_and_comments(&chars, pos + 1);
+                        if skip_type_arg {
+                            if let Some(after_comma) = skip_first_macro_arg_to_comma(&chars, pos) {
+                                pos = skip_rust_ws_and_comments(&chars, after_comma);
+                            } else {
+                                i += pat.chars().count();
+                                continue;
+                            }
+                        }
+                        if let Some((sql, end_pos)) = parse_rust_string_literal(&chars, pos) {
+                            let literal_newlines =
+                                chars[i..pos].iter().filter(|&&c| c == '\n').count();
+                            let literal_line = call_line + literal_newlines;
+                            let allow_scan = line_has_allow_scan(&lines, call_line)
+                                || line_has_allow_scan(&lines, literal_line);
+                            out.push(ExtractedSqlQuery {
+                                line: call_line,
+                                sql,
+                                allow_scan,
+                            });
+                            line_no += chars[i..end_pos].iter().filter(|&&c| c == '\n').count();
+                            i = end_pos;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn is_explainable_read_sql(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() || trimmed.contains(';') {
+        return false;
+    }
+    let starts_select = trimmed.len() > 6
+        && trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT"))
+        && trimmed
+            .as_bytes()
+            .get(6)
+            .is_some_and(u8::is_ascii_whitespace);
+    let starts_with = trimmed.len() > 4
+        && trimmed
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("WITH"))
+        && trimmed
+            .as_bytes()
+            .get(4)
+            .is_some_and(u8::is_ascii_whitespace);
+    starts_select || starts_with
+}
+
+fn is_full_table_scan(plan_detail: &str) -> bool {
+    plan_detail.contains("SCAN ")
+        && !plan_detail.contains("USING INDEX")
+        && !plan_detail.contains("USING COVERING INDEX")
+        && !plan_detail.contains("USING INTEGER PRIMARY KEY")
+        && !plan_detail.contains("CONSTANT")
+        && !plan_detail.contains("SUBQUERY")
+}
+
+fn suggest_index_hint(plan_detail: &str, sql: &str) -> String {
+    let table = plan_detail
+        .split_once("SCAN ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(|t| t.trim_matches(|c| c == '"' || c == '`' || c == ',' || c == ')'))
+        .filter(|t| !t.is_empty())
+        .unwrap_or("<table>");
+
+    let cols = extract_where_columns(sql);
+    if cols.is_empty() {
+        format!("CREATE INDEX idx_{table}_lookup ON {table}(<columns>);")
+    } else {
+        let joined_name = cols.join("_");
+        let joined_cols = cols.join(", ");
+        format!("CREATE INDEX idx_{table}_{joined_name} ON {table}({joined_cols});")
+    }
+}
+
+fn extract_where_columns(sql: &str) -> Vec<String> {
+    let upper = sql.to_ascii_uppercase();
+    let Some(where_pos) = find_sql_keyword(&upper, "WHERE") else {
+        return Vec::new();
+    };
+    let rest = &sql[where_pos + 5..];
+    let rest_upper = &upper[where_pos + 5..];
+    let mut end = rest.len();
+    for stop_kw in ["GROUP BY", "ORDER BY", "LIMIT", "HAVING", "UNION"] {
+        if let Some(pos) = find_sql_keyword(rest_upper, stop_kw) {
+            end = end.min(pos);
+        }
+    }
+    let clause = &rest[..end];
+    let tokens = tokenize_sql_words(clause);
+    let mut cols = Vec::new();
+
+    for idx in 0..tokens.len() {
+        let next = tokens.get(idx + 1).map(String::as_str);
+        if matches!(
+            next,
+            Some("=" | ">" | "<" | ">=" | "<=" | "!=" | "<>" | "IN" | "LIKE" | "IS" | "BETWEEN")
+        ) {
+            let raw_col = tokens[idx]
+                .rsplit('.')
+                .next()
+                .unwrap_or(&tokens[idx])
+                .trim_matches(|c| c == '"' || c == '`');
+            let upper_col = raw_col.to_ascii_uppercase();
+            if is_valid_sql_identifier(raw_col)
+                && !is_sql_keyword(&upper_col)
+                && !cols.iter().any(|c: &String| c == raw_col)
+            {
+                cols.push(raw_col.to_string());
+                if cols.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    cols
+}
+
+fn find_sql_keyword(upper_sql: &str, kw: &str) -> Option<usize> {
+    let bytes = upper_sql.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = upper_sql[start..].find(kw) {
+        let pos = start + rel;
+        let before_ok =
+            pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_';
+        let after_pos = pos + kw.len();
+        let after_ok = after_pos >= bytes.len()
+            || (!bytes[after_pos].is_ascii_alphanumeric() && bytes[after_pos] != b'_');
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        start = pos + kw.len();
+    }
+    None
+}
+
+fn tokenize_sql_words(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() || matches!(ch, ',' | ';') {
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push("?STR?".to_string());
+            continue;
+        }
+        if matches!(ch, '(' | ')') {
+            tokens.push(ch.to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '=' | '<' | '>' | '!') {
+            let mut op = String::new();
+            op.push(ch);
+            if i + 1 < chars.len() && matches!(chars[i + 1], '=' | '>') {
+                op.push(chars[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            tokens.push(op);
+            continue;
+        }
+        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '"' | '`') {
+            let mut word = String::new();
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '"' | '`'))
+            {
+                word.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(word);
+            continue;
+        }
+        i += 1;
+    }
+    tokens
+}
+
+fn is_valid_sql_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_sql_keyword(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "OUTER"
+            | "CROSS"
+            | "NATURAL"
+            | "ON"
+            | "AS"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IN"
+            | "IS"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "ORDER"
+            | "GROUP"
+            | "BY"
+            | "LIMIT"
+            | "OFFSET"
+            | "HAVING"
+            | "UNION"
+            | "ALL"
+            | "DISTINCT"
+            | "INSERT"
+            | "INTO"
+            | "VALUES"
+            | "UPDATE"
+            | "SET"
+            | "DELETE"
+            | "CREATE"
+            | "TABLE"
+            | "INDEX"
+            | "IGNORE"
+            | "REPLACE"
+            | "ABORT"
+            | "ROLLBACK"
+            | "FAIL"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "EXISTS"
+            | "WITH"
+            | "RECURSIVE"
+            | "BETWEEN"
+            | "LIKE"
+            | "RETURNING"
+            | "CONFLICT"
+            | "DO"
+            | "NOTHING"
+            | "COALESCE"
+            | "COUNT"
+            | "LOWER"
+            | "UPPER"
+            | "LENGTH"
+            | "MAX"
+            | "MIN"
+            | "SUM"
+            | "AVG"
+    )
+}
+
+fn dir_has_sql_files(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("sql")
+        })
+    })
+}
+
+fn app_root_for_file(file: &Path, candidate_roots: &[PathBuf]) -> Option<PathBuf> {
+    let canonical_file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut best: Option<(usize, PathBuf)> = None;
+    for root in candidate_roots {
+        let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if canonical_file.starts_with(&canonical_root) {
+            let depth = canonical_root.components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((depth, root.clone()));
+            }
+        }
+    }
+    if let Some((_, root)) = best {
+        return Some(root);
+    }
+    for ancestor in file.ancestors().skip(1) {
+        if dir_has_sql_files(&ancestor.join("migrations")) || ancestor.join("schema.sql").is_file()
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+async fn evaluate_explain_check(
+    app_dir: &Path,
+    files: &[PathBuf],
+) -> Result<ExplainReport, Box<dyn std::error::Error>> {
+    let mut report = ExplainReport::default();
+
+    let mut candidate_roots: Vec<PathBuf> = discover_workspace_member_dirs(app_dir);
+    if !candidate_roots.iter().any(|r| r == app_dir) {
+        candidate_roots.push(app_dir.to_path_buf());
+    }
+    candidate_roots.retain(|root| {
+        dir_has_sql_files(&root.join("migrations")) || root.join("schema.sql").is_file()
+    });
+
+    let mut grouped: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for file in files {
+        if !file.is_file() {
+            continue;
+        }
+        if let Some(root) = app_root_for_file(file, &candidate_roots) {
+            grouped.entry(root).or_default().push(file.clone());
+        }
+    }
+
+    for (root, root_files) in grouped {
+        let migrations_dir = root.join("migrations");
+        let schema_path = root.join("schema.sql");
+
+        let db = Db::connect("sqlite::memory:").await?;
+        if dir_has_sql_files(&migrations_dir) {
+            db.migrate_dir(&migrations_dir).await?;
+        } else if schema_path.is_file() {
+            db.execute_sql_file(&schema_path).await?;
+            db.init_system_tables().await?;
+        } else {
+            continue;
+        }
+
+        for file in root_files {
+            let content = fs::read_to_string(&file)?;
+            report.files_checked += 1;
+
+            let queries = extract_sql_queries_from_source(&content, false);
+            for extracted in queries {
+                if !is_explainable_read_sql(&extracted.sql) {
+                    continue;
+                }
+                if extracted.allow_scan {
+                    continue;
+                }
+                report.queries_checked += 1;
+
+                match db.explain_query_plan(&extracted.sql).await {
+                    Ok(plan_lines) => {
+                        for detail in plan_lines {
+                            if is_full_table_scan(&detail) {
+                                let hint = suggest_index_hint(&detail, &extracted.sql);
+                                report.findings.push(ExplainFinding {
+                                    file: file.clone(),
+                                    line: extracted.line,
+                                    plan_detail: detail,
+                                    query_snippet: truncate_str(extracted.sql.trim(), 96),
+                                    index_hint: hint,
+                                });
+                            }
+                        }
+                    }
+                    Err(_err) => {
+                        // Skip queries that cannot be prepared against the local SQLite schema
+                        // (for example PostgreSQL-specific syntax or virtual tables).
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+async fn run_explain_check(
+    app_dir: &Path,
+    files: &[PathBuf],
+    strict: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = evaluate_explain_check(app_dir, files).await?;
+
+    for finding in &report.findings {
+        println!("  [SCAN] {}:{}", finding.file.display(), finding.line);
+        println!("         plan:  {}", finding.plan_detail);
+        println!("         query: {}", finding.query_snippet);
+        println!(
+            "         hint:  {} (or add `// slabs:allow-scan: <reason>`)",
+            finding.index_hint
+        );
+    }
+
+    println!(
+        "[explain] Checked {} read query(ies) across {} file(s): {} full-table SCAN warning(s)",
+        report.queries_checked,
+        report.files_checked,
+        report.findings.len()
+    );
+
+    if strict && !report.findings.is_empty() {
+        return Err(format!(
+            "[explain] failed with {} unannotated full-table SCAN warning(s) (`--strict-explain`)",
+            report.findings.len()
+        )
+        .into());
+    }
+
     Ok(())
 }
 
@@ -3664,6 +5016,166 @@ async fn run_dev(
     Ok(())
 }
 
+// ============================================================================
+// Ephemeral seeded preview sandbox (`slabs dev --ephemeral`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct EphemeralSandbox {
+    root_dir: PathBuf,
+    db_path: PathBuf,
+    storage_dir: PathBuf,
+    seeded: bool,
+}
+
+#[derive(Debug)]
+struct SandboxDirGuard(PathBuf);
+
+impl Drop for SandboxDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn set_dir_private_if_unix(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_private_if_unix(_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
+fn new_ephemeral_sandbox_dir() -> PathBuf {
+    let generated = slabs_core::id::new("e");
+    let ulid_part = generated.strip_prefix("e_").unwrap_or(&generated);
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    base.join(format!("slabs-ephemeral-{ulid_part}"))
+}
+
+fn ephemeral_secret_key() -> String {
+    let a = slabs_core::id::new("ephemeral");
+    let b = slabs_core::id::new("secret");
+    slabs_core::fingerprint(&[&a, &b])
+}
+
+fn pick_ephemeral_bind_addr(bind: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(addr) = bind {
+        return Ok(addr);
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(format!("127.0.0.1:{port}"))
+}
+
+async fn prepare_ephemeral_sandbox(
+    app_dir: &Path,
+    sandbox_dir: &Path,
+) -> Result<EphemeralSandbox, Box<dyn std::error::Error>> {
+    fs::create_dir_all(sandbox_dir)?;
+    set_dir_private_if_unix(sandbox_dir)?;
+
+    let storage_dir = sandbox_dir.join("storage");
+    fs::create_dir_all(&storage_dir)?;
+
+    let db_path = sandbox_dir.join("ephemeral.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = Db::connect(&db_url).await?;
+
+    let migrations_dir = app_dir.join("migrations");
+    if dir_has_sql_files(&migrations_dir) {
+        db.migrate_dir(&migrations_dir).await?;
+    } else {
+        db.init_system_tables().await?;
+    }
+
+    let seeds_path = app_dir.join("seeds.sql");
+    let seeded = if seeds_path.is_file() {
+        db.execute_sql_file(&seeds_path).await?;
+        true
+    } else {
+        false
+    };
+
+    db.checkpoint_and_close().await;
+
+    Ok(EphemeralSandbox {
+        root_dir: sandbox_dir.to_path_buf(),
+        db_path,
+        storage_dir,
+        seeded,
+    })
+}
+
+async fn run_dev_ephemeral(
+    app_dir: &Path,
+    package: Option<String>,
+    bind: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pkg = match package {
+        Some(p) => {
+            validate_app_name(&p)?;
+            p
+        }
+        None => infer_package_name(app_dir)?,
+    };
+
+    let sandbox_dir = new_ephemeral_sandbox_dir();
+    let _cleanup_guard = SandboxDirGuard(sandbox_dir.clone());
+    let sandbox = prepare_ephemeral_sandbox(app_dir, &sandbox_dir).await?;
+
+    let bind_addr = pick_ephemeral_bind_addr(bind)?;
+    let secret_key = ephemeral_secret_key();
+    let db_url = format!("sqlite://{}?mode=rwc", sandbox.db_path.display());
+
+    // Best-effort CSS build before starting the app
+    let _ = run_tailwind(app_dir, false).await;
+
+    println!("SLABS_EPHEMERAL_URL=http://{bind_addr}");
+    println!("SLABS_EPHEMERAL_DB={}", sandbox.db_path.display());
+    println!("SLABS_EPHEMERAL_SEEDED={}", sandbox.seeded);
+
+    let manifest_path = app_dir.join("Cargo.toml");
+    let mut app_cmd = Command::new("cargo");
+    app_cmd.args(["run", "-p", &pkg]);
+    if manifest_path.is_file() {
+        app_cmd.arg("--manifest-path").arg(&manifest_path);
+    }
+    app_cmd
+        .env("SLABS_ENV", "development")
+        .env("SLABS_BIND", &bind_addr)
+        .env("DATABASE_URL", &db_url)
+        .env("SLABS_STORAGE_DIR", &sandbox.storage_dir)
+        .env("SLABS_SECRET_KEY", &secret_key)
+        .kill_on_drop(true);
+
+    let mut app_child = app_cmd.spawn()?;
+
+    tokio::select! {
+        status = app_child.wait() => {
+            if let Ok(s) = status {
+                println!("[slabs dev --ephemeral] app exited with {s}");
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            println!("\n[slabs dev --ephemeral] shutting down and cleaning up {}...", sandbox.root_dir.display());
+        }
+    }
+
+    let _ = app_child.kill().await;
+    let _ = app_child.wait().await;
+    Ok(())
+}
+
 fn ensure_tailwind_paths(app_dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let input = app_dir.join("assets/input.css");
     let output = app_dir.join("assets/styles/app.css");
@@ -3772,6 +5284,1151 @@ fn list_dir(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             println!("  job   {stem}  ({})", file.display());
         }
     }
+    Ok(())
+}
+
+// ============================================================================
+// Comprehension-first route & contract manifest (`slabs manifest`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlabContract {
+    file: String,
+    feature: String,
+    name: String,
+    method: String,
+    path: String,
+    auth: String,
+    skip_csrf: bool,
+    tables_read: Vec<String>,
+    tables_written: Vec<String>,
+    jobs_enqueued: Vec<String>,
+    has_tests: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobContract {
+    file: String,
+    name: String,
+    tables_read: Vec<String>,
+    tables_written: Vec<String>,
+    jobs_enqueued: Vec<String>,
+    has_tests: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StaticManifest {
+    slabs: Vec<SlabContract>,
+    jobs: Vec<JobContract>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangedSlabEntry {
+    file: String,
+    changes: Vec<String>,
+    security_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangedJobEntry {
+    file: String,
+    changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ManifestDiff {
+    added_slabs: Vec<SlabContract>,
+    removed_slabs: Vec<SlabContract>,
+    changed_slabs: Vec<ChangedSlabEntry>,
+    added_jobs: Vec<JobContract>,
+    removed_jobs: Vec<JobContract>,
+    changed_jobs: Vec<ChangedJobEntry>,
+}
+
+impl ManifestDiff {
+    fn is_empty(&self) -> bool {
+        self.added_slabs.is_empty()
+            && self.removed_slabs.is_empty()
+            && self.changed_slabs.is_empty()
+            && self.added_jobs.is_empty()
+            && self.removed_jobs.is_empty()
+            && self.changed_jobs.is_empty()
+    }
+}
+
+impl StaticManifest {
+    fn to_json(&self) -> Value {
+        let slabs_json: Vec<Value> = self
+            .slabs
+            .iter()
+            .map(|s| {
+                json!({
+                    "file": s.file,
+                    "feature": s.feature,
+                    "name": s.name,
+                    "method": s.method,
+                    "path": s.path,
+                    "auth": s.auth,
+                    "skip_csrf": s.skip_csrf,
+                    "tables_read": s.tables_read,
+                    "tables_written": s.tables_written,
+                    "jobs_enqueued": s.jobs_enqueued,
+                    "has_tests": s.has_tests,
+                })
+            })
+            .collect();
+        let jobs_json: Vec<Value> = self
+            .jobs
+            .iter()
+            .map(|j| {
+                json!({
+                    "file": j.file,
+                    "name": j.name,
+                    "tables_read": j.tables_read,
+                    "tables_written": j.tables_written,
+                    "jobs_enqueued": j.jobs_enqueued,
+                    "has_tests": j.has_tests,
+                })
+            })
+            .collect();
+        json!({
+            "slabs": slabs_json,
+            "jobs": jobs_json,
+        })
+    }
+
+    fn from_json(value: &Value) -> Result<Self, String> {
+        let mut slabs = Vec::new();
+        if let Some(arr) = value.get("slabs").and_then(Value::as_array) {
+            for item in arr {
+                slabs.push(SlabContract {
+                    file: json_req_str(item, "file")?,
+                    feature: json_opt_str(item, "feature"),
+                    name: json_opt_str(item, "name"),
+                    method: json_opt_str(item, "method"),
+                    path: json_opt_str(item, "path"),
+                    auth: json_opt_str(item, "auth"),
+                    skip_csrf: item
+                        .get("skip_csrf")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    tables_read: json_str_vec(item, "tables_read"),
+                    tables_written: json_str_vec(item, "tables_written"),
+                    jobs_enqueued: json_str_vec(item, "jobs_enqueued"),
+                    has_tests: item
+                        .get("has_tests")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        }
+        slabs.sort_by(|a, b| a.file.cmp(&b.file));
+
+        let mut jobs = Vec::new();
+        if let Some(arr) = value.get("jobs").and_then(Value::as_array) {
+            for item in arr {
+                jobs.push(JobContract {
+                    file: json_req_str(item, "file")?,
+                    name: json_opt_str(item, "name"),
+                    tables_read: json_str_vec(item, "tables_read"),
+                    tables_written: json_str_vec(item, "tables_written"),
+                    jobs_enqueued: json_str_vec(item, "jobs_enqueued"),
+                    has_tests: item
+                        .get("has_tests")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        }
+        jobs.sort_by(|a, b| a.file.cmp(&b.file));
+
+        Ok(Self { slabs, jobs })
+    }
+}
+
+fn json_req_str(obj: &Value, key: &str) -> Result<String, String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("manifest JSON entry missing string field `{key}`"))
+}
+
+fn json_opt_str(obj: &Value, key: &str) -> String {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn json_str_vec(obj: &Value, key: &str) -> Vec<String> {
+    let mut vals: Vec<String> = obj
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    vals.sort();
+    vals.dedup();
+    vals
+}
+
+fn non_test_code_string(content: &str) -> String {
+    let code_lines = strip_rust_file_code_lines(content);
+    let test_lines = compute_cfg_test_lines(content);
+    let mut out = String::new();
+    for (idx, line) in code_lines.iter().enumerate() {
+        if !test_lines.get(idx).copied().unwrap_or(false) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn extract_call_first_string_arg(content: &str, patterns: &[&str]) -> Vec<(String, String)> {
+    let test_lines = compute_cfg_test_lines(content);
+    let chars: Vec<char> = content.chars().collect();
+    let mut results = Vec::new();
+
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut string_escaped = false;
+    let mut raw_string_hashes: Option<usize> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(hashes) = raw_string_hashes {
+            if ch == '"' {
+                let mut matched = 0usize;
+                while matched < hashes
+                    && i + 1 + matched < chars.len()
+                    && chars[i + 1 + matched] == '#'
+                {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    raw_string_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if string_escaped {
+                string_escaped = false;
+            } else if ch == '\\' {
+                string_escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            if i + 2 < chars.len() && chars[i + 1] == '\\' {
+                if let Some(end) = chars[i + 2..].iter().position(|&c| c == '\'') {
+                    if end <= 6 {
+                        i += end + 3;
+                        continue;
+                    }
+                }
+            } else if i + 2 < chars.len() && chars[i + 2] == '\'' && chars[i + 1] != '\n' {
+                i += 3;
+                continue;
+            }
+        }
+        if ch == 'r'
+            && (i == 0
+                || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != '_')
+                || (chars[i - 1] == 'b'
+                    && (i == 1 || (!chars[i - 2].is_alphanumeric() && chars[i - 2] != '_'))))
+        {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                raw_string_hashes = Some(hashes);
+                i = j + 1;
+                continue;
+            }
+        }
+        if ch == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        let in_test = test_lines
+            .get(line_no.saturating_sub(1))
+            .copied()
+            .unwrap_or(false);
+        if !in_test {
+            let word_start = i == 0 || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != '_');
+            let mut advanced = false;
+            for &pat in patterns {
+                let starts_ok = pat.starts_with('.') || word_start;
+                if starts_ok && chars_match_prefix(&chars, i, pat) {
+                    let pat_len = pat.chars().count();
+                    let pos = skip_rust_ws_and_comments(&chars, i + pat_len);
+                    if pos < chars.len() && chars[pos] == '(' {
+                        // Scan arguments up to matching ')' for the first string literal
+                        let mut scan = skip_rust_ws_and_comments(&chars, pos + 1);
+                        let mut depth = 1usize;
+                        while scan < chars.len() && depth > 0 {
+                            scan = skip_rust_ws_and_comments(&chars, scan);
+                            if scan >= chars.len() {
+                                break;
+                            }
+                            if let Some((lit, end_pos)) = parse_rust_string_literal(&chars, scan) {
+                                results.push((pat.to_string(), lit));
+                                line_no += chars[i..end_pos].iter().filter(|&&c| c == '\n').count();
+                                i = end_pos;
+                                advanced = true;
+                                break;
+                            }
+                            match chars[scan] {
+                                '(' => depth += 1,
+                                ')' => depth = depth.saturating_sub(1),
+                                _ => {}
+                            }
+                            scan += 1;
+                        }
+                        if !advanced {
+                            line_no += chars[i..i + pat_len].iter().filter(|&&c| c == '\n').count();
+                            i += pat_len;
+                            advanced = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if advanced {
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    results
+}
+
+fn detect_auth_guard(non_test_code: &str) -> &'static str {
+    if non_test_code.contains("require_admin(") {
+        "require_admin"
+    } else if non_test_code.contains("require_write_auth(") {
+        "require_write_auth"
+    } else if non_test_code.contains("require_session(") {
+        "require_session"
+    } else if non_test_code.contains("require_auth(") {
+        "require_auth"
+    } else if non_test_code.contains("optional_session(") {
+        "optional_session"
+    } else if non_test_code.contains("optional_auth(") {
+        "optional_auth"
+    } else {
+        "public"
+    }
+}
+
+fn auth_strength(auth: &str) -> u8 {
+    match auth {
+        "require_admin" => 4,
+        "require_write_auth" => 3,
+        "require_session" | "require_auth" => 2,
+        "optional_session" | "optional_auth" => 1,
+        _ => 0,
+    }
+}
+
+fn extract_tables_from_sql_queries(queries: &[ExtractedSqlQuery]) -> (Vec<String>, Vec<String>) {
+    let mut reads = BTreeSet::new();
+    let mut writes = BTreeSet::new();
+
+    for q in queries {
+        let tokens = tokenize_sql_words(&q.sql);
+        let upper: Vec<String> = tokens.iter().map(|t| t.to_ascii_uppercase()).collect();
+
+        // Collect CTE names declared via `WITH [RECURSIVE] <cte> AS (` so they aren't reported as real tables.
+        let mut ctes = BTreeSet::new();
+        for idx in 0..upper.len() {
+            if upper[idx] == "AS" && idx > 0 && upper.get(idx + 1).map(String::as_str) == Some("(")
+            {
+                let prev = clean_sql_table_ident(&tokens[idx - 1]);
+                if let Some(cte_name) = prev {
+                    // Confirm preceded by WITH, RECURSIVE, or closing paren of previous CTE
+                    let is_cte =
+                        idx >= 2 && matches!(upper[idx - 2].as_str(), "WITH" | "RECURSIVE" | ")");
+                    if is_cte {
+                        ctes.insert(cte_name);
+                    }
+                }
+            }
+        }
+
+        let mut i = 0usize;
+        while i < upper.len() {
+            match upper[i].as_str() {
+                "INSERT" => {
+                    // INSERT [OR <conflict>] INTO <table>
+                    let mut j = i + 1;
+                    if upper.get(j).map(String::as_str) == Some("OR") {
+                        j += 2;
+                    }
+                    if upper.get(j).map(String::as_str) == Some("INTO") {
+                        if let Some(table) =
+                            tokens.get(j + 1).and_then(|t| clean_sql_table_ident(t))
+                        {
+                            if !ctes.contains(&table) {
+                                writes.insert(table);
+                            }
+                        }
+                        i = j + 2;
+                        continue;
+                    }
+                }
+                "UPDATE" => {
+                    // UPDATE [OR <conflict>] <table>
+                    let mut j = i + 1;
+                    if upper.get(j).map(String::as_str) == Some("OR") {
+                        j += 2;
+                    }
+                    if let Some(table) = tokens.get(j).and_then(|t| clean_sql_table_ident(t)) {
+                        if !ctes.contains(&table) {
+                            writes.insert(table);
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                "DELETE" => {
+                    if upper.get(i + 1).map(String::as_str) == Some("FROM") {
+                        if let Some(table) =
+                            tokens.get(i + 2).and_then(|t| clean_sql_table_ident(t))
+                        {
+                            if !ctes.contains(&table) {
+                                writes.insert(table);
+                            }
+                        }
+                        i += 3;
+                        continue;
+                    }
+                }
+                "FROM" | "JOIN" => {
+                    if let Some(table) = tokens.get(i + 1).and_then(|t| clean_sql_table_ident(t)) {
+                        if !ctes.contains(&table) {
+                            reads.insert(table);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    (reads.into_iter().collect(), writes.into_iter().collect())
+}
+
+fn clean_sql_table_ident(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '(' || c == ')');
+    let without_schema = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    let clean = without_schema.trim_matches(|c| c == '"' || c == '`');
+    if !is_valid_sql_identifier(clean) {
+        return None;
+    }
+    let upper = clean.to_ascii_uppercase();
+    if is_sql_keyword(&upper)
+        || clean.eq_ignore_ascii_case("sqlite_master")
+        || clean.to_ascii_lowercase().starts_with("pragma_")
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn parse_slab_contract(rel_file: &str, feature: &str, stem: &str, content: &str) -> SlabContract {
+    let code_lines = strip_rust_file_code_lines(content);
+    let has_tests = code_lines.iter().any(|l| l.contains("#[cfg(test)]"));
+    let non_test_code = non_test_code_string(content);
+
+    let route_calls = extract_call_first_string_arg(
+        content,
+        &[
+            "SlabDef::get",
+            "SlabDef::post",
+            "SlabDef::put",
+            "SlabDef::patch",
+            "SlabDef::delete",
+        ],
+    );
+    let (method, path) = route_calls.into_iter().next().map_or_else(
+        || ("UNKNOWN".to_string(), String::new()),
+        |(pat, route_path)| {
+            let verb = pat
+                .strip_prefix("SlabDef::")
+                .unwrap_or("unknown")
+                .to_ascii_uppercase();
+            (verb, route_path)
+        },
+    );
+
+    let name = extract_call_first_string_arg(content, &[".name"])
+        .into_iter()
+        .next()
+        .map_or_else(|| format!("{feature}.{stem}"), |(_, n)| n);
+
+    let auth = detect_auth_guard(&non_test_code).to_string();
+    let skip_csrf = non_test_code.contains(".skip_csrf(");
+
+    let sql_queries = extract_sql_queries_from_source(content, true);
+    let (tables_read, tables_written) = extract_tables_from_sql_queries(&sql_queries);
+
+    let mut jobs_set: BTreeSet<String> = extract_call_first_string_arg(
+        content,
+        &[
+            "enqueue_in_tx",
+            "enqueue_with_options_in_tx",
+            "enqueue_with_options",
+            ".enqueue",
+        ],
+    )
+    .into_iter()
+    .map(|(_, job_name)| job_name)
+    .filter(|j| !j.is_empty())
+    .collect();
+    let jobs_enqueued: Vec<String> = std::mem::take(&mut jobs_set).into_iter().collect();
+
+    SlabContract {
+        file: rel_file.replace('\\', "/"),
+        feature: feature.to_string(),
+        name,
+        method,
+        path,
+        auth,
+        skip_csrf,
+        tables_read,
+        tables_written,
+        jobs_enqueued,
+        has_tests,
+    }
+}
+
+fn parse_job_contract(rel_file: &str, stem: &str, content: &str) -> JobContract {
+    let code_lines = strip_rust_file_code_lines(content);
+    let has_tests = code_lines.iter().any(|l| l.contains("#[cfg(test)]"));
+
+    let name = extract_call_first_string_arg(content, &["JobDef::new"])
+        .into_iter()
+        .next()
+        .map_or_else(|| stem.to_string(), |(_, n)| n);
+
+    let sql_queries = extract_sql_queries_from_source(content, true);
+    let (tables_read, tables_written) = extract_tables_from_sql_queries(&sql_queries);
+
+    let jobs_set: BTreeSet<String> = extract_call_first_string_arg(
+        content,
+        &[
+            "enqueue_in_tx",
+            "enqueue_with_options_in_tx",
+            "enqueue_with_options",
+            ".enqueue",
+        ],
+    )
+    .into_iter()
+    .map(|(_, job_name)| job_name)
+    .filter(|j| !j.is_empty())
+    .collect();
+
+    JobContract {
+        file: rel_file.replace('\\', "/"),
+        name,
+        tables_read,
+        tables_written,
+        jobs_enqueued: jobs_set.into_iter().collect(),
+        has_tests,
+    }
+}
+
+fn is_discovered_job_file(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stem == "mod" || stem.starts_with('_') {
+        return false;
+    }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        == Some("jobs")
+}
+
+fn build_manifest(app_dir: &Path) -> Result<StaticManifest, Box<dyn std::error::Error>> {
+    let mut manifest = StaticManifest::default();
+
+    let dirs = if app_dir.join("slabs").is_dir() || app_dir.join("jobs").is_dir() {
+        vec![app_dir.to_path_buf()]
+    } else if manifest_is_workspace(&app_dir.join("Cargo.toml")) {
+        discover_workspace_member_dirs(app_dir)
+    } else {
+        vec![app_dir.to_path_buf()]
+    };
+
+    let canonical_base = fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
+
+    for dir in dirs {
+        let slabs_root = dir.join("slabs");
+        if slabs_root.is_dir() {
+            let mut rs_files = Vec::new();
+            collect_rs_recursive(&slabs_root, &mut rs_files)?;
+            rs_files.sort();
+            for file in rs_files {
+                if !is_discovered_slab_file(&file) {
+                    continue;
+                }
+                let Some((feature, stem, _)) = extract_slab_from_path(&file) else {
+                    continue;
+                };
+                let canonical_file = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                let rel = canonical_file
+                    .strip_prefix(&canonical_base)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let content = fs::read_to_string(&file)?;
+                manifest
+                    .slabs
+                    .push(parse_slab_contract(&rel, &feature, &stem, &content));
+            }
+        }
+
+        let jobs_root = dir.join("jobs");
+        if jobs_root.is_dir() {
+            let mut rs_files = Vec::new();
+            collect_rs_recursive(&jobs_root, &mut rs_files)?;
+            rs_files.sort();
+            for file in rs_files {
+                if !is_discovered_job_file(&file) {
+                    continue;
+                }
+                let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let canonical_file = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                let rel = canonical_file
+                    .strip_prefix(&canonical_base)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let content = fs::read_to_string(&file)?;
+                manifest.jobs.push(parse_job_contract(&rel, stem, &content));
+            }
+        }
+    }
+
+    manifest.slabs.sort_by(|a, b| a.file.cmp(&b.file));
+    manifest.jobs.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(manifest)
+}
+
+fn build_manifest_from_git_ref(
+    app_dir: &Path,
+    git_ref: &str,
+) -> Result<StaticManifest, Box<dyn std::error::Error>> {
+    validate_git_ref(git_ref)?;
+
+    let prefix_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(app_dir)
+        .args(["rev-parse", "--show-prefix"])
+        .output()?;
+    if !prefix_out.status.success() {
+        return Err(format!(
+            "`slabs manifest --diff {git_ref}` failed: not a git repository and file does not exist"
+        )
+        .into());
+    }
+    let prefix = String::from_utf8_lossy(&prefix_out.stdout)
+        .trim()
+        .to_string();
+
+    let mut ls_cmd = std::process::Command::new("git");
+    ls_cmd
+        .arg("-C")
+        .arg(app_dir)
+        .args(["ls-tree", "-r", "--name-only", git_ref]);
+    if !prefix.is_empty() {
+        ls_cmd.arg("--").arg(&prefix);
+    }
+    let ls_out = ls_cmd.output()?;
+    if !ls_out.status.success() {
+        return Err(format!(
+            "`git ls-tree {git_ref}` failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        )
+        .into());
+    }
+
+    let mut manifest = StaticManifest::default();
+    for repo_path in String::from_utf8_lossy(&ls_out.stdout).lines() {
+        let trimmed = repo_path.trim();
+        if trimmed.is_empty()
+            || !Path::new(trimmed)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        {
+            continue;
+        }
+        let rel_str = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
+        let rel_path = Path::new(rel_str);
+
+        if is_discovered_slab_file(rel_path) {
+            if let Some((feature, stem, _)) = extract_slab_from_path(rel_path) {
+                let show_out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(app_dir)
+                    .args(["show", &format!("{git_ref}:{trimmed}")])
+                    .output()?;
+                if show_out.status.success() {
+                    let content = String::from_utf8_lossy(&show_out.stdout);
+                    manifest
+                        .slabs
+                        .push(parse_slab_contract(rel_str, &feature, &stem, &content));
+                }
+            }
+        } else if is_discovered_job_file(rel_path) {
+            if let Some(stem) = rel_path.file_stem().and_then(|s| s.to_str()) {
+                let show_out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(app_dir)
+                    .args(["show", &format!("{git_ref}:{trimmed}")])
+                    .output()?;
+                if show_out.status.success() {
+                    let content = String::from_utf8_lossy(&show_out.stdout);
+                    manifest
+                        .jobs
+                        .push(parse_job_contract(rel_str, stem, &content));
+                }
+            }
+        }
+    }
+
+    manifest.slabs.sort_by(|a, b| a.file.cmp(&b.file));
+    manifest.jobs.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(manifest)
+}
+
+fn diff_manifests(baseline: &StaticManifest, current: &StaticManifest) -> ManifestDiff {
+    let mut diff = ManifestDiff::default();
+
+    let base_slabs: BTreeMap<&str, &SlabContract> = baseline
+        .slabs
+        .iter()
+        .map(|s| (s.file.as_str(), s))
+        .collect();
+    let curr_slabs: BTreeMap<&str, &SlabContract> =
+        current.slabs.iter().map(|s| (s.file.as_str(), s)).collect();
+
+    for (file, curr) in &curr_slabs {
+        match base_slabs.get(file) {
+            None => diff.added_slabs.push((*curr).clone()),
+            Some(base) => {
+                let mut changes = Vec::new();
+                let mut security_warnings = Vec::new();
+
+                if base.method != curr.method {
+                    changes.push(format!("method: {} -> {}", base.method, curr.method));
+                }
+                if base.path != curr.path {
+                    changes.push(format!("path: {} -> {}", base.path, curr.path));
+                }
+                if base.auth != curr.auth {
+                    if auth_strength(&curr.auth) < auth_strength(&base.auth) {
+                        security_warnings.push(format!(
+                            "[SECURITY] auth weakened: {} -> {}",
+                            base.auth, curr.auth
+                        ));
+                    } else {
+                        changes.push(format!("auth: {} -> {}", base.auth, curr.auth));
+                    }
+                }
+                if base.skip_csrf != curr.skip_csrf {
+                    if !base.skip_csrf && curr.skip_csrf {
+                        security_warnings
+                            .push("[SECURITY] skip_csrf enabled: false -> true".to_string());
+                    } else {
+                        changes.push(format!(
+                            "skip_csrf: {} -> {}",
+                            base.skip_csrf, curr.skip_csrf
+                        ));
+                    }
+                }
+                if base.tables_read != curr.tables_read {
+                    changes.push(format!(
+                        "tables_read: [{}] -> [{}]",
+                        base.tables_read.join(", "),
+                        curr.tables_read.join(", ")
+                    ));
+                }
+                if base.tables_written != curr.tables_written {
+                    changes.push(format!(
+                        "tables_written: [{}] -> [{}]",
+                        base.tables_written.join(", "),
+                        curr.tables_written.join(", ")
+                    ));
+                }
+                if base.jobs_enqueued != curr.jobs_enqueued {
+                    changes.push(format!(
+                        "jobs_enqueued: [{}] -> [{}]",
+                        base.jobs_enqueued.join(", "),
+                        curr.jobs_enqueued.join(", ")
+                    ));
+                }
+                if base.has_tests != curr.has_tests {
+                    changes.push(format!(
+                        "has_tests: {} -> {}",
+                        base.has_tests, curr.has_tests
+                    ));
+                }
+
+                if !changes.is_empty() || !security_warnings.is_empty() {
+                    diff.changed_slabs.push(ChangedSlabEntry {
+                        file: (*file).to_string(),
+                        changes,
+                        security_warnings,
+                    });
+                }
+            }
+        }
+    }
+
+    for (file, base) in &base_slabs {
+        if !curr_slabs.contains_key(file) {
+            diff.removed_slabs.push((*base).clone());
+        }
+    }
+
+    let base_jobs: BTreeMap<&str, &JobContract> =
+        baseline.jobs.iter().map(|j| (j.file.as_str(), j)).collect();
+    let curr_jobs: BTreeMap<&str, &JobContract> =
+        current.jobs.iter().map(|j| (j.file.as_str(), j)).collect();
+
+    for (file, curr) in &curr_jobs {
+        match base_jobs.get(file) {
+            None => diff.added_jobs.push((*curr).clone()),
+            Some(base) => {
+                let mut changes = Vec::new();
+                if base.name != curr.name {
+                    changes.push(format!("name: {} -> {}", base.name, curr.name));
+                }
+                if base.tables_read != curr.tables_read {
+                    changes.push(format!(
+                        "tables_read: [{}] -> [{}]",
+                        base.tables_read.join(", "),
+                        curr.tables_read.join(", ")
+                    ));
+                }
+                if base.tables_written != curr.tables_written {
+                    changes.push(format!(
+                        "tables_written: [{}] -> [{}]",
+                        base.tables_written.join(", "),
+                        curr.tables_written.join(", ")
+                    ));
+                }
+                if base.jobs_enqueued != curr.jobs_enqueued {
+                    changes.push(format!(
+                        "jobs_enqueued: [{}] -> [{}]",
+                        base.jobs_enqueued.join(", "),
+                        curr.jobs_enqueued.join(", ")
+                    ));
+                }
+                if base.has_tests != curr.has_tests {
+                    changes.push(format!(
+                        "has_tests: {} -> {}",
+                        base.has_tests, curr.has_tests
+                    ));
+                }
+                if !changes.is_empty() {
+                    diff.changed_jobs.push(ChangedJobEntry {
+                        file: (*file).to_string(),
+                        changes,
+                    });
+                }
+            }
+        }
+    }
+
+    for (file, base) in &base_jobs {
+        if !curr_jobs.contains_key(file) {
+            diff.removed_jobs.push((*base).clone());
+        }
+    }
+
+    diff
+}
+
+fn format_tables_rw(reads: &[String], writes: &[String]) -> String {
+    match (reads.is_empty(), writes.is_empty()) {
+        (true, true) => "-".to_string(),
+        (false, true) => format!("R: {}", reads.join(", ")),
+        (true, false) => format!("W: {}", writes.join(", ")),
+        (false, false) => format!("R: {} | W: {}", reads.join(", "), writes.join(", ")),
+    }
+}
+
+fn format_manifest_table(manifest: &StaticManifest) -> String {
+    let mut out = String::new();
+    if manifest.slabs.is_empty() {
+        out.push_str("No slabs discovered.\n");
+    } else {
+        let rows: Vec<Vec<String>> = manifest
+            .slabs
+            .iter()
+            .map(|s| {
+                let auth_col = if s.skip_csrf {
+                    format!("{} (skip_csrf)", s.auth)
+                } else {
+                    s.auth.clone()
+                };
+                let jobs_col = if s.jobs_enqueued.is_empty() {
+                    "-".to_string()
+                } else {
+                    s.jobs_enqueued.join(", ")
+                };
+                vec![
+                    s.method.clone(),
+                    s.path.clone(),
+                    auth_col,
+                    format_tables_rw(&s.tables_read, &s.tables_written),
+                    jobs_col,
+                    if s.has_tests { "yes" } else { "no" }.to_string(),
+                    s.file.clone(),
+                ]
+            })
+            .collect();
+        out.push_str(&render_table(
+            &[
+                "METHOD",
+                "PATH",
+                "AUTH",
+                "TABLES (R/W)",
+                "JOBS",
+                "TESTS",
+                "FILE",
+            ],
+            &rows,
+            &[false, false, false, false, false, false, false],
+        ));
+    }
+
+    if !manifest.jobs.is_empty() {
+        out.push('\n');
+        let job_rows: Vec<Vec<String>> = manifest
+            .jobs
+            .iter()
+            .map(|j| {
+                let enq = if j.jobs_enqueued.is_empty() {
+                    "-".to_string()
+                } else {
+                    j.jobs_enqueued.join(", ")
+                };
+                vec![
+                    j.name.clone(),
+                    format_tables_rw(&j.tables_read, &j.tables_written),
+                    enq,
+                    if j.has_tests { "yes" } else { "no" }.to_string(),
+                    j.file.clone(),
+                ]
+            })
+            .collect();
+        out.push_str(&render_table(
+            &["JOB", "TABLES (R/W)", "ENQUEUES", "TESTS", "FILE"],
+            &job_rows,
+            &[false, false, false, false, false],
+        ));
+    }
+
+    out
+}
+
+fn format_manifest_diff(diff: &ManifestDiff) -> String {
+    if diff.is_empty() {
+        return "No manifest changes detected.\n".to_string();
+    }
+
+    let mut out = String::new();
+    for s in &diff.added_slabs {
+        let _ = writeln!(
+            out,
+            "+ ADDED   {} {} [{}] ({})",
+            s.method, s.path, s.auth, s.file
+        );
+    }
+    for s in &diff.removed_slabs {
+        let _ = writeln!(
+            out,
+            "- REMOVED {} {} [{}] ({})",
+            s.method, s.path, s.auth, s.file
+        );
+    }
+    for c in &diff.changed_slabs {
+        let mut parts = c.security_warnings.clone();
+        parts.extend(c.changes.clone());
+        let _ = writeln!(out, "~ CHANGED {}  {}", c.file, parts.join("; "));
+    }
+    for j in &diff.added_jobs {
+        let _ = writeln!(out, "+ ADDED   job {} ({})", j.name, j.file);
+    }
+    for j in &diff.removed_jobs {
+        let _ = writeln!(out, "- REMOVED job {} ({})", j.name, j.file);
+    }
+    for c in &diff.changed_jobs {
+        let _ = writeln!(out, "~ CHANGED {}  {}", c.file, c.changes.join("; "));
+    }
+    out
+}
+
+fn manifest_diff_to_json(diff: &ManifestDiff) -> Value {
+    let added_slabs: Vec<Value> = diff
+        .added_slabs
+        .iter()
+        .map(|s| json!({ "file": s.file, "method": s.method, "path": s.path, "auth": s.auth }))
+        .collect();
+    let removed_slabs: Vec<Value> = diff
+        .removed_slabs
+        .iter()
+        .map(|s| json!({ "file": s.file, "method": s.method, "path": s.path, "auth": s.auth }))
+        .collect();
+    let changed_slabs: Vec<Value> = diff
+        .changed_slabs
+        .iter()
+        .map(|c| {
+            json!({
+                "file": c.file,
+                "changes": c.changes,
+                "security_warnings": c.security_warnings,
+            })
+        })
+        .collect();
+    let added_jobs: Vec<Value> = diff
+        .added_jobs
+        .iter()
+        .map(|j| json!({ "file": j.file, "name": j.name }))
+        .collect();
+    let removed_jobs: Vec<Value> = diff
+        .removed_jobs
+        .iter()
+        .map(|j| json!({ "file": j.file, "name": j.name }))
+        .collect();
+    let changed_jobs: Vec<Value> = diff
+        .changed_jobs
+        .iter()
+        .map(|c| json!({ "file": c.file, "changes": c.changes }))
+        .collect();
+
+    json!({
+        "added_slabs": added_slabs,
+        "removed_slabs": removed_slabs,
+        "changed_slabs": changed_slabs,
+        "added_jobs": added_jobs,
+        "removed_jobs": removed_jobs,
+        "changed_jobs": changed_jobs,
+    })
+}
+
+fn run_manifest(
+    app_dir: &Path,
+    json_out: bool,
+    write_path: Option<&Path>,
+    diff_target: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let current = build_manifest(app_dir)?;
+
+    if let Some(target_path) = write_path {
+        if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let serialized = format!("{}\n", serde_json::to_string_pretty(&current.to_json())?);
+        fs::write(target_path, serialized)?;
+        println!("Wrote manifest snapshot to {}", target_path.display());
+        if diff_target.is_none() && !json_out {
+            return Ok(());
+        }
+    }
+
+    if let Some(target) = diff_target {
+        let candidate_path = Path::new(target);
+        let baseline = if candidate_path.is_file() {
+            let raw = fs::read_to_string(candidate_path)?;
+            let parsed: Value = serde_json::from_str(&raw)?;
+            StaticManifest::from_json(&parsed)?
+        } else {
+            build_manifest_from_git_ref(app_dir, target)?
+        };
+        let diff = diff_manifests(&baseline, &current);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&manifest_diff_to_json(&diff))?
+            );
+        } else {
+            print!("{}", format_manifest_diff(&diff));
+        }
+        return Ok(());
+    }
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&current.to_json())?);
+    } else {
+        print!("{}", format_manifest_table(&current));
+    }
+
     Ok(())
 }
 
@@ -4380,6 +7037,7 @@ Structure the file from top to bottom:
    - For any multi-step write or write with side effects, open `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE` on the single writer pool).
    - Use parameterized `sqlx::query` / `sqlx::query_as` only. Escape FTS5 search terms with `slabs::db::fts5_query`.
    - Enqueue background jobs inside the transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`.
+   - For shared form edits where stale saves could overwrite concurrent changes, use the opt-in **Optimistic Offline Lock** pattern: add `version INTEGER NOT NULL DEFAULT 1` to the table, run `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?`, and return `SlabError::conflict("record was modified by another user")` (`409 Conflict`) when `res.rows_affected() == 0`. Skip this pattern for append-only rows, hot counters, or CRDT collaborative documents.
    - Commit with `tx.commit().await?;`.
    - For HTML responses, render with `maud!`, `html::document(...)`, and `html::render_markdown(&untrusted_md)`. Avoid raw HTML; if a static snippet requires it, document why with `// slabs:allow-raw-html: <reason>`.
 
@@ -4392,7 +7050,10 @@ Add `#[cfg(test)] mod tests` at the bottom of the same slab file using `crate::t
 ```bash
 slabs css
 slabs fmt --check || slabs fmt
-slabs check --no-docs
+# Fast single-slab verification while iterating:
+slabs check --slab <feature>/<action> --explain
+# Full verification before opening a PR:
+slabs check --no-docs --explain
 ```
 "#;
 
@@ -4460,6 +7121,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Multi-step writes and domain writes paired with jobs or webhooks use `let mut tx = ctx.db.begin().await?;`.
 - All SQL uses parameterized binds (`.bind(...)`), with zero dynamic string interpolation.
 - FTS5 search queries sanitize user input through `slabs::db::fts5_query`.
+- Shared form updates use an opt-in Optimistic Offline Lock (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` on `rows_affected() == 0`) or `fingerprint` check when stale writes could overwrite data.
 - `schema.sql` matches the latest SQL in `migrations/`.
 
 ## Security and HTML
@@ -4474,7 +7136,8 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 
 - No `.unwrap()` or `.expect()` calls appear outside `#[cfg(test)]` in `slabs/` or `jobs/`.
 - Every new slab includes a co-located `#[cfg(test)] mod tests` block using `crate::test_app().await`.
-- Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs`.
+- Run `slabs manifest --diff HEAD` (or `--diff origin/main`) to inspect route, auth, table, and job diffs and catch `[SECURITY]` auth downgrades.
+- Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs --strict-explain`.
 "#;
 
 const SKILL_DEPLOY_APP: &str = r#"---
@@ -5145,8 +7808,8 @@ ENV SLABS_ENV=development
 
         let cargo_toml = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
         assert!(cargo_toml.contains("unsafe_code = \"forbid\""));
-        assert!(cargo_toml.contains("slabs-framework = \"0.4\""));
-        assert!(cargo_toml.contains("slabs-build = \"0.4\""));
+        assert!(cargo_toml.contains("slabs-framework = \"0.5\""));
+        assert!(cargo_toml.contains("slabs-build = \"0.5\""));
         assert!(!cargo_toml.contains("git = "));
 
         let bug_slab = fs::read_to_string(app_dir.join("slabs/support/report_bug.rs")).unwrap();
@@ -5498,5 +8161,418 @@ ENV SLABS_ENV=development
                 }
             }
         ));
+    }
+
+    #[test]
+    fn parses_v05_harness_cli_flags_and_builds_nextest_filters() {
+        let check_changed =
+            Cli::try_parse_from(["slabs", "check", "--changed", "--base", "origin/main"]).unwrap();
+        assert!(matches!(
+            check_changed.command,
+            Commands::Check {
+                changed: true,
+                base: Some(ref b),
+                slab: None,
+                explain: false,
+                strict_explain: false,
+                ..
+            } if b == "origin/main"
+        ));
+
+        let check_slab = Cli::try_parse_from([
+            "slabs",
+            "check",
+            "--slab",
+            "rooms/send_message",
+            "--strict-explain",
+        ])
+        .unwrap();
+        assert!(matches!(
+            check_slab.command,
+            Commands::Check {
+                changed: false,
+                slab: Some(ref s),
+                strict_explain: true,
+                ..
+            } if s == "rooms/send_message"
+        ));
+
+        let manifest_cmd = Cli::try_parse_from([
+            "slabs",
+            "manifest",
+            "--json",
+            "--write",
+            "manifest.json",
+            "--diff",
+            "HEAD",
+        ])
+        .unwrap();
+        assert!(matches!(
+            manifest_cmd.command,
+            Commands::Manifest {
+                json: true,
+                write: Some(_),
+                diff: Some(ref d),
+            } if d == "HEAD"
+        ));
+
+        let dev_eph =
+            Cli::try_parse_from(["slabs", "dev", "--ephemeral", "--bind", "127.0.0.1:4123"])
+                .unwrap();
+        assert!(matches!(
+            dev_eph.command,
+            Commands::Dev {
+                ephemeral: true,
+                bind: Some(ref b),
+                ..
+            } if b == "127.0.0.1:4123"
+        ));
+
+        assert_eq!(
+            parse_slab_selector("rooms/send_message").unwrap(),
+            ("rooms".to_string(), "send_message".to_string())
+        );
+        assert!(parse_slab_selector("rooms").is_err());
+        assert!(parse_slab_selector("rooms/send-message").is_err());
+        assert!(parse_slab_selector("rooms/a/b").is_err());
+
+        assert_eq!(
+            build_nextest_slab_filter(&[("rooms".into(), "send_message".into())]),
+            "test(discovered_slabs::rooms::send_message)"
+        );
+        assert_eq!(
+            build_nextest_slab_filter(&[
+                ("rooms".into(), "send_message".into()),
+                ("cards".into(), "create_card".into()),
+                ("rooms".into(), "send_message".into()),
+            ]),
+            "test(discovered_slabs::cards::create_card) | test(discovered_slabs::rooms::send_message)"
+        );
+
+        // Classify changed paths: slabs-only vs shared files
+        let tmp = temp_test_dir("changed_classify");
+        fs::create_dir_all(tmp.join("slabs/rooms")).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("slabs/rooms/send_message.rs"), "// ok\n").unwrap();
+        fs::write(tmp.join("slabs/rooms/_helper.rs"), "// helper\n").unwrap();
+        fs::write(tmp.join("src/lib.rs"), "// shared\n").unwrap();
+
+        assert_eq!(
+            classify_changed_paths(&tmp, &[]),
+            ChangedSelection::NoChanges
+        );
+
+        let only_slabs =
+            classify_changed_paths(&tmp, &[PathBuf::from("slabs/rooms/send_message.rs")]);
+        assert!(matches!(only_slabs, ChangedSelection::OnlySlabs(ref list) if list.len() == 1));
+
+        let helper_changed = classify_changed_paths(
+            &tmp,
+            &[
+                PathBuf::from("slabs/rooms/send_message.rs"),
+                PathBuf::from("slabs/rooms/_helper.rs"),
+            ],
+        );
+        assert!(matches!(
+            helper_changed,
+            ChangedSelection::SharedFilesChanged(_)
+        ));
+
+        let src_changed = classify_changed_paths(&tmp, &[PathBuf::from("src/lib.rs")]);
+        assert!(matches!(
+            src_changed,
+            ChangedSelection::SharedFilesChanged(_)
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn explain_check_catches_unindexed_scan_passes_indexed_and_honors_allow_annotation() {
+        let tmp = temp_test_dir("explain_gate");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/messages")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"explain_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            r"
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY NOT NULL,
+    room_id TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX idx_messages_room_id ON messages(room_id);
+",
+        )
+        .unwrap();
+
+        let bad_file = tmp.join("slabs/messages/search_unindexed.rs");
+        fs::write(
+            &bad_file,
+            r##"
+async fn handle(ctx: AppCtx, q: &str) {
+    let _ = sqlx::query_as::<_, (String,)>(
+        "SELECT id FROM messages WHERE body = ?"
+    );
+    // slabs:allow-scan: intentional small-table scan
+    let _ = sqlx::query(
+        r#"SELECT id FROM messages WHERE body LIKE ?"#
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    async fn test_query() {
+        let _ = sqlx::query("SELECT id FROM messages WHERE body = ?");
+    }
+}
+"##,
+        )
+        .unwrap();
+
+        let good_file = tmp.join("slabs/messages/list_indexed.rs");
+        fs::write(
+            &good_file,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("SELECT id, body FROM messages WHERE room_id = ?");
+}
+"#,
+        )
+        .unwrap();
+
+        let report = evaluate_explain_check(&tmp, &[bad_file.clone(), good_file.clone()])
+            .await
+            .unwrap();
+        assert_eq!(report.files_checked, 2);
+        // 1 unindexed + 1 indexed; allow-scan query and #[cfg(test)] query skipped
+        assert_eq!(report.queries_checked, 2);
+        assert_eq!(
+            report.findings.len(),
+            1,
+            "expected exactly 1 unindexed SCAN finding: {:?}",
+            report.findings
+        );
+        assert!(report.findings[0].plan_detail.contains("SCAN messages"));
+        assert!(
+            report.findings[0]
+                .index_hint
+                .contains("CREATE INDEX idx_messages_body ON messages(body);"),
+            "unexpected hint: {}",
+            report.findings[0].index_hint
+        );
+
+        // Non-strict mode succeeds; strict mode fails on the unindexed SCAN
+        assert!(
+            run_explain_check(&tmp, std::slice::from_ref(&bad_file), false)
+                .await
+                .is_ok()
+        );
+        assert!(run_explain_check(&tmp, &[bad_file], true).await.is_err());
+
+        // Indexed file passes strict mode cleanly
+        assert!(run_explain_check(&tmp, &[good_file], true).await.is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_builds_roundtrips_and_diffs_with_security_downgrade_detection() {
+        let tmp = temp_test_dir("manifest_diff");
+        fs::create_dir_all(tmp.join("slabs/rooms")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/admin")).unwrap();
+        fs::create_dir_all(tmp.join("jobs")).unwrap();
+
+        fs::write(
+            tmp.join("slabs/rooms/send_message.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/rooms/{room_id}/messages", handle)
+        .name("rooms.send_message")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+    let _ = sqlx::query("SELECT id FROM rooms WHERE id = ?");
+    let _ = sqlx::query("INSERT INTO messages (id, room_id) VALUES (?, ?)");
+    let _ = ctx.jobs.enqueue_in_tx(&mut tx, "notify_room", json!({})).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("slabs/admin/purge.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::delete("/api/admin/purge", handle)
+        .name("admin.purge")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_admin(&jar).await;
+    let _ = sqlx::query("DELETE FROM messages WHERE id = ?");
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join("jobs/notify_room.rs"),
+            r#"
+pub fn job() -> JobDef {
+    JobDef::new("notify_room", run)
+}
+async fn run(ctx: AppCtx) {
+    let _ = sqlx::query("SELECT id FROM rooms WHERE id = ?");
+}
+"#,
+        )
+        .unwrap();
+
+        let baseline = build_manifest(&tmp).unwrap();
+        assert_eq!(baseline.slabs.len(), 2);
+        assert_eq!(baseline.jobs.len(), 1);
+
+        let send = baseline
+            .slabs
+            .iter()
+            .find(|s| s.file == "slabs/rooms/send_message.rs")
+            .unwrap();
+        assert_eq!(send.method, "POST");
+        assert_eq!(send.path, "/api/rooms/{room_id}/messages");
+        assert_eq!(send.auth, "require_session");
+        assert!(!send.skip_csrf);
+        assert_eq!(send.tables_read, vec!["rooms"]);
+        assert_eq!(send.tables_written, vec!["messages"]);
+        assert_eq!(send.jobs_enqueued, vec!["notify_room"]);
+        assert!(send.has_tests);
+
+        // JSON snapshot round-trip
+        let roundtripped = StaticManifest::from_json(&baseline.to_json()).unwrap();
+        assert_eq!(roundtripped, baseline);
+
+        // Table output renders expected headers and values
+        let table = format_manifest_table(&baseline);
+        assert!(table.contains("METHOD"));
+        assert!(table.contains("TABLES (R/W)"));
+        assert!(table.contains("R: rooms | W: messages"));
+        assert!(table.contains("notify_room"));
+
+        // Mutate app: add a slab, remove admin/purge, weaken auth on send_message + enable skip_csrf
+        fs::remove_file(tmp.join("slabs/admin/purge.rs")).unwrap();
+        fs::write(
+            tmp.join("slabs/rooms/list_rooms.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/rooms", handle).name("rooms.list_rooms")
+}
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("SELECT id FROM rooms");
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("slabs/rooms/send_message.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/rooms/{room_id}/messages", handle)
+        .name("rooms.send_message")
+        .skip_csrf()
+}
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("INSERT INTO messages (id, room_id) VALUES (?, ?)");
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+
+        let current = build_manifest(&tmp).unwrap();
+        let diff = diff_manifests(&baseline, &current);
+        assert_eq!(diff.added_slabs.len(), 1);
+        assert_eq!(diff.removed_slabs.len(), 1);
+        assert_eq!(diff.changed_slabs.len(), 1);
+
+        let rendered = format_manifest_diff(&diff);
+        assert!(rendered.contains("+ ADDED"));
+        assert!(rendered.contains("slabs/rooms/list_rooms.rs"));
+        assert!(rendered.contains("- REMOVED"));
+        assert!(rendered.contains("slabs/admin/purge.rs"));
+        assert!(rendered.contains("~ CHANGED"));
+        assert!(rendered.contains("[SECURITY] auth weakened: require_session -> public"));
+        assert!(rendered.contains("[SECURITY] skip_csrf enabled: false -> true"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_sandbox_migrates_seeds_checkpoints_and_cleans_up() {
+        let app_dir = temp_test_dir("ephemeral_app");
+        fs::create_dir_all(app_dir.join("migrations")).unwrap();
+        fs::write(
+            app_dir.join("migrations/0001_init.sql"),
+            "CREATE TABLE items (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);\n",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("seeds.sql"),
+            "INSERT INTO items (id, name) VALUES ('itm_1', 'Seeded Widget');\n",
+        )
+        .unwrap();
+
+        let sandbox_dir = temp_test_dir("ephemeral_sandbox");
+        {
+            let _guard = SandboxDirGuard(sandbox_dir.clone());
+            let sandbox = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir)
+                .await
+                .unwrap();
+            assert!(sandbox.seeded);
+            assert!(sandbox.db_path.is_file());
+            assert!(sandbox.storage_dir.is_dir());
+
+            // Verify the migrated schema & seeded row persisted cleanly after checkpoint_and_close
+            let verify_db = Db::connect(&format!("sqlite://{}", sandbox.db_path.display()))
+                .await
+                .unwrap();
+            let schema_dump = verify_db.dump_schema_sql().await.unwrap();
+            assert!(schema_dump.contains("CREATE TABLE items"));
+            // Re-running the non-idempotent INSERT must fail with UNIQUE/PRIMARY KEY conflict,
+            // proving `seeds.sql` was applied and committed before checkpoint_and_close.
+            assert!(verify_db
+                .execute_sql_file(&app_dir.join("seeds.sql"))
+                .await
+                .is_err());
+            verify_db.checkpoint_and_close().await;
+        }
+        // Guard drop deletes the ephemeral sandbox directory
+        assert!(!sandbox_dir.exists());
+
+        // Without seeds.sql, seeded == false
+        fs::remove_file(app_dir.join("seeds.sql")).unwrap();
+        let sandbox_dir_2 = temp_test_dir("ephemeral_sandbox_unseeded");
+        let sandbox_2 = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir_2)
+            .await
+            .unwrap();
+        assert!(!sandbox_2.seeded);
+
+        let key = ephemeral_secret_key();
+        assert_eq!(key.len(), 64);
+        assert_ne!(key, ephemeral_secret_key());
+
+        let bind_addr = pick_ephemeral_bind_addr(None).unwrap();
+        assert!(bind_addr.starts_with("127.0.0.1:"));
+
+        let _ = fs::remove_dir_all(&sandbox_dir_2);
+        let _ = fs::remove_dir_all(&app_dir);
     }
 }

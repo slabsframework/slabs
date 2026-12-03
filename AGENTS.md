@@ -30,7 +30,7 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (and `sl
    - In-memory test databases (`sqlite::memory:`) share one connection across both pools automatically.
 4. **Commit side effects atomically.** Enqueue background jobs inside the domain transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`, queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`, and write audit entries with `ctx.audit.record_in_tx(&mut tx, ...)`. `ctx.mail.send(...)` writes outside your transaction, so enqueue a job inside `tx` when email delivery must be atomic with a database write.
 5. **System tables managed by Slabs.** Slabs creates and migrates 12 tables on boot: `slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, and `slabs_incidents`. User accounts live in the application's own `users` table.
-6. **Verify query plans in tests.** Use `Db::explain_query_plan` inside co-located tests to confirm slow queries use an index (`USING INDEX`) instead of a SQLite `SCAN` full table scan.
+6. **Verify query plans and guard concurrent form edits.** Use `Db::explain_query_plan` inside co-located tests or run `slabs check --explain` (and `--strict-explain` in CI) to catch accidental SQLite `SCAN` full table scans (annotate intentional scans with `// slabs:allow-scan: <reason>`). For shared form edits where stale writes could clobber concurrent changes, use the opt-in **Optimistic Offline Lock** pattern (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` `409 Conflict` when `rows_affected() == 0`); skip it for append-only rows, hot counters, or CRDT collaborative documents.
 
 ## HTTP, auth, and security rules
 
@@ -65,6 +65,17 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (and `sl
 ```bash
 # Run the full 6-step CI suite (fmt, [security] scan, clippy, rustdoc, doctests, nextest)
 mise exec -- cargo run -q -p slabs-cli -- check
+
+# Run fast selective verification on a single slab or git-modified slabs, with optional query-plan gate
+mise exec -- cargo run -q -p slabs-cli -- check --slab rooms/send_message --explain
+mise exec -- cargo run -q -p slabs-cli -- check --changed --base origin/main --strict-explain
+
+# Inspect or diff route, auth, table, and job contracts without compiling
+mise exec -- cargo run -q -p slabs-cli -- manifest
+mise exec -- cargo run -q -p slabs-cli -- manifest --diff origin/main
+
+# Boot an isolated, migrated, seeded ephemeral preview sandbox on a free localhost port
+mise exec -- cargo run -q -p slabs-cli -- dev --ephemeral
 
 # Run local environment and security diagnostics
 mise exec -- cargo run -q -p slabs-cli -- doctor

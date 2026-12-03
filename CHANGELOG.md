@@ -4,6 +4,17 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- **Sub-second selective verification (`slabs check --slab <feature>/<action>` and `slabs check --changed [--base <ref>]`):** Runs `rustfmt --edition 2021 --check`, `[security]` static analysis, optional query-plan checks, and targeted `cargo nextest run -E 'test(discovered_slabs::<feature>::<action>)'` (with automatic `cargo test` fallback) when only slab files change, and falls back cleanly to the full verification suite whenever shared files (`src/`, `migrations/`, `Cargo.toml`, `crates/`) change.
+- **CI-time SQL query-plan gate (`slabs check --explain` and `--strict-explain`):** Boots an ephemeral in-memory SQLite database migrated from `migrations/` (or `schema.sql`), extracts static `SELECT`/`WITH` literals from `sqlx::query*` calls in non-test `slabs/` and `jobs/` code, runs `Db::explain_query_plan`, reports unindexed full-table `SCAN`s with suggested `CREATE INDEX` hints (honoring `// slabs:allow-scan: <reason>`), and fails CI when `--strict-explain` is set.
+- **Comprehension-first route and contract diff (`slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]`):** Deterministically parses discovered slabs and jobs without compiling to print or snapshot routes, auth guards, `skip_csrf`, tables read and written, enqueued jobs, and test coverage, and diffs against a JSON snapshot or git ref with `[SECURITY]` alerts on auth guard weakening or newly enabled `skip_csrf`.
+- **Ephemeral seeded preview sandbox (`slabs dev --ephemeral`):** Creates an isolated `0700` temp directory (`/tmp/slabs-ephemeral-<ulid>`), migrates and seeds an ephemeral SQLite database (`seeds.sql`), checkpoints WAL cleanly, binds an available localhost port with a fresh random 32-byte hex `SLABS_SECRET_KEY`, emits machine-readable `SLABS_EPHEMERAL_URL`, `SLABS_EPHEMERAL_DB`, and `SLABS_EPHEMERAL_SEEDED` lines, and cleans up the sandbox on exit.
+- **Optimistic Offline Lock documentation:** Documented the opt-in `version INTEGER NOT NULL DEFAULT 1` + `WHERE id = ? AND version = ?` + `rows_affected() == 0` -> `SlabError::conflict(...)` (`409 Conflict`) pattern for shared form edits (and when to skip it) across `DOCTRINE.md`, `AGENTS.md`, `skills/add-slab/SKILL.md`, `skills/review-slab/SKILL.md`, and bundled starter skills.
+- Updated `slabs new app` starter dependency versions to `slabs-framework = "0.5"` and `slabs-build = "0.5"`.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

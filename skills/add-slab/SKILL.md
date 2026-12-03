@@ -36,6 +36,7 @@ Structure the file from top to bottom:
    - For any multi-step write or write with side effects, open `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE` on the single writer pool).
    - Use parameterized `sqlx::query` / `sqlx::query_as` only. Never build SQL strings with `format!(` or `+`. Escape FTS5 search terms with `slabs::db::fts5_query`.
    - Enqueue background jobs inside the transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`. Never rely on `ctx.mail.send(...)` being atomic with `tx`; enqueue a job instead.
+   - For shared form edits where stale saves could overwrite concurrent changes, use the opt-in **Optimistic Offline Lock** pattern: add `version INTEGER NOT NULL DEFAULT 1` to the table, run `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?`, and return `SlabError::conflict("record was modified by another user")` (`409 Conflict`) when `res.rows_affected() == 0`. Use this pattern for shared form edits only; skip it for append-only rows, hot counters, or CRDT collaborative documents.
    - Commit with `tx.commit().await?;`.
    - For HTML responses, render with `maud!`, `html::document(title, &ctx.assets.stylesheet_urls(), &ctx.assets.behavior_urls(), body)`, and `html::render_markdown(&untrusted_md)` for user-authored Markdown. Avoid `PreEscaped(`; if a trusted static snippet requires it, document why on the same or preceding line with `// slabs:allow-raw-html: <reason>`.
 
@@ -52,5 +53,13 @@ Run these commands from the application directory:
 slabs css
 
 slabs fmt --check || slabs fmt
-slabs check --no-docs
+
+# Fast targeted verification while iterating on one slab
+slabs check --slab <feature>/<action> --explain
+
+# Or check only git-modified slabs (falls back to full suite if shared files changed)
+slabs check --changed --explain
+
+# Full verification before opening a pull request
+slabs check --no-docs --explain
 ```

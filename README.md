@@ -138,7 +138,7 @@ Slabs ships five procedural skills in [`skills/`](skills/) for AI coding agents 
 | `slabs-realtime` | In-process broadcast hub for SSE streams (`publish_html`, `publish_json`), WebSockets, and `Presence` tracking. |
 | `slabs-webhooks` | HMAC-SHA256 signed outbound and inbound webhooks with transactional dispatch and DNS-resolving SSRF blocking. |
 | `slabs-test` | Ephemeral in-memory `TestApp::boot` helper for isolated parallel slab tests. |
-| `slabs-cli` | `slabs` CLI for app and slab generation, `[security]` static analysis, `doctor`, `deploy init`, `incidents`, formatting, database tasks, Tailwind builds, and live dev. |
+| `slabs-cli` | `slabs` CLI for app and slab generation, selective verification (`--changed`, `--slab`), `[security]` static analysis, `EXPLAIN QUERY PLAN` gating (`--explain`), route/contract `manifest --diff`, ephemeral seeded sandboxes (`dev --ephemeral`), `doctor`, `deploy init`, `incidents`, formatting, database tasks, and Tailwind builds. |
 
 ## CLI commands
 
@@ -151,11 +151,12 @@ Run the CLI from this workspace with `mise exec -- cargo run -p slabs-cli -- [--
 | `slabs new bug-report [--feature support] [--name report_bug]` | Create an editable, zero-JS multipart user bug-report slab with Basecoat form helper, scoped attachment storage, and co-located tests. |
 | `slabs new job <name>` | Create `jobs/<name>.rs` without editing any existing file. |
 | `slabs fmt [--check]` | Format the crate and all auto-discovered files under `slabs/` and `jobs/`. |
-| `slabs check [--workspace] [--no-docs]` | Run the 6-step CI suite (formatting, `[security]` static scan, Clippy `-D warnings`, Rustdoc `-D warnings`, doctests, and `cargo nextest` or `cargo test`). |
+| `slabs check [--workspace] [--no-docs] [--changed [--base <ref>]] [--slab <feature>/<action>] [--explain] [--strict-explain]` | Run the 6-step CI suite (formatting, `[security]` static scan, optional SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, Rustdoc `-D warnings`, doctests, and `cargo nextest` or `cargo test`), or run sub-second selective verification on a single slab or git-modified slabs. |
+| `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]` | Deterministically parse discovered slabs and jobs into an aligned architectural table or JSON snapshot (routes, auth guards, tables read/written, jobs enqueued, tests) and diff against a snapshot or git ref with `[SECURITY]` auth-weakening flags. |
 | `slabs doctor` | Verify Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and security scan summary. |
 | `slabs deploy init --target <kamal\|fly\|vps> [--db <sqlite\|postgres>]` | Generate database-aware zero-downtime deployment templates (`config/deploy.yml`, `fly.toml`, or `deploy/Caddyfile` + hardened `systemd` unit). |
 | `slabs incidents <list\|show\|resolve\|perf>` | Inspect active, open, reopened, resolved, or all incidents from `/_slabs/incidents`, view full detail and `repro_test` skeletons, mark incidents resolved with a commit SHA, or print per-route latency percentiles (`p50`/`p95`/`p99`/`max`) ranked slowest first from `/_slabs/metrics`. |
-| `slabs dev` | Run standalone Tailwind CSS v4 `--watch` alongside `cargo watch` (or `cargo run`). |
+| `slabs dev [--ephemeral]` | Run standalone Tailwind CSS v4 `--watch` alongside `cargo watch` (or `cargo run`), or boot an isolated migrated and seeded preview sandbox on a free localhost port with `--ephemeral` and delete it on exit. |
 | `slabs css [--watch]` | Compile `assets/input.css` to `assets/styles/app.css` with Tailwind CSS v4. |
 | `slabs db migrate` | Apply SQL migrations from `migrations/` to SQLite or PostgreSQL. |
 | `slabs db dump-schema` | Write the live database schema snapshot to `schema.sql`. |

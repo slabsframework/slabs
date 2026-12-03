@@ -21,6 +21,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - All SQL uses parameterized binds (`.bind(...)`), with zero `format!(` or `+` concatenation inside `sqlx::query(`, `sqlx::query_as(`, or `sqlx::raw_sql(`.
 - FTS5 search queries sanitize user input through `slabs::db::fts5_query`.
 - `ctx.mail.send(...)` is not called inside a `tx` block with the expectation of rollback; atomic mail delivery enqueues a job via `ctx.jobs.enqueue_in_tx(&mut tx, ...)`.
+- Static read queries avoid unindexed full-table scans (`slabs check --explain` or `--strict-explain`), and any intentional table scan carries `// slabs:allow-scan: <reason>` on the same or preceding line.
 - `schema.sql` matches the latest SQL in `migrations/`.
 
 ## Security and HTML
@@ -32,11 +33,12 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Blob download slabs set safe `Content-Disposition` headers for untrusted uploads and do not serve user HTML or SVG inline under the app origin.
 - No hardcoded secrets (`sk_live_`, `re_` API keys, PEM `-----BEGIN ` headers, or `dev-only-change-me-in-production`) exist anywhere in source or config files.
 - `Cargo.toml` enforces `unsafe_code = "forbid"`, and no `unsafe {`, `unsafe fn`, or `#![allow(unsafe_code)]` appears in the codebase.
-- Optimistic concurrency or sync writes validate `fingerprint` when stale updates could overwrite data.
+- Shared form edits that risk overwriting concurrent updates use an opt-in Optimistic Offline Lock (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` `409 Conflict` when `rows_affected() == 0`) or a `fingerprint` check. Skip optimistic locks on append-only rows, hot counters, and CRDT collaborative documents.
 
 ## Reliability, formatting, and tests
 
 - No `.unwrap()` or `.expect(` calls appear outside `#[cfg(test)]` in `slabs/` or `jobs/`.
 - Every new slab includes a co-located `#[cfg(test)] mod tests` block using `crate::test_app().await`.
+- Run `slabs manifest --diff HEAD` (or `--diff origin/main`) to review added, removed, and changed routes, tables, and jobs and confirm zero `[SECURITY]` auth guard downgrades.
 - Run `slabs fmt --check` (instead of `cargo fmt --check` alone, which skips `slabs/` and `jobs/`).
-- Run `slabs doctor` and `slabs check --no-docs` (includes `[security]` static scan, Clippy `-D warnings`, and parallel tests).
+- Run `slabs doctor` and `slabs check --no-docs --strict-explain` (includes `[security]` static scan, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
