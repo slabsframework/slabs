@@ -4,35 +4,28 @@
 <script>
 (function () {
   var html = document.documentElement;
-  var saved = null;
+  var pref = "system";
   try {
-    saved = localStorage.getItem("slabs-theme");
-    if (saved !== "light" && saved !== "dark") {
-      var legacy = localStorage.getItem("mdbook-theme");
-      if (legacy === "coal" || legacy === "navy" || legacy === "ayu") {
-        saved = "dark";
-        localStorage.setItem("slabs-theme", "dark");
-        localStorage.setItem("mdbook-theme", "coal");
-      } else if (legacy === "light" || legacy === "rust") {
-        saved = "light";
-        localStorage.setItem("slabs-theme", "light");
-        localStorage.setItem("mdbook-theme", "light");
-      } else {
-        saved = null;
-      }
-    } else {
-      localStorage.setItem("mdbook-theme", saved === "dark" ? "coal" : "light");
+    var saved = localStorage.getItem("slabs-theme");
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      pref = saved;
     }
   } catch (_) {}
 
-  var effective =
-    saved ||
-    (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+  var systemTheme =
+    window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
       ? "dark"
-      : "light");
+      : "light";
+  var effective = pref === "system" ? systemTheme : pref;
   var mdbookClass = effective === "dark" ? "coal" : "light";
+
+  try {
+    localStorage.setItem("mdbook-theme", mdbookClass);
+  } catch (_) {}
+
   html.classList.remove("light", "rust", "coal", "navy", "ayu");
   html.classList.add(mdbookClass);
   html.setAttribute("data-theme", effective);
+  html.setAttribute("data-theme-pref", pref);
 })();
 </script>

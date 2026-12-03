@@ -192,7 +192,7 @@ Put your formatting, security scan, Clippy, Tailwind, and `cargo nextest` comman
 @AGENTS.md
 ```
 
-See [Use Slabs agent skills in your workflow](../operations/agent-skills.md) to pair those always-on rules with the five Slabs skills.
+See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the five Slabs skills.
 
 ## Run isolated tests with `cargo-nextest`
 

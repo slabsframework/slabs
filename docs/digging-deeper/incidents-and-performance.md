@@ -181,4 +181,4 @@ slabs incidents show inc_01JXYZ...
 slabs incidents resolve inc_01JXYZ... --sha 8a4f2c1
 ```
 
-Pair these commands with [`skills/fix-incident/SKILL.md`](agent-skills.md) so a coding agent pulls the active inbox with `slabs incidents list --json`, inspects `slabs incidents show <id>`, opens only `source_file` and `schema.sql`, pastes and completes the `repro_test` regression test, implements the fix, runs `slabs check`, and calls `slabs incidents resolve <id> --sha <sha>`.
+Pair these commands with [`skills/fix-incident/SKILL.md`](../getting-started/agent-skills.md) so a coding agent pulls the active inbox with `slabs incidents list --json`, inspects `slabs incidents show <id>`, opens only `source_file` and `schema.sql`, pastes and completes the `repro_test` regression test, implements the fix, runs `slabs check`, and calls `slabs incidents resolve <id> --sha <sha>`.

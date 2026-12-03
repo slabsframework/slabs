@@ -31,15 +31,17 @@ sh scripts/build-llms.sh book
 
 ## Documentation layout
 
-Pages in `docs/` are grouped into six topic sections:
+Pages in `docs/` are organized into eight sections:
 
 | Section | Directory | Topics |
 | --- | --- | --- |
-| Getting Started | `docs/getting-started/` | First app walkthrough, eight Slabs principles, directory structure, local checks and CI, and production deployment. |
-| The Basics | `docs/basics/` | Server HTML with Maud, Tailwind v4, Basecoat, HTMX, Idiomorph, Alpine, and live SSE and WebSocket updates. |
-| Database | `docs/database/` | SQLite WAL split pools, raw SQL verification, migrations, domain `schema.sql`, atomic transactions, jobs, and streaming blobs. |
-| Security | `docs/security/` | Sessions, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits. |
-| Operations and AI Agents | `docs/operations/` | Runtime incidents, user bug reports, per-route metrics, offline docs CLI, and bundled agent skills. |
+| Getting Started | `docs/getting-started/` | First app walkthrough, typed `AppConfig` and env configuration, agentic development and skills, local checks and CI, and deployment. |
+| Architectural Principles | `docs/architecture/` | The eight principles, directory structure and compile-time discovery, and the request lifecycle. |
+| The Basics | `docs/basics/` | Routing and slabs (`SlabDef`), server HTML with Maud, Tailwind, Basecoat, HTMX, Idiomorph, Alpine, and live SSE and WebSockets. |
+| Digging Deeper | `docs/digging-deeper/` | Atomic transactions, background jobs, auto-discovered schedules, streaming blobs, runtime incidents, and performance metrics. |
+| Database | `docs/database/` | SQLite WAL split pools, raw SQL verification, migrations, and domain-only `schema.sql`. |
+| Security | `docs/security/` | Sessions, `.public()` enforcement, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits. |
+| Tutorials | `docs/tutorials/` | Four-part Store series: Create a store, Sign up and settings, User wishlists, and Product reviews. |
 | Reference | `docs/reference/` | All 16 workspace crates and `AppCtx`, CLI subcommands, environment variables, SQLite system tables, error codes, and glossary. |
 
 ## Versioned snapshots and agent exports

@@ -252,6 +252,6 @@ Open `http://127.0.0.1:3000`. Submit a note and watch HTMX prepend it without a 
 
 ## Using an AI coding agent?
 
-`slabs new app` already placed five procedural skills in `.agents/skills/` (with a `.claude/skills` symlink). Once you understand the flow above, ask your agent to use `add-migration`, `add-slab`, or `review-slab` for day-to-day features. See [Use Slabs agent skills in your workflow](../operations/agent-skills.md) for the full skill list.
+`slabs new app` already placed five procedural skills in `.agents/skills/` (with a `.claude/skills` symlink). Once you understand the flow above, ask your agent to use `add-migration`, `add-slab`, or `review-slab` for day-to-day features. See [Use Slabs agent skills in your workflow](agent-skills.md) for the full skill list.
 
 Next, follow [Add live updates with SSE, HTMX, and Idiomorph](../basics/realtime.md) to push live DOM updates and online presence to every connected browser.

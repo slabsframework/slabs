@@ -406,12 +406,14 @@ pre,
 .slabs-theme-toggle svg {
   width: 16px;
   height: 16px;
-  display: block;
+  display: none;
 }
 
-html[data-theme="dark"] .slabs-theme-toggle .slabs-icon-moon,
-html[data-theme="light"] .slabs-theme-toggle .slabs-icon-sun {
-  display: none;
+html[data-theme-pref="system"] .slabs-theme-toggle .slabs-icon-system,
+html:not([data-theme-pref]) .slabs-theme-toggle .slabs-icon-system,
+html[data-theme-pref="light"] .slabs-theme-toggle .slabs-icon-sun,
+html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
+  display: block;
 }
 
 /* Outdated version notice banner */

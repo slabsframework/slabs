@@ -5,30 +5,43 @@
 # Getting Started
 
 - [Build your first app](getting-started/first-app.md)
-- [Architectural principles](getting-started/principles.md)
-- [Directory structure](getting-started/directory-structure.md)
+- [Configuration](getting-started/configuration.md)
+- [Agentic development](getting-started/agent-skills.md)
 - [Development and CI](getting-started/development.md)
 - [Deployment](getting-started/deployment.md)
 
+# Architectural Principles
+
+- [The eight principles](architecture/principles.md)
+- [Directory structure](architecture/directory-structure.md)
+- [Request lifecycle](architecture/request-lifecycle.md)
+
 # The Basics
 
+- [Routing and slabs](basics/routing-and-slabs.md)
 - [Server HTML and frontend](basics/html-and-frontend.md)
 - [Real-time SSE and WebSockets](basics/realtime.md)
+
+# Digging Deeper
+
+- [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md)
+- [Incidents and performance](digging-deeper/incidents-and-performance.md)
 
 # Database
 
 - [SQLite WAL split pools](database/sqlite-wal.md)
 - [Raw SQL, migrations, and schema](database/sql-and-migrations.md)
-- [Transactions, jobs, and blobs](database/transactions-and-jobs.md)
 
 # Security
 
 - [Authentication, CSRF, and rate limits](security/authentication.md)
 
-# Operations and AI Agents
+# Tutorials
 
-- [Incidents, bug reports, and metrics](operations/incidents-and-performance.md)
-- [Agent skills and workflows](operations/agent-skills.md)
+- [Create a store](tutorials/create-a-store.md)
+- [Sign up and settings](tutorials/sign-up-and-settings.md)
+- [User wishlists](tutorials/user-wishlists.md)
+- [Product reviews](tutorials/product-reviews.md)
 
 # Reference
 

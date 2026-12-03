@@ -11,12 +11,12 @@
   var MDBOOK_VERSION = "v0.5.4";
   var DOCS_SITE_PREFIX = "/slabs-docs";
 
-  function getSavedTheme() {
+  function getSavedPreference() {
     try {
       var v = localStorage.getItem("slabs-theme");
-      if (v === "light" || v === "dark") return v;
+      if (v === "light" || v === "dark" || v === "system") return v;
     } catch (_) {}
-    return null;
+    return "system";
   }
 
   function getSystemTheme() {
@@ -25,13 +25,24 @@
       : "light";
   }
 
-  function applyTheme(mode, persist) {
+  function nextPreference(currentPref) {
+    var order =
+      getSystemTheme() === "dark"
+        ? ["system", "light", "dark"]
+        : ["system", "dark", "light"];
+    var idx = order.indexOf(currentPref);
+    return order[(idx + 1) % order.length];
+  }
+
+  function applyTheme(pref, persist) {
     var html = document.documentElement;
+    var mode = pref === "system" ? getSystemTheme() : pref;
     var mdbookClass = mode === "dark" ? "coal" : "light";
 
     html.classList.remove("light", "rust", "coal", "navy", "ayu");
     html.classList.add(mdbookClass);
     html.setAttribute("data-theme", mode);
+    html.setAttribute("data-theme-pref", pref);
 
     var hlLight = document.getElementById("mdbook-highlight-css");
     var hlDark = document.getElementById("mdbook-tomorrow-night-css");
@@ -47,17 +58,23 @@
 
     if (persist) {
       try {
-        localStorage.setItem("slabs-theme", mode);
+        localStorage.setItem("slabs-theme", pref);
         localStorage.setItem("mdbook-theme", mdbookClass);
       } catch (_) {}
     }
 
     var toggleBtn = document.getElementById("slabs-theme-toggle");
     if (toggleBtn) {
-      var nextLabel = mode === "dark" ? "Switch to light theme" : "Switch to dark theme";
-      toggleBtn.setAttribute("aria-label", nextLabel);
-      toggleBtn.setAttribute("title", nextLabel);
-      toggleBtn.setAttribute("aria-pressed", mode === "dark" ? "true" : "false");
+      var next = nextPreference(pref);
+      var labels = {
+        system: "Theme: System (click to switch to " + next + ")",
+        light: "Theme: Light (click to switch to " + next + ")",
+        dark: "Theme: Dark (click to switch to " + next + ")",
+      };
+      var label = labels[pref] || labels.system;
+      toggleBtn.setAttribute("aria-label", label);
+      toggleBtn.setAttribute("title", label);
+      toggleBtn.setAttribute("data-theme-pref", pref);
     }
   }
 
@@ -151,6 +168,11 @@
     btn.className = "slabs-theme-toggle";
     btn.type = "button";
     btn.innerHTML =
+      '<svg class="slabs-icon-system" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="2" y="3" width="20" height="14" rx="2.5"></rect>' +
+      '<line x1="2.5" y1="13.5" x2="21.5" y2="13.5"></line>' +
+      '<path d="M9.5 17L8 21h8l-1.5-4"></path>' +
+      "</svg>" +
       '<svg class="slabs-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
       '<circle cx="12" cy="12" r="4"></circle>' +
       '<path d="M12 2v2"></path><path d="M12 20v2"></path>' +
@@ -163,8 +185,8 @@
       "</svg>";
 
     btn.addEventListener("click", function () {
-      var current = document.documentElement.getAttribute("data-theme") || getSystemTheme();
-      var next = current === "dark" ? "light" : "dark";
+      var currentPref = document.documentElement.getAttribute("data-theme-pref") || getSavedPreference();
+      var next = nextPreference(currentPref);
       applyTheme(next, true);
     });
 
@@ -449,16 +471,16 @@
 
     renderPageNavAndFooter(loc);
 
-    // Apply initial theme (explicit user choice or system preference).
-    var initial = getSavedTheme() || getSystemTheme();
-    applyTheme(initial, false);
+    // Apply initial theme preference (defaults to system).
+    var initialPref = getSavedPreference();
+    applyTheme(initialPref, false);
 
-    // Follow OS theme changes when no explicit override is saved.
+    // Follow OS theme changes whenever preference is "system".
     if (window.matchMedia) {
       var mq = window.matchMedia("(prefers-color-scheme: dark)");
-      var onChange = function (e) {
-        if (!getSavedTheme()) {
-          applyTheme(e.matches ? "dark" : "light", false);
+      var onChange = function () {
+        if (getSavedPreference() === "system") {
+          applyTheme("system", false);
         }
       };
       if (typeof mq.addEventListener === "function") {

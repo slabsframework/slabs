@@ -9,10 +9,12 @@ mkdir -p "$BOOK_DIR/raw"
 cp -R \
     "$DOCS_DIR/introduction.md" \
     "$DOCS_DIR/getting-started" \
+    "$DOCS_DIR/architecture" \
     "$DOCS_DIR/basics" \
+    "$DOCS_DIR/digging-deeper" \
     "$DOCS_DIR/database" \
     "$DOCS_DIR/security" \
-    "$DOCS_DIR/operations" \
+    "$DOCS_DIR/tutorials" \
     "$DOCS_DIR/reference" \
     "$BOOK_DIR/raw/"
 
@@ -52,26 +54,37 @@ emit_section() {
 emit_section "Getting Started" \
     "introduction.md" \
     "getting-started/first-app.md" \
-    "getting-started/principles.md" \
-    "getting-started/directory-structure.md" \
+    "getting-started/configuration.md" \
+    "getting-started/agent-skills.md" \
     "getting-started/development.md" \
     "getting-started/deployment.md"
 
+emit_section "Architectural Principles" \
+    "architecture/principles.md" \
+    "architecture/directory-structure.md" \
+    "architecture/request-lifecycle.md"
+
 emit_section "The Basics" \
+    "basics/routing-and-slabs.md" \
     "basics/html-and-frontend.md" \
     "basics/realtime.md"
 
+emit_section "Digging Deeper" \
+    "digging-deeper/transactions-and-jobs.md" \
+    "digging-deeper/incidents-and-performance.md"
+
 emit_section "Database" \
     "database/sqlite-wal.md" \
-    "database/sql-and-migrations.md" \
-    "database/transactions-and-jobs.md"
+    "database/sql-and-migrations.md"
 
 emit_section "Security" \
     "security/authentication.md"
 
-emit_section "Operations and AI Agents" \
-    "operations/incidents-and-performance.md" \
-    "operations/agent-skills.md"
+emit_section "Tutorials" \
+    "tutorials/create-a-store.md" \
+    "tutorials/sign-up-and-settings.md" \
+    "tutorials/user-wishlists.md" \
+    "tutorials/product-reviews.md"
 
 emit_section "Reference" \
     "reference/crates-and-appctx.md" \
@@ -186,7 +199,7 @@ build_version() {
         fi
     else
         mkdir -p "$dest_dir/raw"
-        for item in introduction.md getting-started basics database security operations reference tutorials how-to explanation; do
+        for item in introduction.md getting-started architecture basics digging-deeper database security operations tutorials reference how-to explanation; do
             if [ -e "$tmp_dir/docs/$item" ]; then
                 cp -R "$tmp_dir/docs/$item" "$dest_dir/raw/"
             fi
