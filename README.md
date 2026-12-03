@@ -18,13 +18,13 @@ Slabs is a full-stack Rust web framework built around self-contained route files
 
 Slabs pairs Axum, SQLx, and SQLite WAL with built-in tools for common web application tasks:
 
-- [Compile-time route, job, and schedule discovery](https://sogamoso.github.io/slabs-docs/getting-started/directory-structure.html) under `slabs/` and `jobs/`.
+- [Compile-time route, job, and schedule discovery](https://sogamoso.github.io/slabs-docs/architecture/directory-structure.html) under `slabs/` and `jobs/`.
 - [Split SQLite WAL read and write pools](https://sogamoso.github.io/slabs-docs/database/sqlite-wal.html) with explicit `BEGIN IMMEDIATE` transactions.
 - [Offline SQL schema validation and query-plan checks](https://sogamoso.github.io/slabs-docs/database/sql-and-migrations.html) inside `slabs check`.
 - [Server-rendered HTML with Maud, Tailwind CSS, Basecoat, HTMX, Idiomorph, and Alpine](https://sogamoso.github.io/slabs-docs/basics/html-and-frontend.html) with no Node.js runtime.
 - [Session cookies, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits](https://sogamoso.github.io/slabs-docs/security/authentication.html) on `AppCtx`.
-- [Transactional background jobs, streaming blob storage, SSE, and WebSockets](https://sogamoso.github.io/slabs-docs/database/transactions-and-jobs.html).
-- [Active incident tracking and per-route latency metrics](https://sogamoso.github.io/slabs-docs/operations/incidents-and-performance.html) stored in SQLite.
+- [Transactional background jobs, streaming blob storage, SSE, and WebSockets](https://sogamoso.github.io/slabs-docs/digging-deeper/transactions-and-jobs.html).
+- [Active incident tracking and per-route latency metrics](https://sogamoso.github.io/slabs-docs/digging-deeper/incidents-and-performance.html) stored in SQLite.
 
 ## Learning Slabs
 
