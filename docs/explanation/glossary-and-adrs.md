@@ -9,12 +9,12 @@ This page defines core Slabs terms and records the architecture decisions behind
 | `AppCtx` | Cheap-to-clone runtime state struct passed to every HTTP slab (`State<AppCtx>`) and background job (`AppCtx`). Holds handles to `config`, `db`, `auth`, `jobs`, `mail`, `storage`, `cache`, `realtime`, `webhooks`, `assets`, `rate_limit`, `audit`, and `incidents`, plus `run_housekeeping_once` and `spawn_housekeeping_with_shutdown`. |
 | `AppEnv` | Deployment environment enum (`Development`, `Test`, `Staging`, `Production`) parsed from `SLABS_ENV`. Controls fail-closed validation, `cookie_secure` defaults, and dev-only routes. |
 | Basecoat UI | MIT-licensed CSS and minimal JS library implementing shadcn visual tokens and component classes for plain server-rendered HTML. |
-| `DbAdapter` | `#[non_exhaustive]` engine adapter enum backing `slabs_db::Db` (`DbAdapter::Sqlite(SqliteAdapter)` in `v0.6.0`), isolating SQLite internals so additional database backends can plug in later without breaking callers. |
-| Discovery (`slabs-build`) | Compile-time scan of `slabs/<feature>/*.rs` and `jobs/*.rs` run from `build.rs` that writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()` and `collect_jobs()`). |
+| `DbAdapter` | `#[non_exhaustive]` engine adapter enum backing `slabs_db::Db` (`DbAdapter::Sqlite(SqliteAdapter)` in `v0.7.0`), isolating SQLite internals so additional database backends can plug in later without breaking callers. |
+| Discovery (`slabs-build`) | Compile-time scan of `slabs/<feature>/*.rs` and `jobs/*.rs` run from `build.rs` that writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()`, `collect_jobs()`, and `collect_schedules()`). |
 | `__Host-slabs_session` | Hardened session cookie name used whenever `cookie_secure` is `true` (`Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain`). |
 | Housekeeping | Automatic hourly background task spawned by `SlabsApp::serve` (`AppCtx::spawn_housekeeping_with_shutdown`) that sweeps expired sessions, magic links, cache rows, idempotency keys, old completed jobs (`SLABS_JOB_RETENTION_DAYS`), and stale active incidents (`SLABS_INCIDENT_STALE_DAYS`). |
 | Idiomorph | DOM morphing extension for HTMX (`hx-ext="morph"`, `hx-swap="morph:innerHTML"`) that diffs incoming server HTML against the live DOM without losing input focus or scroll state. |
-| Job | Background transaction script at `jobs/<name>.rs` that exports `pub fn job() -> JobDef`, queues in `slabs_jobs`, and runs on `JobRegistry` workers. |
+| Job | Background transaction script at `jobs/<name>.rs` that exports `pub fn job() -> JobDef` (and optionally `pub fn schedule() -> ScheduleDef` for automatic discovery via `collect_schedules()`), queues in `slabs_jobs`, and runs on `JobRegistry` workers. |
 | Magic link | Passwordless 6-character alphanumeric sign-in code stored as a keyed HMAC bound to `(email, purpose)` in `slabs_magic_links`, locked out after 5 failed attempts in 15 minutes, and consumed atomically with `DELETE ... RETURNING`. |
 | Manifest | JSON document listing every registered route (`RouteMeta`) and job (`JobMeta`), mounted at `GET /_slabs/manifest` in `development` and `test` and printed by `slabs list`. |
 | Outbox | The `slabs_mail_outbox` and `slabs_webhook_deliveries` SQLite tables that record emails and signed webhooks for inspection in development (`GET /_slabs/mail`) and isolated tests (`TestApp::sent_emails`). |
@@ -26,11 +26,11 @@ This page defines core Slabs terms and records the architecture decisions behind
 
 ### ADR-001. Compile-time file discovery over a central router
 
-Status is accepted. Parallel contributors and AI agents frequently collide on `routes.rs` and `mod.rs` files. Slabs scans `slabs/<feature>/*.rs` and `jobs/*.rs` in `build.rs` via `slabs_build::discover()`, skips `mod.rs`, `_`-prefixed files, and `.`/`_`-prefixed directories, and includes the generated file once in `src/lib.rs` via `slabs::discover_slabs!()`. Adding endpoints touches zero shared files. Because `cargo fmt` does not traverse `OUT_DIR` includes, `slabs fmt` formats both `src/` and discovered files.
+Status is accepted. Parallel contributors and AI agents frequently collide on `routes.rs`, `src/lib.rs`, sequential migration numbers, and compiled CSS. Slabs scans `slabs/<feature>/*.rs` and `jobs/*.rs` in `build.rs` via `slabs_build::discover()`, generates `collect_slabs()`, `collect_jobs()`, and `collect_schedules()` (for jobs exporting `pub fn schedule() -> ScheduleDef`), skips `mod.rs`, `_`-prefixed files, and `.`/`_`-prefixed directories, and includes the generated file once in `src/lib.rs` via `slabs::discover_slabs!()`. `slabs new migration <name>` generates UTC-timestamped files, and `assets/styles/app.css` stays gitignored. Adding endpoints, jobs, schedules, or migrations touches zero shared files. Because `cargo fmt` does not traverse `OUT_DIR` includes, `slabs fmt` formats both `src/` and discovered files.
 
 ### ADR-002. Raw parameterized SQL over an ORM
 
-Status is accepted. ORMs hide N+1 queries, implicit callbacks, and schema drift behind generated structs and traits. Slabs requires raw parameterized SQL via `sqlx::query` and `sqlx::query_as` (with automatic offline `[sql]` schema validation in `slabs check` via `Db::validate_sql`, plus optional compile-time `sqlx::query!` via `slabs db prepare`) and treats `schema.sql` as the single-file schema reference. Every SQL query stays readable inline inside its slab. Contributors bind parameters explicitly and pass FTS5 input through `slabs::db::fts5_query`.
+Status is accepted. ORMs hide N+1 queries, implicit callbacks, and schema drift behind generated structs and traits. Slabs requires raw parameterized SQL via `sqlx::query` and `sqlx::query_as` (with automatic offline `[sql]` schema and `?`/`.bind(...)` count validation in `slabs check` via `Db::validate_sql`, plus optional compile-time `sqlx::query!` via `slabs db prepare`) and treats domain-only `schema.sql` (`Db::dump_schema_sql()`, stripping FTS5 shadow tables and `slabs_*` system tables) as the single-file schema reference. Every SQL query stays readable inline inside its slab. Contributors bind parameters explicitly and pass FTS5 input through `slabs::db::fts5_query`.
 
 ### ADR-003. Split SQLite WAL pools, `BEGIN IMMEDIATE`, and `DbAdapter`
 
@@ -42,11 +42,11 @@ Status is accepted. Route-group middleware makes it hard to verify authorization
 
 ### ADR-005. Two-tier Clippy policy and static security scanning
 
-Status is accepted. Strict pedantic lints catch bugs and missing docs in shared framework crates, while creating friction inside rapidly authored app endpoints. Slabs enforces `unsafe_code = "forbid"`, `missing_docs = "warn"`, and `clippy::pedantic` on `crates/*`, applies focused guardrails on generated apps, and runs a built-in `[security]` static analyzer inside `slabs check` and `slabs doctor`.
+Status is accepted. Strict pedantic lints catch bugs and missing docs in shared framework crates, while creating friction inside rapidly authored app endpoints. Slabs enforces `unsafe_code = "forbid"`, `missing_docs = "warn"`, and `clippy::pedantic` on `crates/*`, applies focused guardrails on generated apps, and runs a built-in `[security]` static analyzer (including the `possible-idor` heuristic and compact warning summaries with `--verbose`) inside `slabs check` and `slabs doctor`.
 
 ### ADR-006. Vendored MIT browser assets with zero Node runtime
 
-Status is accepted. JavaScript bundlers, CDN links, and `node_modules` increase build latency and break offline work. Slabs embeds Basecoat UI, HTMX 2, SSE, Idiomorph, Alpine.js 3, and `sw-register.js` inside `slabs-http` under `/_slabs/vendor/` and compiles Tailwind CSS v4 with the standalone binary via `mise`. Every Slabs app compiles and runs offline as one Rust binary plus static CSS.
+Status is accepted. JavaScript bundlers, CDN links, and `node_modules` increase build latency and break offline work. Slabs embeds Basecoat UI, HTMX 2, SSE, Idiomorph, Alpine.js 3, and `sw-register.js` inside `slabs-http` under `/_slabs/vendor/`, compiles Tailwind CSS v4 locally with the standalone binary via `mise` (with `assets/styles/app.css` gitignored for zero merge conflicts), and builds minified CSS inside the generated `Dockerfile` using pinned Tailwind CSS `v4.1.4`. Every Slabs app compiles and runs offline as one Rust binary plus static CSS.
 
 ### ADR-007. Fail-closed production boot validation
 

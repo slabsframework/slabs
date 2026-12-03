@@ -1,7 +1,7 @@
 <div class="slabs-hero">
   <img src="assets/slabs-logo.svg" alt="Slabs" height="54" class="slabs-hero-wordmark" />
   <div class="slabs-badges">
-    <span class="slabs-badge slabs-badge-accent">v0.6.0</span>
+    <span class="slabs-badge slabs-badge-accent">v0.7.0</span>
     <span class="slabs-badge slabs-badge-blue">slabs-framework</span>
     <span class="slabs-badge">MIT License</span>
     <span class="slabs-badge">Rust 1.85+</span>
@@ -28,7 +28,7 @@ slabs doctor
 slabs dev
 ```
 
-`slabs new app` creates a working project with `slabs-framework`, compile-time slab discovery, Tailwind CSS v4, a `cargo-chef` and Litestream `Dockerfile`, bundled `.claude/skills/`, and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
+`slabs new app` creates a working project with `slabs-framework`, compile-time slab, job, and schedule discovery, gitignored Tailwind CSS v4 compiled in dev and in the `cargo-chef` and Litestream `Dockerfile`, bundled `.claude/skills/`, and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
 
 ## Follow a tutorial
 
@@ -55,7 +55,7 @@ Jump straight to a task when you know what you need to build, lock down, or depl
   <a class="slabs-card" href="how-to/atomic-transactions-and-jobs.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Atomic transactions, jobs, and streaming blobs</div>
-    <div class="slabs-card-desc">Commit domain writes, queued jobs, audit entries, and signed webhooks inside BEGIN IMMEDIATE, guard shared edits with Optimistic Offline Lock, and stream large uploads with SlabDef::max_body_bytes.</div>
+    <div class="slabs-card-desc">Commit domain writes, queued jobs, audit entries, and signed webhooks inside BEGIN IMMEDIATE, export auto-discovered job schedules, guard shared edits with Optimistic Offline Lock, and stream large uploads with SlabDef::max_body_bytes.</div>
   </a>
   <a class="slabs-card" href="how-to/authentication-and-rate-limits.html">
     <div class="slabs-card-kicker">How-to</div>
@@ -65,7 +65,7 @@ Jump straight to a task when you know what you need to build, lock down, or depl
   <a class="slabs-card" href="how-to/compile-time-sql-and-postgres.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Offline and compile-time SQL verification</div>
-    <div class="slabs-card-desc">Validate every static query offline in slabs check, generate .sqlx metadata with slabs db prepare, escape FTS5 queries, and use the SQLite DbAdapter boundary.</div>
+    <div class="slabs-card-desc">Validate every static query and ?/.bind count offline in slabs check, keep schema.sql domain-only, generate .sqlx metadata with slabs db prepare, escape FTS5 queries, and use the SQLite DbAdapter boundary.</div>
   </a>
   <a class="slabs-card" href="how-to/pwa-and-production-deploy.html">
     <div class="slabs-card-kicker">How-to</div>
@@ -75,7 +75,7 @@ Jump straight to a task when you know what you need to build, lock down, or depl
   <a class="slabs-card" href="how-to/formatting-linting-ci.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Format, scan, lint, and test in CI</div>
-    <div class="slabs-card-desc">Run slabs check with automatic offline [sql] schema checks, --changed, and --explain audits, diff PR contracts with slabs manifest --diff, and test in slabs dev --ephemeral.</div>
+    <div class="slabs-card-desc">Run slabs check with automatic offline [sql] and possible-idor checks, compact warnings (--verbose), strict --changed/--slab test gates, and --explain audits, diff PR contracts with slabs manifest --diff, and test in slabs dev --ephemeral.</div>
   </a>
   <a class="slabs-card" href="how-to/agent-skills.html">
     <div class="slabs-card-kicker">How-to</div>

@@ -26,17 +26,23 @@ Look at the files `slabs new app` created:
 | --- | --- |
 | `Cargo.toml` | Declares `slabs-framework` (imported in Rust as `slabs`), `slabs-build`, `axum`, `maud`, `sqlx`, and safety lints including `unsafe_code = "forbid"`. |
 | `build.rs` | Calls `slabs_build::discover();` so Cargo registers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time. |
-| `src/lib.rs` | Invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, and exports `boot` plus a `#[cfg(test)]` `test_app` helper. |
+| `src/lib.rs` | Invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, wires `.with_schedules(collect_schedules())`, and exports `boot` plus a `#[cfg(test)]` `test_app` helper. |
 | `src/main.rs` | Calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and binds the HTTP server. |
-| `assets/input.css` | Imports Tailwind CSS v4 and scans `../slabs` for utility classes. |
-| `Dockerfile` and `litestream.yml` | Multi-stage `cargo-chef` container build with pinned Litestream `v0.3.13` replication and `docker-entrypoint.sh`. |
+| `assets/input.css` | Imports Tailwind CSS v4 and scans `../slabs` for utility classes. Compiled `assets/styles/app.css` is gitignored to prevent merge conflicts. |
+| `Dockerfile` and `litestream.yml` | Multi-stage `cargo-chef` container build with pinned standalone Tailwind CSS `v4.1.4`, pinned Litestream `v0.3.13` replication, and `docker-entrypoint.sh`. |
 | `.claude/skills/` | Five bundled agent skills for authoring slabs, migrations, reviews, deploys, and incident fixes. |
 
 There is no `routes.rs`, `models/`, or `controllers/` folder anywhere in the tree.
 
 ## Add a SQL migration
 
-Create `migrations/0001_notes.sql` to define a `notes` table:
+Generate a UTC-timestamped migration file (`migrations/<YYYYMMDDHHMMSS>_notes.sql`) so parallel agents never collide on sequential numbers:
+
+```bash
+slabs new migration notes
+```
+
+Add the `notes` table DDL to the generated migration file:
 
 ```sql
 CREATE TABLE IF NOT EXISTS notes (
@@ -49,14 +55,14 @@ CREATE INDEX IF NOT EXISTS idx_notes_created_at
     ON notes (created_at DESC);
 ```
 
-Apply the migration to a local SQLite database and write the full schema snapshot to `schema.sql`:
+Apply the migration to a local SQLite database and write the clean domain-only schema snapshot to `schema.sql`:
 
 ```bash
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db migrate
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db dump-schema
 ```
 
-Open `schema.sql`. It contains your `notes` table and the twelve system tables owned by Slabs (`slabs_sessions`, `slabs_jobs`, `slabs_incidents`, `slabs_audit_log`, and eight others). Read `schema.sql` before writing any new SQL query.
+Open `schema.sql`. It contains your `notes` table and indexes plus a concise 2-line footer listing the twelve managed `slabs_*` system tables (FTS5 shadow tables and `slabs_*` DDL are stripped automatically by `Db::dump_schema_sql()`). Read `schema.sql` before writing any new SQL query.
 
 ## Write a slab to list notes
 

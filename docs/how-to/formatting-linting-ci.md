@@ -4,19 +4,21 @@ Run formatting, static security scanning, offline SQL schema validation, Clippy,
 
 ## Run the `slabs check` gate
 
-In `v0.6.0`, `slabs check` runs the complete verification pipeline in one command:
+In `v0.7.0`, `slabs check` runs the complete verification pipeline in one command:
 
 ```bash
 slabs check
-# Or skip Rustdoc checks in an application repo:
+# Skip Rustdoc checks in an application repo:
 slabs check --no-docs
+# Expand all collapsed warning findings:
+slabs check --verbose
 ```
 
 `slabs check` executes these stages in order:
 
 1. Formatting check (`cargo fmt --all -- --check` plus `rustfmt --edition 2021 --check` across discovered `slabs/` and `jobs/` files).
-2. Static `[security]` scanner across the workspace (auto-discovered through `cargo metadata`).
-3. Offline `[sql]` syntax and schema validator (runs automatically whenever `migrations/` or `schema.sql` exists).
+2. Static `[security]` scanner across the workspace (auto-discovered through `cargo metadata`), including the `possible-idor` ownership heuristic.
+3. Offline `[sql]` syntax, schema, and `?`/`.bind(...)` count validator (runs automatically whenever `migrations/` or `schema.sql` exists).
 4. Optional SQLite `EXPLAIN QUERY PLAN` check when `--explain` or `--strict-explain` is passed.
 5. `cargo clippy --all-targets -- -D warnings`.
 6. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` (unless `--no-docs` is passed).
@@ -25,7 +27,7 @@ slabs check --no-docs
 
 ### What the `[security]` static scanner checks
 
-Every `slabs check` and `slabs doctor` run inspects your crate and discovered slab files for six classes of bugs:
+Every `slabs check` and `slabs doctor` run inspects your crate and discovered slab files for security and reliability issues:
 
 - String interpolation or `format!(` inside `sqlx::query*` calls.
 - Unannotated `PreEscaped(` HTML escapes without an explicit safety justification.
@@ -33,14 +35,17 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 - Hardcoded secrets or default keys in source files.
 - `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` (outside `#[cfg(test)]`).
 - Slab files under `slabs/` that have no co-located `#[cfg(test)]` module.
+- `possible-idor` warnings on authenticated non-admin slabs (`require_session` or `require_auth`, without `require_admin`) whose route contains a `{param}` path parameter and queries a domain table without visible ownership or tenant scoping (such as `user_id`, `account_id`, `owner_id`, or `memberships`). Verify access control, or add `// slabs:allow-unscoped: <reason>` to opt out for intentionally public or workspace-wide lookups.
+
+To keep output concise for agents and humans, `slabs check` collapses warning rules with more than 3 findings into one summary line by default while printing all errors in full. Pass `--verbose` (`-v`) to list every warning individually.
 
 ### What the `[sql]` offline schema validator checks
 
-Whenever `migrations/` or `schema.sql` exists, `slabs check` boots an ephemeral in-memory SQLite database with the 12 system tables plus your schema, extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query in `slabs/` and `jobs/` (outside `#[cfg(test)]`), and validates each statement with `Db::validate_sql` without executing it.
+Whenever `migrations/` or `schema.sql` exists, `slabs check` boots an ephemeral in-memory SQLite database with the 12 system tables plus your schema, extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query in `slabs/` and `jobs/` (outside `#[cfg(test)]`), validates each statement with `Db::validate_sql` without executing it, and compares `?` placeholder counts against chained `.bind(...)` calls.
 
-- Fails immediately on misspelled tables, unknown columns, invalid SQL syntax, or mismatched `VALUES` counts.
+- Fails immediately on misspelled tables, unknown columns, invalid SQL syntax, mismatched `VALUES` counts, or definite `?` vs `.bind(...)` count mismatches.
 - Runs by default in full `slabs check`, `slabs check --changed`, and `slabs check --slab <feature>/<action>`.
-- Add `// slabs:allow-sql: <reason>` on the same line or the line above a query to opt out when a query targets a table created only at runtime:
+- Add `// slabs:allow-sql: <reason>` on the same line or the line above a query to opt out when a query targets a table created only at runtime or uses a custom bind wrapper:
 
 ```rust
 // slabs:allow-sql: runtime virtual table populated during import
@@ -60,7 +65,7 @@ slabs check --changed --base origin/main
 slabs check --slab rooms/create_room
 ```
 
-Targeted mode runs formatting, the `[security]` static scanner, offline `[sql]` schema validation (when `migrations/` or `schema.sql` exists), optional `--explain` checks, and `cargo-nextest` (or `cargo test`) scoped exclusively to the selected slab(s). That gives humans and parallel AI agents a sub-second feedback loop while iterating. Run the full `slabs check` gate before merging.
+Targeted mode runs formatting, the `[security]` static scanner, offline `[sql]` schema and bind-count validation (when `migrations/` or `schema.sql` exists), optional `--explain` checks, and `cargo nextest run --no-tests=fail` (or `cargo test`) scoped exclusively to the selected slab(s). Targeted runs also fail immediately if any selected slab lacks a co-located `#[cfg(test)]` test (`#[test]` or `#[tokio::test]`), so a slab can never pass silently with zero tests executed. Run the full `slabs check` gate before merging.
 
 ## Catch full-table scans with `slabs check --explain`
 
@@ -194,13 +199,15 @@ Every slab test boots an isolated in-memory SQLite database (`sqlite::memory:`) 
 mise exec -- cargo nextest run
 ```
 
-## Rebuild Tailwind CSS v4 before committing UI changes
+## Compile Tailwind CSS v4 with zero merge conflicts
 
-Tailwind CSS v4 scans `slabs/` via `@source "../slabs";` in `assets/input.css`. Whenever you add new utility classes to a slab, recompile `assets/styles/app.css`:
+Tailwind CSS v4 scans `slabs/` via `@source "../slabs";` in `assets/input.css`. Projects created with `slabs new app` add `assets/styles/app.css` to `.gitignore` so parallel UI edits never conflict on generated CSS. Compile locally with `slabs css` (or continuously via `slabs dev`):
 
 ```bash
 slabs css
 ```
+
+For production releases, the generated `Dockerfile` downloads the pinned standalone Tailwind CSS v4 binary (`TAILWIND_VERSION=v4.1.4`) and compiles minified `assets/styles/app.css` automatically during `docker build`.
 
 ## GitHub Actions workflow template
 

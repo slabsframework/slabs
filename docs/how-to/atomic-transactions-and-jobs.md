@@ -207,17 +207,33 @@ Never call `ctx.mail.send(...)` inside an open database transaction. `Mailer::se
 
 ## Attach a recurring schedule
 
-To enqueue a job on a fixed interval while the server runs, attach `ScheduleDef::every` in `src/lib.rs`:
+To enqueue a job on a fixed interval while the server runs, export `pub fn schedule() -> ScheduleDef` directly inside `jobs/<name>.rs`. `slabs-build` discovers every job exporting `schedule()` into `collect_schedules()`, and `slabs new app` wires `.with_schedules(collect_schedules())` in `src/lib.rs` so adding a recurring job edits zero shared files:
 
 ```rust
-use serde_json::json;
-use slabs::{ScheduleDef, SlabsApp};
+// jobs/send_daily_digest.rs
+use serde_json::{json, Value};
+use slabs::prelude::*;
 use std::time::Duration;
 
+pub fn job() -> JobDef {
+    JobDef::new("send_daily_digest", run).summary("Send the daily digest email")
+}
+
+pub fn schedule() -> ScheduleDef {
+    ScheduleDef::every(Duration::from_secs(3600), "send_daily_digest", json!({}))
+}
+
+async fn run(ctx: AppCtx, _payload: Value) -> SlabResult<()> {
+    // ...
+    Ok(())
+}
+```
+
+In `src/lib.rs` (already wired by `slabs new app`):
+
+```rust
 let app = SlabsApp::boot(config, &MIGRATOR, collect_slabs(), collect_jobs()).await?;
-let app = app.with_schedules(vec![
-    ScheduleDef::every(Duration::from_secs(3600), "send_daily_digest", json!({})),
-]);
+let app = app.with_schedules(collect_schedules());
 ```
 
 You do not need a custom schedule to purge framework system tables. `SlabsApp::serve` spawns an automatic hourly housekeeping task (`AppCtx::spawn_housekeeping_with_shutdown`) that sweeps expired `slabs_sessions`, `slabs_magic_links`, `slabs_cache`, `slabs_idempotency_keys`, completed `slabs_jobs` older than `SLABS_JOB_RETENTION_DAYS` (default `7`; `0` disables), and stale active `slabs_incidents` (`SLABS_INCIDENT_STALE_DAYS`, default `30`). Call `ctx.run_housekeeping_once().await` directly in tests or maintenance scripts when you need an immediate pass.

@@ -1,6 +1,6 @@
 # Verify raw SQL offline, at compile time, and with SQLite
 
-Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. Starting in `v0.6.0`, `slabs check` validates every static SQL query offline against your schema automatically. When you also want compile-time Rust type inference on columns, generate offline `.sqlx/` metadata with `slabs db prepare`.
+Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. `slabs check` validates every static SQL query and its `?` placeholder vs chained `.bind(...)` count offline against your schema automatically. When you also want compile-time Rust type inference on columns, generate offline `.sqlx/` metadata with `slabs db prepare`.
 
 ## Automatic offline SQL validation in `slabs check`
 
@@ -12,10 +12,10 @@ slabs check --changed
 slabs check --slab rooms/create_room
 ```
 
-The `[sql]` checker boots an ephemeral in-memory SQLite database, loads the 12 framework system tables plus `migrations/` (or `schema.sql`), extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query from `slabs/` and `jobs/` (outside `#[cfg(test)]`), and prepares each statement with `Db::validate_sql` without executing it.
+The `[sql]` checker boots an ephemeral in-memory SQLite database, loads the 12 framework system tables plus `migrations/` (or `schema.sql`), extracts every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query from `slabs/` and `jobs/` (outside `#[cfg(test)]`), prepares each statement with `Db::validate_sql` without executing it, and compares the query's `?` placeholder count against its chained `.bind(...)` calls.
 
-- Misspelled tables, missing columns, invalid SQL syntax, or mismatched `VALUES` counts fail CI immediately without requiring `sqlx::query!` macros or `.sqlx/` cache files.
-- If a query intentionally references a virtual table or dynamic structure created only at runtime, add an explicit opt-out comment on the same line or the line directly above it:
+- Misspelled tables, missing columns, invalid SQL syntax, mismatched `VALUES` counts, and definite `?` vs `.bind(...)` count mismatches fail CI immediately without requiring `sqlx::query!` macros or `.sqlx/` cache files.
+- If a query intentionally references a virtual table created only at runtime or binds parameters through a custom helper, add an explicit opt-out comment on the same line or the line directly above it:
 
 ```rust
 // slabs:allow-sql: virtual table created at runtime during import
@@ -26,6 +26,17 @@ let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM runtime_import_stage W
 ```
 
 Pair `[sql]` validation with `slabs check --explain` (or `--strict-explain`) to run SQLite `EXPLAIN QUERY PLAN` on static read queries (`SELECT` and `WITH`) and catch unintended full-table `SCAN`s before merge.
+
+## Keep `schema.sql` domain-only with `slabs db dump-schema`
+
+Generate new migrations with UTC timestamps so parallel agents never collide on sequential numbers:
+
+```bash
+slabs new migration add_card_labels
+# Creates migrations/<YYYYMMDDHHMMSS>_add_card_labels.sql (bumps +1s on collision)
+```
+
+After running `slabs db migrate`, refresh `schema.sql` with `slabs db dump-schema`. `Db::dump_schema_sql()` writes clean domain-only DDL: it strips SQLite FTS5 internal shadow tables (`*_config`, `*_content`, `*_data`, `*_docsize`, `*_idx`) and omits `slabs_*` system tables and `idx_slabs_*` indexes, appending a concise 2-line footer listing the managed system tables so agents read only application schema. Call `Db::dump_full_schema_sql()` in Rust when you need the full DDL including `slabs_*` system tables.
 
 ## Enable compile-time SQL checks with `slabs db prepare`
 
@@ -102,7 +113,7 @@ if let Some(expr) = slabs::db::fts5_query(user_input) {
 
 ## Understand the SQLite `DbAdapter` boundary
 
-Slabs `v0.6.0` is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
+Slabs `v0.7.0` is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
 
 ```rust
 use slabs::db::{Db, DbAdapter, DbEngine};

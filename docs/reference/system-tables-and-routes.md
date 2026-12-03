@@ -4,7 +4,7 @@ This reference lists the twelve framework-owned database tables, the built-in ro
 
 ## System database tables
 
-`Db::init_system_tables()`, `Db::migrate()`, and `Db::migrate_dir()` create these twelve SQLite tables idempotently via `SYSTEM_SCHEMA_SQL`. Applications define their own `users` table in `migrations/`.
+`Db::init_system_tables()`, `Db::migrate()`, and `Db::migrate_dir()` create these twelve SQLite tables idempotently via `SYSTEM_SCHEMA_SQL`. Applications define their own `users` table in `migrations/`. `Db::dump_schema_sql()` (called by `slabs db dump-schema`) omits these `slabs_*` system tables, `idx_slabs_*` indexes, and SQLite FTS5 shadow tables (`*_config`, `*_content`, `*_data`, `*_docsize`, `*_idx`), appending a 2-line footer listing the managed system tables so `schema.sql` stays concise for agents. Call `Db::dump_full_schema_sql()` when you need the full DDL including `slabs_*` tables.
 
 | Table | Primary key and key columns | Indexes | Owned by |
 | --- | --- | --- | --- |

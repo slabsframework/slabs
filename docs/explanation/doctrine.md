@@ -20,7 +20,7 @@ One file holds the entire vertical slice of a single Transaction Script:
 - Transactional side effects (`enqueue_in_tx`, `dispatch_in_tx`, `audit.record_in_tx`)
 - Co-located `#[cfg(test)] mod tests`
 
-Slabs forbids `models/`, `controllers/`, `repositories/`, and `services/` directories. Repeating a five-line struct or a three-line `SELECT` in two slabs costs almost nothing and keeps both files independent. Coupling twenty endpoints through a shared helper trait saves ten lines once and produces merge conflicts forever.
+Slabs forbids `models/`, `controllers/`, `repositories/`, and `services/` directories. Duplicate small read queries and DTOs freely so unrelated features stay decoupled and merge without conflicts. Never duplicate security invariants, rate limits, or multi-step write state machines across sibling API and HTML slabs: handle content negotiation in one slab or extract feature-local helpers in `slabs/<feature>/_helpers.rs`.
 
 When an agent opens `slabs/cards/create_card.rs`, it reads 100% of the code that runs when `POST /api/boards/{board_id}/cards` arrives.
 
@@ -28,12 +28,13 @@ When an agent opens `slabs/cards/create_card.rs`, it reads 100% of the code that
 
 Slabs has no `routes.rs` and no manual job registry.
 
-A three-line `build.rs` calls `slabs_build::discover()`. At build time, `slabs-build` walks `slabs/<feature>/*.rs` and `jobs/*.rs` and writes `$OUT_DIR/discovered_slabs.rs`. `src/lib.rs` includes that generated file once with `slabs::discover_slabs!()` and passes `collect_slabs()` and `collect_jobs()` to `SlabsApp::boot(...)`.
+A three-line `build.rs` calls `slabs_build::discover()`. At build time, `slabs-build` walks `slabs/<feature>/*.rs` and `jobs/*.rs` and writes `$OUT_DIR/discovered_slabs.rs`. `src/lib.rs` includes that generated file once with `slabs::discover_slabs!()` and passes `collect_slabs()`, `collect_jobs()`, and `.with_schedules(collect_schedules())` to `SlabsApp::boot(...)`.
 
-- Creating a new endpoint touches zero existing files.
+- Creating a new endpoint, background job, recurring schedule, or migration touches zero existing files. Export `pub fn schedule() -> ScheduleDef` directly inside `jobs/<name>.rs` for automatic discovery via `collect_schedules()`, and create migrations with `slabs new migration <name>` (`migrations/<YYYYMMDDHHMMSS>_<slug>.sql` with UTC timestamps and +1s collision bumping) so parallel agents never collide on sequential numbers.
 - Deleting an endpoint removes one file cleanly, with no dead route entries or orphaned helpers left behind.
-- Helper modules inside `slabs/` or `jobs/` start with `_` (such as `_layout.rs`), and `slabs-build` skips them automatically.
+- Helper modules inside `slabs/` or `jobs/` start with `_` (such as `_layout.rs` or `_helpers.rs`), and `slabs-build` skips them automatically.
 - Multiple slabs can register different HTTP verbs on the same path, and `slabs-http` merges them into one Axum 0.8 `MethodRouter`.
+- Compiled `assets/styles/app.css` is gitignored by default so parallel UI edits never conflict on generated CSS.
 
 Twenty parallel agents can open twenty pull requests adding twenty slabs and merge all twenty with zero conflicts.
 
@@ -43,12 +44,12 @@ ORMs invent a second query language with lazy-loading traps, N+1 queries, hidden
 
 Slabs keeps database access direct:
 
-- `schema.sql` is the single-file ground truth for every table, column, constraint, and index in the application. Reading one file shows the complete data model.
-- Every query uses parameterized SQL through `sqlx::query` or `sqlx::query_as`. `slabs check` validates every static query offline against your schema automatically via `Db::validate_sql`, and `slabs db prepare` adds compile-time `sqlx::query!` checking when you opt in.
+- `schema.sql` is the single-file domain ground truth for every application table, column, constraint, index, and trigger. `Db::dump_schema_sql()` strips SQLite FTS5 internal shadow tables (`*_config`, `*_content`, `*_data`, `*_docsize`, `*_idx`) and omits `slabs_*` system tables (appending a 2-line footer listing them) so `schema.sql` stays concise for agents; `Db::dump_full_schema_sql()` returns the full DDL including `slabs_*` tables when needed.
+- Every query uses parameterized SQL through `sqlx::query` or `sqlx::query_as`. `slabs check` validates every static query and its `?` placeholder vs chained `.bind(...)` count offline against your schema automatically via `Db::validate_sql`, and `slabs db prepare` adds compile-time `sqlx::query!` checking when you opt in.
 - File-backed SQLite opens two pools in WAL mode behind `SqliteAdapter` (`DbAdapter::Sqlite`). `ctx.db.reader()` holds 16 read-only connections for concurrent `SELECT` traffic, and `ctx.db.writer()` holds 1 writer connection.
 - Multi-step writes open `let mut tx = ctx.db.begin().await?;`, which executes `BEGIN IMMEDIATE` on the writer pool so concurrent transactions never hit a `SQLITE_BUSY_SNAPSHOT` write-upgrade deadlock.
 - Full-text search uses SQLite FTS5 sanitized through `slabs::db::fts5_query`.
-- Slabs `v0.6.0` is SQLite-first, isolating SQLite behind a `#[non_exhaustive]` `DbAdapter` boundary (`Db::adapter()`, `Db::engine()`) so additional engines such as PostgreSQL can plug in cleanly in a future release. `Db::connect` fails closed with `400 Bad Request` when given a `postgres://` URL.
+- Slabs `v0.7.0` is SQLite-first, isolating SQLite behind a `#[non_exhaustive]` `DbAdapter` boundary (`Db::adapter()`, `Db::engine()`) so additional engines such as PostgreSQL can plug in cleanly in a future release. `Db::connect` fails closed with `400 Bad Request` when given a `postgres://` URL.
 
 ### Opt-in Optimistic Offline Lock for shared records
 
@@ -77,7 +78,7 @@ Security and correctness belong in automated checks, not in tribal memory.
 
 - Every crate and generated app sets `unsafe_code = "forbid"`. Core crates enforce `missing_docs`, `missing_debug_implementations`, `unreachable_pub`, `rust_2018_idioms`, and `clippy::pedantic`. Maud compiles HTML templates at build time and escapes interpolated strings automatically.
 - `AppEnv` (`Development`, `Test`, `Staging`, `Production`, set via `SLABS_ENV`) blocks unsafe settings before the server binds a socket. In `staging` and `production`, `SLABS_SECRET_KEY` must be at least 32 random bytes and cannot match the development placeholder. Cross-origin CORS (`SLABS_CORS_ORIGINS`) and proxy header trust (`SLABS_TRUST_PROXY`) stay off unless explicitly configured.
-- `slabs check` runs the full verification pipeline in one command. It checks formatting across `src/`, `slabs/`, and `jobs/`, runs the `[security]` static scanner (flagging interpolated SQL in `sqlx::query*`, unannotated `PreEscaped(`, `unsafe` blocks or missing `unsafe_code = "forbid"`, hardcoded secrets, `.unwrap()` or `.expect(` in `slabs/` and `jobs/`, and slabs without co-located tests), runs offline `[sql]` syntax and schema validation for every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query against an ephemeral SQLite schema (`// slabs:allow-sql: <reason>` opts out), runs Clippy with `-D warnings`, builds Rustdoc with `-D warnings`, runs doctests, and runs parallel tests. Use `--changed` or `--slab <feature>/<action>` for targeted sub-second loops, `--explain` or `--strict-explain` to catch unintended SQLite full-table `SCAN`s, `slabs manifest --diff` to flag removed routes and `[SECURITY]` auth guard downgrades in PRs, and `slabs dev --ephemeral` for collision-free parallel verification.
+- `slabs check` runs the full verification pipeline in one command. It checks formatting across `src/`, `slabs/`, and `jobs/`, runs the `[security]` static scanner (flagging interpolated SQL in `sqlx::query*`, unannotated `PreEscaped(`, `unsafe` blocks or missing `unsafe_code = "forbid"`, hardcoded secrets, `.unwrap()` or `.expect(` in `slabs/` and `jobs/`, slabs without co-located tests, and `possible-idor` warnings on authenticated non-admin `{param}` slabs querying domain tables without visible ownership or tenant scoping, with `// slabs:allow-unscoped: <reason>` to opt out), runs offline `[sql]` syntax, schema, and `?` vs chained `.bind(...)` count validation for every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` query against an ephemeral SQLite schema (`// slabs:allow-sql: <reason>` opts out), runs Clippy with `-D warnings`, builds Rustdoc with `-D warnings`, runs doctests, and runs parallel tests. Warning rules with more than 3 findings collapse into one summary line unless `--verbose` (`-v`) is passed while errors always print in full. Use `--changed` or `--slab <feature>/<action>` for targeted sub-second loops that reject untested targeted slabs and pass `--no-tests=fail` to `cargo nextest`, `--explain` or `--strict-explain` to catch unintended SQLite full-table `SCAN`s, `slabs manifest --diff` to flag removed routes and `[SECURITY]` auth guard downgrades in PRs, and `slabs dev --ephemeral` for collision-free parallel verification.
 - `slabs doctor` checks the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, and the security scan summary before you deploy.
 
 ## 6. Every slab tests itself in isolation
@@ -99,13 +100,13 @@ Slabs renders HTML on the server and ships zero Node.js or npm tooling:
 - `maud!` templates and `html::document(...)` render typed HTML5 in Rust. Untrusted Markdown passes through `html::render_markdown(&text)`, which strips raw HTML tags and unsafe URL schemes so user input cannot inject scripts or HTMX attributes.
 - `/_slabs/vendor/` embeds MIT-licensed browser libraries directly in the binary, including Basecoat UI, HTMX 2, HTMX SSE, Idiomorph (`hx-ext="morph"`), and Alpine.js 3.
 - Modals use native `<dialog>`, menus use `popover`, page transitions use `@view-transition { navigation: auto; }`, and live updates stream over Server-Sent Events and WebSockets (`slabs-realtime` with `Presence` tracking).
-- `slabs css` and `slabs dev` run the standalone `tailwindcss` v4 binary against `@source "../slabs"` with zero npm packages.
+- `slabs css` and `slabs dev` run the standalone `tailwindcss` v4 binary against `@source "../slabs"` with zero npm packages. Compiled `assets/styles/app.css` is gitignored so parallel UI edits never conflict, and the generated `Dockerfile` compiles minified CSS during the container build using pinned standalone Tailwind CSS v4 (`TAILWIND_VERSION=v4.1.4`).
 
 ## 8. Single binary, boring infrastructure, zero-downtime deploys, and fast rollbacks
 
 A Slabs application compiles to one native binary. Static assets are content-hashed under `/assets/{hash}/{*path}`, and SQL migrations compile into the binary through `sqlx::migrate!("./migrations")`.
 
-- `slabs new app` generates a multi-stage `cargo-chef` `Dockerfile` (`cargo build --release --locked`), a `.dockerignore`, a non-root `slabs` user (UID `10001`), read-only `/app/assets`, `docker-entrypoint.sh`, and pinned Litestream `v0.3.13` continuous SQLite WAL replication to S3-compatible storage.
+- `slabs new app` generates a multi-stage `cargo-chef` `Dockerfile` (`cargo build --release --locked`, pinned standalone Tailwind CSS `v4.1.4` build, stripped release binary), a `.gitignore` ignoring compiled `assets/styles/app.css`, a `.dockerignore`, a non-root `slabs` user (UID `10001`), read-only `/app/assets`, `docker-entrypoint.sh`, and pinned Litestream `v0.3.13` continuous SQLite WAL replication to S3-compatible storage.
 - `GET /health/live` confirms the process is alive, `GET /health/ready` verifies database connectivity and returns `503` while draining, `GET /_slabs/metrics` exposes operational counters behind `SLABS_METRICS_TOKEN`, `SLABS_LOG_FORMAT=json` emits structured logs, automatic hourly housekeeping (`AppCtx::run_housekeeping_once`) sweeps expired system rows, and `SIGINT` and `SIGTERM` drain active HTTP requests, stop background workers and housekeeping, and run `PRAGMA wal_checkpoint(TRUNCATE)` on SQLite cleanly.
 - `slabs deploy init --target kamal|fly|vps` writes ready-to-edit single-writer SQLite and Litestream configs for Kamal 2, Fly.io, and bare Linux VPS hosts running Caddy and hardened `systemd` units.
 - Single-volume SQLite runs one writer at a time (`boot.limit = 1` with `kamal-proxy` buffering on Kamal 2, or `strategy = "immediate"` on Fly.io) with a 20-second `SIGTERM` drain.
