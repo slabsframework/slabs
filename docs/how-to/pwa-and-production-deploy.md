@@ -60,10 +60,10 @@ Each template configures `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/hea
 
 `slabs new app` writes a multi-stage `Dockerfile`, `.dockerignore`, `docker-entrypoint.sh`, and `litestream.yml`:
 
-- Stage 1 and 2 use `cargo-chef` to cache compiled Rust dependencies separately from your source code and build with `cargo build --release --locked`.
-- The runtime stage runs on `debian:bookworm-slim` as the non-root `slabs` user (UID `10001`), mounts `/app/assets` read-only, and bundles pinned Litestream `v0.3.13`.
-- Container defaults set `SLABS_ENV=production`, `SLABS_BIND=0.0.0.0:3000`, `DATABASE_URL=sqlite:///data/<name>.db?mode=rwc`, `SLABS_STORAGE_DIR=/data/storage`, `SLABS_ASSETS_DIR=/app/assets`, and `SLABS_LOG_FORMAT=json`.
-- The `HEALTHCHECK` probes `GET http://127.0.0.1:3000/health/ready`.
+- Stage 1 and 2 use `cargo-chef` (`latest-rust-1-slim`) to cache compiled Rust dependencies separately from your source code, build with `cargo build --release --locked`, and strip the release binary.
+- The runtime stage runs on `debian:bookworm-slim`, mounts `/app/assets` read-only, bundles pinned Litestream `v0.3.13`, and uses `docker-entrypoint.sh` to fix ownership on fresh root-owned persistent volumes (Fly.io, Railway, Docker) before dropping privileges to the unprivileged `slabs` user (UID `10001`) via `setpriv`.
+- Container defaults set `SLABS_ENV=production`, `SLABS_COOKIE_SECURE=true`, `SLABS_TRUST_PROXY=true`, `PORT=3000`, `DATABASE_URL=sqlite:///data/<name>.db?mode=rwc`, `SLABS_STORAGE_DIR=/data/storage`, `SLABS_ASSETS_DIR=/app/assets`, and `SLABS_LOG_FORMAT=json`.
+- The `HEALTHCHECK` probes `GET http://127.0.0.1:${PORT:-3000}/health/ready`.
 
 Always tag container images with an immutable git commit SHA instead of `:latest`:
 

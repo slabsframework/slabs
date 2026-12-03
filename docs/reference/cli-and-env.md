@@ -57,7 +57,8 @@ The four zero-dependency Harness Engineering tools added in `v0.5.0` operate dir
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SLABS_ENV` | `development` | Deployment environment (`development`, `test`, `staging`, `production`). `staging` and `production` enforce fail-closed validation in `AppConfig::validate()`. |
-| `SLABS_BIND` | `127.0.0.1:3000` | Socket address passed to `TcpListener::bind`. |
+| `SLABS_BIND` | `127.0.0.1:3000` (or `0.0.0.0:$PORT` / `127.0.0.1:$PORT` when `PORT` is set) | Socket address passed to `TcpListener::bind`. When unset and `PORT` is set, binds `0.0.0.0:<PORT>` in `staging`/`production` and `127.0.0.1:<PORT>` in `development`/`test`. |
+| `PORT` | Unset | Fallback port honored when `SLABS_BIND` is unset (used by Render, Railway, and local multi-app runs). |
 | `DATABASE_URL` | `sqlite://{app_name}.db?mode=rwc` | Database connection URL. `sqlite::memory:` uses a shared in-memory connection. |
 | `SLABS_SECRET_KEY` | Ephemeral random 32-byte key in dev/test; required in staging/prod | Signing key for cookies, magic links, tokens, and HMAC digests. In `staging` and `production`, boot fails if unset, shorter than 32 bytes, or equal to the legacy dev sentinel. |
 | `SLABS_STORAGE_DIR` | `./storage/{app_name}` | Local filesystem root for `StorageBackend::Local`. |
@@ -81,7 +82,7 @@ The four zero-dependency Harness Engineering tools added in `v0.5.0` operate dir
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SLABS_URL` | `http://127.0.0.1:3000` | Base URL read by `slabs incidents` subcommands. |
-| `SLABS_GIT_SHA` | Unset | Deployment commit SHA attached to recorded incidents and each `recent_occurrences_json` ring-buffer entry (`seen_at`, `git_sha`, `request_id`, `latency_ms`). |
+| `SLABS_GIT_SHA` | Unset (falls back to `RENDER_GIT_COMMIT`, `RAILWAY_GIT_COMMIT_SHA`, `FLY_IMAGE_REF`) | Deployment commit SHA attached to recorded incidents and each `recent_occurrences_json` ring-buffer entry (`seen_at`, `git_sha`, `request_id`, `latency_ms`). |
 | `SLABS_SLOW_REQUEST_MS` | `500` | HTTP latency threshold in milliseconds for recording `slow_request` incidents. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Background job latency threshold in milliseconds for recording `slow_job` incidents. |
 | `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days. Set to `0` to disable stale auto-close. |
@@ -94,6 +95,7 @@ Selection priority order is `SLABS_RESEND_API_KEY`, then `SLABS_SMTP_URL`, then 
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `SLABS_MAIL_FROM` | `noreply@{app_name}.local` | Default sender address used by `ctx.mail.default_from()` when `Email::from` is empty. Set to a verified domain address when using Resend or SMTP in production. |
 | `SLABS_RESEND_API_KEY` | Unset | Enables Resend HTTP API delivery (`MailTransport::Resend`). |
 | `SLABS_RESEND_URL` | `https://api.resend.com/emails` | Overrides the Resend API endpoint URL. |
 | `SLABS_SMTP_URL` | Unset | Enables SMTP delivery via `lettre` (such as `smtps://user:pass@smtp.host`). |
