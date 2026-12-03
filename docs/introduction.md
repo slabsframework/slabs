@@ -28,7 +28,7 @@ slabs dev
 ## Navigating the documentation
 
 - [Build your first app](getting-started/first-app.md) creates a project, adds a SQLite migration and two route slabs with co-located tests, and starts `slabs dev`.
-- [Principles](getting-started/principles.md) explains the eight engineering choices behind Slabs.
+- [Architectural principles](getting-started/principles.md) explains the eight engineering choices behind Slabs.
 - [Directory structure](getting-started/directory-structure.md) explains how route files, background jobs, migrations, and `schema.sql` fit together.
 - [Development and CI](getting-started/development.md) documents `slabs check`, static security scanning, offline SQL checks, and parallel tests.
 - [Deployment](getting-started/deployment.md) covers `SLABS_ENV=production`, health probes, Litestream backups, and rollbacks.

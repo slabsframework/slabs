@@ -5,7 +5,7 @@
 # Getting Started
 
 - [Build your first app](getting-started/first-app.md)
-- [Principles](getting-started/principles.md)
+- [Architectural principles](getting-started/principles.md)
 - [Directory structure](getting-started/directory-structure.md)
 - [Development and CI](getting-started/development.md)
 - [Deployment](getting-started/deployment.md)
