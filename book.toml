@@ -23,3 +23,6 @@ enable = true
 limit-results = 30
 teaser-word-count = 30
 use-boolean-and = true
+
+[output.html.playground]
+runnable = false
