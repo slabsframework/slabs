@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.7.0`.
+This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.7.2`.
 
 ## CLI global options
 
@@ -20,7 +20,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 
 | Command | Flags | Action |
 | --- | --- | --- |
-| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`#[cfg(test)]` `test_app()`, `.with_schedules(collect_schedules())` in `src/lib.rs`, starter and PWA slabs, `.gitignore` ignoring compiled `assets/styles/app.css`, `cargo-chef` + Tailwind CSS `v4.1.4` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.claude/skills/`, `CLAUDE.md`, and least-privilege CI). |
+| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`#[cfg(test)]` `test_app()`, `.with_schedules(collect_schedules())` in `src/lib.rs`, starter and PWA slabs, `.gitignore` ignoring compiled `assets/styles/app.css`, `cargo-chef` + Tailwind CSS `v4.1.4` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.agents/skills/` + `.claude/skills` symlink, `CLAUDE.md`, and least-privilege CI). |
 | `slabs new slab <feature> <name>` | `--method <verb>` (default `post`), `--path <route>` (default `/api/<feature>/<name>`) | Validate identifiers and route syntax, then create `slabs/<feature>/<name>.rs` with a starter guard and co-located test without editing any existing file. |
 | `slabs new bug-report` | None | Scaffold `slabs/support/report_bug.rs` with a zero-JS HTML/HTMX multipart form (up to 3 image, video, or file attachments stored via `ctx.storage.put_scoped("bug_report", ...)`), server-side `user_id`, sanitized `Referer` path, `User-Agent`, `ctx.incidents` recording, and co-located tests. |
 | `slabs new job <name>` | None | Create `jobs/<name>.rs` without editing any existing file. Export optional `pub fn schedule() -> ScheduleDef` to auto-register a recurring schedule via `collect_schedules()`. |

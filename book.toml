@@ -26,3 +26,6 @@ use-boolean-and = true
 
 [output.html.playground]
 runnable = false
+
+[output.html.redirect]
+"/explanation/doctrine.html" = "principles.html"

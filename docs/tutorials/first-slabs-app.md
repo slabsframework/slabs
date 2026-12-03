@@ -30,7 +30,7 @@ Look at the files `slabs new app` created:
 | `src/main.rs` | Calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and binds the HTTP server. |
 | `assets/input.css` | Imports Tailwind CSS v4 and scans `../slabs` for utility classes. Compiled `assets/styles/app.css` is gitignored to prevent merge conflicts. |
 | `Dockerfile` and `litestream.yml` | Multi-stage `cargo-chef` container build with pinned standalone Tailwind CSS `v4.1.4`, pinned Litestream `v0.3.13` replication, and `docker-entrypoint.sh`. |
-| `.claude/skills/` | Five bundled agent skills for authoring slabs, migrations, reviews, deploys, and incident fixes. |
+| `.agents/skills/` (and `.claude/skills` symlink) | Five bundled agent skills for authoring slabs, migrations, reviews, deploys, and incident fixes, discovered automatically across coding agent harnesses. |
 
 There is no `routes.rs`, `models/`, or `controllers/` folder anywhere in the tree.
 
@@ -246,5 +246,9 @@ Open `http://127.0.0.1:3000`. Submit a note and watch HTMX prepend it without a 
 - `slabs-build` discovered every `.rs` file in `slabs/<feature>/` at compile time without a central router file.
 - `ctx.db.reader()` ran reads concurrently, and `ctx.db.begin().await?` opened a `BEGIN IMMEDIATE` write transaction.
 - Each slab carried its own input validation, SQL, HTML template, and isolated `#[tokio::test]` tests.
+
+## Using an AI coding agent?
+
+`slabs new app` already placed five procedural skills in `.agents/skills/` (with a `.claude/skills` symlink). Once you understand the flow above, ask your agent to use `add-migration`, `add-slab`, or `review-slab` for day-to-day features. See [Use Slabs agent skills in your workflow](../how-to/agent-skills.md) for the full skill list.
 
 Next, follow [Add live updates with SSE, HTMX, and Idiomorph](realtime-htmx-sse.md) to push live DOM updates and online presence to every connected browser.

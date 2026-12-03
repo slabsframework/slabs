@@ -1,10 +1,10 @@
-# The Slabs doctrine
+# The Slabs principles
 
-Slabs rests on one observation. The abstractions that help a human browse an MVC codebase in an IDE are the same abstractions that stall parallel AI agents and trigger git merge conflicts.
+These are the core engineering choices behind Slabs: why we made them, what you get out of them, and the conventions to follow when building web applications with the framework.
 
-When ten contributors add ten endpoints to a typical web app, every one of them edits `routes.rs`, `models/mod.rs`, `services/mod.rs`, and shared DTO files. Each contributor guesses which callbacks fire on `save()`, hunts across six directories to trace one HTTP request, and spends more time untangling conflicts than shipping code.
+Conventional MVC codebases optimize for one developer browsing a tree in an IDE, but those same abstractions stall parallel teams and AI coding agents. When ten contributors add ten endpoints to a typical web app, every one of them edits `routes.rs`, `models/mod.rs`, `services/mod.rs`, and shared DTO files. Each contributor guesses which callbacks fire on `save()`, hunts across six directories to trace one HTTP request, and spends time untangling merge conflicts instead of shipping code.
 
-Slabs takes the opposite path. Eight rules govern the framework so every endpoint stays local, every write stays explicit, and twenty contributors can ship in parallel without touching each other's files.
+Slabs makes a deliberate set of trade-offs in the other direction. Eight engineering principles govern the framework so every endpoint stays local, every write stays explicit, and as many parallel contributors or agents as you want can ship without touching each other's files. Slabs works best when you commit to these principles end to end rather than layering MVC abstractions back on top.
 
 ## 1. One use case is one self-contained slab
 
@@ -36,7 +36,7 @@ A three-line `build.rs` calls `slabs_build::discover()`. At build time, `slabs-b
 - Multiple slabs can register different HTTP verbs on the same path, and `slabs-http` merges them into one Axum 0.8 `MethodRouter`.
 - Compiled `assets/styles/app.css` is gitignored by default so parallel UI edits never conflict on generated CSS.
 
-Twenty parallel agents can open twenty pull requests adding twenty slabs and merge all twenty with zero conflicts.
+Dozens of parallel agents can open separate pull requests adding new slabs at the same time and merge them all with zero conflicts.
 
 ## 3. Raw SQL is the clearest query language for agents
 

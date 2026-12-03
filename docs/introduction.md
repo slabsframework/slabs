@@ -1,17 +1,17 @@
 <div class="slabs-hero">
   <img src="assets/slabs-logo.svg" alt="Slabs" height="54" class="slabs-hero-wordmark" />
   <div class="slabs-badges">
-    <span class="slabs-badge slabs-badge-accent">v0.7.1</span>
+    <span class="slabs-badge slabs-badge-accent">v0.7.2</span>
     <span class="slabs-badge slabs-badge-blue">slabs-framework</span>
     <span class="slabs-badge">MIT License</span>
     <span class="slabs-badge">Rust 1.85+</span>
     <span class="slabs-badge">Zero Node</span>
   </div>
   <p class="slabs-hero-lead">Everything you need to build and ship web apps in Rust.</p>
-  <p>Slabs is a full-stack Rust web framework where every route lives in one self-contained file, from auth guards and raw SQL transactions to server-rendered HTML, JSON APIs, or Markdown. With compile-time discovery, humans and parallel AI agents can ship twenty endpoints at once with zero merge conflicts.</p>
+  <p>Slabs is a full-stack Rust web framework where every route lives in one self-contained file, from auth guards and raw SQL transactions to server-rendered HTML, JSON APIs, or Markdown. With compile-time discovery, run as many parallel contributors or AI agents as you want and merge dozens of endpoints at once with zero merge conflicts.</p>
   <div class="slabs-actions">
     <a class="slabs-btn slabs-btn-primary" href="tutorials/first-slabs-app.html">Build your first app</a>
-    <a class="slabs-btn" href="explanation/doctrine.html">Read the doctrine</a>
+    <a class="slabs-btn" href="explanation/principles.html">Read the principles</a>
     <a class="slabs-btn" href="https://github.com/sogamoso/slabs">Source on GitHub</a>
   </div>
 </div>
@@ -28,7 +28,7 @@ slabs doctor
 slabs dev
 ```
 
-`slabs new app` creates a working project with `slabs-framework`, compile-time slab, job, and schedule discovery, gitignored Tailwind CSS v4 compiled in dev and in the `cargo-chef` and Litestream `Dockerfile`, bundled `.claude/skills/`, and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
+`slabs new app` creates a working project with `slabs-framework`, compile-time slab, job, and schedule discovery, gitignored Tailwind CSS v4 compiled in dev and in the `cargo-chef` and Litestream `Dockerfile`, bundled `.agents/skills/` (with a `.claude/skills` symlink for cross-harness discovery), and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
 
 ## Follow a tutorial
 
@@ -111,15 +111,15 @@ Real applications teach faster than isolated snippets. Three full-stack apps reb
   </a>
 </div>
 
-## Read the doctrine and dive deeper
+## Read the principles and dive deeper
 
-Understand why Slabs rejects MVC layers, hidden callbacks, and Node build chains, or look up exact APIs and system tables.
+Understand the engineering choices behind Slabs, why it rejects MVC layers, hidden callbacks, and Node build chains, or look up exact APIs and system tables.
 
 <div class="slabs-grid">
-  <a class="slabs-card" href="explanation/doctrine.html">
-    <div class="slabs-card-kicker">Doctrine</div>
-    <div class="slabs-card-title">The Slabs doctrine</div>
-    <div class="slabs-card-desc">Eight architectural rules that keep endpoints local, transactions explicit, builds fast, and rollbacks predictable.</div>
+  <a class="slabs-card" href="explanation/principles.html">
+    <div class="slabs-card-kicker">Principles</div>
+    <div class="slabs-card-title">The Slabs principles</div>
+    <div class="slabs-card-desc">Eight engineering choices that keep endpoints local, transactions explicit, builds fast, and rollbacks predictable.</div>
   </a>
   <a class="slabs-card" href="reference/crates-and-appctx.html">
     <div class="slabs-card-kicker slabs-card-kicker-blue">Reference</div>
@@ -137,6 +137,6 @@ Point your coding agent directly at the plain-text index, the single-file Markdo
   <div class="slabs-actions">
     <a class="slabs-btn" href="llms.txt">llms.txt</a>
     <a class="slabs-btn" href="llms-full.txt">llms-full.txt</a>
-    <a class="slabs-btn" href="https://sogamoso.github.io/slabs-docs/raw/explanation/doctrine.md">raw/doctrine.md</a>
+    <a class="slabs-btn" href="https://sogamoso.github.io/slabs-docs/raw/explanation/principles.md">raw/principles.md</a>
   </div>
 </div>

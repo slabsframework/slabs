@@ -1,6 +1,6 @@
 # Why Transaction Scripts work for parallel AI agents
 
-Slabs organizes every application around Martin Fowler's Transaction Script pattern. Every HTTP endpoint lives in one file (`slabs/<feature>/<action>.rs`) and every background job lives in one file (`jobs/<name>.rs`). That layout removes the shared files and indirection layers that stall parallel work by both human teams and AI coding agents. See [The Slabs doctrine](doctrine.md) for all eight architectural rules behind the framework.
+Slabs organizes every application around Martin Fowler's Transaction Script pattern. Every HTTP endpoint lives in one file (`slabs/<feature>/<action>.rs`) and every background job lives in one file (`jobs/<name>.rs`). That layout removes the shared files and indirection layers that stall parallel work by both human teams and AI coding agents. See [The Slabs principles](principles.md) for all eight engineering choices behind the framework.
 
 ## The cost of layered MVC architectures
 
@@ -14,7 +14,7 @@ Traditional web frameworks split one user action across five or more directories
 
 Slabs replaces those layers with four concrete mechanisms:
 
-- `slabs-build` runs from a one-line `build.rs`, scans `slabs/<feature>/*.rs` and `jobs/*.rs`, and writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()`, `collect_jobs()`, and `collect_schedules()`). Adding an endpoint, job, recurring schedule, or UTC-timestamped migration (`slabs new migration <name>`) touches zero existing files, and compiled `assets/styles/app.css` stays gitignored. Twenty agents can write twenty slabs in parallel with zero git merge conflicts.
+- `slabs-build` runs from a one-line `build.rs`, scans `slabs/<feature>/*.rs` and `jobs/*.rs`, and writes `$OUT_DIR/discovered_slabs.rs` (`collect_slabs()`, `collect_jobs()`, and `collect_schedules()`). Adding an endpoint, job, recurring schedule, or UTC-timestamped migration (`slabs new migration <name>`) touches zero existing files, and compiled `assets/styles/app.css` stays gitignored. Run as many parallel agents as you want and merge dozens of slabs at once with zero git merge conflicts.
 - One slab file holds the route definition (`pub fn slab() -> SlabDef`), request and response types, explicit line-1 auth and rate-limit guards, parameterized SQL, explicit `BEGIN IMMEDIATE` transaction boundaries, side-effect enqueues, HTML markup, and co-located `#[cfg(test)] mod tests`. An agent reads one file plus the clean domain-only `schema.sql` and sees the full behavior.
 - Repeating a four-field `FromRow` struct or a five-line `SELECT` query in two slabs costs almost nothing and keeps features independent. You can delete or rewrite any slab without breaking another slab.
 - `schema.sql` holds every domain table, column, index, and trigger in one file (with FTS5 shadow tables and `slabs_*` system tables stripped automatically), and `GET /_slabs/manifest` (in development) or `slabs list` prints every route and background job as structured metadata.

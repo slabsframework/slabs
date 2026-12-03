@@ -202,3 +202,7 @@ async fn create_note_broadcasts_html_fragment() {
 ```
 
 Run `mise exec -- cargo nextest run` to verify the test passes, then open two browser windows side by side with `slabs dev` to watch notes appear live.
+
+## Using an AI coding agent?
+
+When adding new live endpoints or auditing HTMX and SSE handlers in your own app, point your agent at the bundled `add-slab` and `review-slab` skills in `.agents/skills/`. See [Use Slabs agent skills in your workflow](../how-to/agent-skills.md) for details.

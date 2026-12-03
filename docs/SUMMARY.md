@@ -25,7 +25,7 @@
 
 # Explanation
 
-- [The Slabs doctrine](explanation/doctrine.md)
+- [The Slabs principles](explanation/principles.md)
 - [Why Transaction Scripts work for parallel AI agents](explanation/transaction-scripts-for-agents.md)
 - [SQLite WAL split pools and BEGIN IMMEDIATE](explanation/sqlite-wal-split-pools.md)
 - [HTML over the wire with Maud, Tailwind v4, Basecoat, HTMX, and Alpine](explanation/html-over-the-wire.md)
