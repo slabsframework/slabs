@@ -17,6 +17,29 @@ When a request includes an `Authorization: Bearer ...` header, `optional_auth`, 
 
 When `cookie_secure` is `true` (the default in `staging` and `production`), Slabs names the session cookie `__Host-slabs_session` (`Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain` attribute). In local development over HTTP (`cookie_secure == false`), the cookie name is `slabs_session`.
 
+## Declare public routes explicitly with `.public()`
+
+Every slab in `slabs/<feature>/<action>.rs` must either call an authentication guard (`require_session`, `require_admin`, `require_auth`, or `require_write_auth`) or explicitly opt out on `SlabDef` with `.public()` (or a `// slabs:allow-public: <reason>` comment):
+
+```rust
+pub fn slab() -> SlabDef {
+    SlabDef::get("/login", handle)
+        .name("auth.show_login")
+        .summary("Render the sign-in form")
+        .public()
+}
+```
+
+If a slab omits both an auth guard and `.public()`, `slabs check` fails with a hard `[security]` error (`missing-auth-guard`). Routes that accept anonymous traffic alongside optional cookies (`optional_session` or `optional_auth`) are still reachable without credentials and must call `.public()`.
+
+To prevent pull requests from weakening existing route protection, add a manifest diff check in CI:
+
+```bash
+slabs manifest --diff origin/main --fail-on-auth-downgrade
+```
+
+This command exits non-zero whenever a changed slab weakens its auth guard (for example `require_admin -> require_session` or `require_session -> public`) or newly enables `.skip_csrf()`.
+
 ## Hash and verify passwords asynchronously with Argon2id
 
 Your application owns its `users` table in `migrations/`. `ctx.auth.hash_password`, `ctx.auth.verify_password`, and `ctx.auth.verify_password_constant_time` are `async` functions. They offload Argon2id onto `tokio::task::spawn_blocking` with a concurrency semaphore and a 1024-byte password cap so slow hashes never block the async runtime.

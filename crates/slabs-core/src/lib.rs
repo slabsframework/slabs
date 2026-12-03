@@ -636,6 +636,9 @@ pub struct AppConfig {
     pub incident_webhook_secret: Option<String>,
     /// Days of inactivity before active runtime incidents are auto-resolved (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables auto-closing).
     pub incident_stale_days: u64,
+    /// Unrecognized `SLABS_*` environment variable names detected when loading [`AppConfig::from_env`].
+    #[serde(default, skip_serializing)]
+    pub unknown_env_vars: Vec<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -678,6 +681,7 @@ impl fmt::Debug for AppConfig {
             .field("incident_webhook_url", &redacted_incident_webhook_url)
             .field("incident_webhook_secret", &redacted_incident_webhook_secret)
             .field("incident_stale_days", &self.incident_stale_days)
+            .field("unknown_env_vars", &self.unknown_env_vars)
             .finish()
     }
 }
@@ -686,6 +690,75 @@ impl AppConfig {
     /// Legacy development fallback secret rejected by [`AppConfig::validate`] in staging and production.
     pub const DEV_SECRET_FALLBACK_SENTINEL: &str =
         "dev-only-change-me-in-production-slabs-secret-key";
+
+    /// Every recognized `SLABS_*` environment variable read across Slabs crates and CLI.
+    pub const KNOWN_SLABS_ENV_VARS: &'static [&'static str] = &[
+        "SLABS_ASSETS_DIR",
+        "SLABS_BIND",
+        "SLABS_COOKIE_SECURE",
+        "SLABS_CORS_ORIGINS",
+        "SLABS_CSRF_ENFORCE",
+        "SLABS_ENV",
+        "SLABS_EPHEMERAL_URL",
+        "SLABS_GIT_SHA",
+        "SLABS_INCIDENT_STALE_DAYS",
+        "SLABS_INCIDENT_WEBHOOK_SECRET",
+        "SLABS_INCIDENT_WEBHOOK_URL",
+        "SLABS_JOB_CONCURRENCY",
+        "SLABS_JOB_POLL_MS",
+        "SLABS_JOB_RETENTION_DAYS",
+        "SLABS_LOG_FORMAT",
+        "SLABS_MAIL_FROM",
+        "SLABS_MAX_BLOB_BYTES",
+        "SLABS_MAX_BODY_BYTES",
+        "SLABS_METRICS_TOKEN",
+        "SLABS_PREVIOUS_SECRET_KEYS",
+        "SLABS_RESEND_API_KEY",
+        "SLABS_RESEND_URL",
+        "SLABS_S3_ACCESS_KEY_ID",
+        "SLABS_S3_BUCKET",
+        "SLABS_S3_ENDPOINT",
+        "SLABS_S3_REGION",
+        "SLABS_S3_SECRET_ACCESS_KEY",
+        "SLABS_SECRET_KEY",
+        "SLABS_SLOW_JOB_MS",
+        "SLABS_SLOW_REQUEST_MS",
+        "SLABS_SMTP_URL",
+        "SLABS_STORAGE_DIR",
+        "SLABS_TRUST_PROXY",
+        "SLABS_URL",
+        "SLABS_WEBHOOKS_ALLOW_LOCAL",
+        "SLABS_WEBHOOKS_LIVE",
+    ];
+
+    /// Return sorted unrecognized `SLABS_*` variable names from an arbitrary key iterator.
+    #[must_use]
+    pub fn unknown_slabs_env_vars_from<I, S>(keys: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut unknown: Vec<String> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let name = k.as_ref();
+                if name.starts_with("SLABS_") && !Self::KNOWN_SLABS_ENV_VARS.contains(&name) {
+                    Some(name.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        unknown
+    }
+
+    /// Return sorted unrecognized `SLABS_*` variable names currently present in the process environment.
+    #[must_use]
+    pub fn unknown_slabs_env_vars() -> Vec<String> {
+        Self::unknown_slabs_env_vars_from(std::env::vars().map(|(k, _)| k))
+    }
 
     /// Loads configuration from `SLABS_*`, `PORT`, and `DATABASE_URL` environment variables.
     ///
@@ -765,6 +838,14 @@ impl AppConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
+        let unknown_env_vars = Self::unknown_slabs_env_vars();
+        if !unknown_env_vars.is_empty() {
+            tracing::warn!(
+                unknown = ?unknown_env_vars,
+                "unrecognized SLABS_* environment variable(s) set; check for typos"
+            );
+        }
+
         Self {
             env,
             app_name: app_name.clone(),
@@ -831,6 +912,7 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            unknown_env_vars,
         }
     }
 
@@ -873,7 +955,113 @@ impl AppConfig {
             incident_webhook_url: None,
             incident_webhook_secret: None,
             incident_stale_days: 30,
+            unknown_env_vars: Vec::new(),
         }
+    }
+
+    /// Override the HTTP listen address (`bind_addr`) in typed Rust code.
+    #[must_use]
+    pub fn with_bind_addr(mut self, bind_addr: impl Into<String>) -> Self {
+        self.bind_addr = bind_addr.into();
+        self
+    }
+
+    /// Override whether cookies carry the `Secure` attribute and `__Host-` prefix.
+    #[must_use]
+    pub fn with_cookie_secure(mut self, cookie_secure: bool) -> Self {
+        self.cookie_secure = cookie_secure;
+        self
+    }
+
+    /// Override Fetch Metadata and `Origin` CSRF enforcement on cookie mutations.
+    #[must_use]
+    pub fn with_csrf_enforce(mut self, csrf_enforce: bool) -> Self {
+        self.csrf_enforce = csrf_enforce;
+        self
+    }
+
+    /// Override whether reverse-proxy IP forwarding headers are trusted.
+    #[must_use]
+    pub fn with_trust_proxy(mut self, trust_proxy: bool) -> Self {
+        self.trust_proxy = trust_proxy;
+        self
+    }
+
+    /// Set the explicit cross-origin CORS allowlist in typed Rust code.
+    #[must_use]
+    pub fn with_cors_origins(mut self, cors_origins: Vec<String>) -> Self {
+        self.cors_origins = cors_origins;
+        self
+    }
+
+    /// Override the default HTTP request body size limit in bytes.
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// Override the maximum blob upload size in bytes.
+    #[must_use]
+    pub fn with_max_blob_bytes(mut self, max_blob_bytes: usize) -> Self {
+        self.max_blob_bytes = max_blob_bytes;
+        self
+    }
+
+    /// Override the maximum number of concurrent background job tasks (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_job_concurrency(mut self, job_concurrency: usize) -> Self {
+        self.job_concurrency = job_concurrency.max(1);
+        self
+    }
+
+    /// Override the background job polling interval in milliseconds (clamped to `>= 50`).
+    #[must_use]
+    pub fn with_job_poll_interval_ms(mut self, job_poll_interval_ms: u64) -> Self {
+        self.job_poll_interval_ms = job_poll_interval_ms.max(50);
+        self
+    }
+
+    /// Override how many days completed jobs are retained before automatic housekeeping prunes them (`0` disables pruning).
+    #[must_use]
+    pub fn with_job_retention_days(mut self, job_retention_days: u64) -> Self {
+        self.job_retention_days = job_retention_days;
+        self
+    }
+
+    /// Override the HTTP slow-request incident latency threshold in milliseconds.
+    #[must_use]
+    pub fn with_slow_request_ms(mut self, slow_request_ms: u64) -> Self {
+        self.slow_request_ms = slow_request_ms;
+        self
+    }
+
+    /// Override the background job slow-job incident latency threshold in milliseconds.
+    #[must_use]
+    pub fn with_slow_job_ms(mut self, slow_job_ms: u64) -> Self {
+        self.slow_job_ms = slow_job_ms;
+        self
+    }
+
+    /// Override how many days inactive incidents stay open before automatic housekeeping closes them (`0` disables auto-closing).
+    #[must_use]
+    pub fn with_incident_stale_days(mut self, incident_stale_days: u64) -> Self {
+        self.incident_stale_days = incident_stale_days;
+        self
+    }
+
+    /// Enable or disable live HTTP delivery for outbound webhooks.
+    #[must_use]
+    pub fn with_webhooks_live(mut self, webhooks_live: bool) -> Self {
+        self.webhooks_live = webhooks_live;
+        self
+    }
+
+    /// Allow or disallow outbound webhooks targeting loopback and private addresses.
+    #[must_use]
+    pub fn with_webhooks_allow_local(mut self, webhooks_allow_local: bool) -> Self {
+        self.webhooks_allow_local = webhooks_allow_local;
+        self
     }
 
     /// Validates configuration invariants, failing closed in staging and production environments.
@@ -897,6 +1085,13 @@ impl AppConfig {
                         self.env.as_str()
                     )));
                 }
+            }
+            if !self.unknown_env_vars.is_empty() {
+                return Err(SlabError::internal(format!(
+                    "unknown SLABS_* environment variable(s) in {} environment: {} (check for typos)",
+                    self.env.as_str(),
+                    self.unknown_env_vars.join(", ")
+                )));
             }
         }
         Ok(())
@@ -924,6 +1119,9 @@ pub struct RouteMeta {
     /// Optional JSON Schema describing the JSON response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
+    /// When `true`, the slab explicitly declares itself public (unauthenticated) via `SlabDef::public()`.
+    #[serde(default)]
+    pub public: bool,
 }
 
 /// Machine-readable metadata describing a registered background job.
@@ -1258,6 +1456,59 @@ mod tests {
     }
 
     #[test]
+    fn app_config_builders_and_unknown_env_vars_work() {
+        let cfg = AppConfig::for_test("demo", PathBuf::from("./tmp"))
+            .with_bind_addr("0.0.0.0:4000")
+            .with_cookie_secure(true)
+            .with_csrf_enforce(false)
+            .with_trust_proxy(true)
+            .with_cors_origins(vec!["https://app.example.com".into()])
+            .with_max_body_bytes(8 * 1024 * 1024)
+            .with_max_blob_bytes(20 * 1024 * 1024)
+            .with_job_concurrency(0)
+            .with_job_poll_interval_ms(10)
+            .with_job_retention_days(14)
+            .with_slow_request_ms(250)
+            .with_slow_job_ms(2_000)
+            .with_incident_stale_days(15)
+            .with_webhooks_live(true)
+            .with_webhooks_allow_local(false);
+
+        assert_eq!(cfg.bind_addr, "0.0.0.0:4000");
+        assert!(cfg.cookie_secure);
+        assert!(!cfg.csrf_enforce);
+        assert!(cfg.trust_proxy);
+        assert_eq!(cfg.cors_origins, vec!["https://app.example.com"]);
+        assert_eq!(cfg.max_body_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.max_blob_bytes, 20 * 1024 * 1024);
+        assert_eq!(cfg.job_concurrency, 1);
+        assert_eq!(cfg.job_poll_interval_ms, 50);
+        assert_eq!(cfg.job_retention_days, 14);
+        assert_eq!(cfg.slow_request_ms, 250);
+        assert_eq!(cfg.slow_job_ms, 2_000);
+        assert_eq!(cfg.incident_stale_days, 15);
+        assert!(cfg.webhooks_live);
+        assert!(!cfg.webhooks_allow_local);
+
+        let unknown = AppConfig::unknown_slabs_env_vars_from([
+            "PATH",
+            "SLABS_ENV",
+            "SLABS_SECRET_KEY",
+            "SLABS_METRICS_TOKENS",
+            "SLABS_SLOW_REQ_MS",
+        ]);
+        assert_eq!(unknown, vec!["SLABS_METRICS_TOKENS", "SLABS_SLOW_REQ_MS"]);
+
+        let mut prod = AppConfig::for_test("demo", PathBuf::from("./tmp"));
+        prod.env = AppEnv::Production;
+        prod.secret_key = "a".repeat(32);
+        prod.unknown_env_vars = unknown;
+        let err = prod.validate().unwrap_err().to_string();
+        assert!(err.contains("SLABS_METRICS_TOKENS"));
+        assert!(err.contains("SLABS_SLOW_REQ_MS"));
+    }
+
+    #[test]
     fn validate_rejects_control_chars_oversized_inputs_and_invalid_urls() {
         let mut v = Validate::new();
         let long_email = format!("{}@example.com", "a".repeat(250));
@@ -1364,6 +1615,7 @@ mod tests {
                     path: "/api/rooms".into(),
                     summary: "List all rooms".into(),
                     feature: "rooms".into(),
+                    public: false,
                     input_schema: None,
                     output_schema: Some(json!({
                         "type": "array",
@@ -1376,6 +1628,7 @@ mod tests {
                     path: "/api/rooms".into(),
                     summary: "Create a room".into(),
                     feature: "rooms".into(),
+                    public: false,
                     input_schema: Some(json!({
                         "type": "object",
                         "required": ["name"],
@@ -1392,6 +1645,7 @@ mod tests {
                     path: "/api/rooms/{room_id}/messages/{msg_id}".into(),
                     summary: "Get one message".into(),
                     feature: "messages".into(),
+                    public: false,
                     input_schema: None,
                     output_schema: None,
                 },
@@ -1401,6 +1655,7 @@ mod tests {
                     path: "/assets/{*filepath}".into(),
                     summary: "Serve a static asset".into(),
                     feature: "files".into(),
+                    public: true,
                     input_schema: None,
                     output_schema: None,
                 },
@@ -1469,16 +1724,19 @@ mod tests {
             path: "/health".into(),
             summary: "Health check".into(),
             feature: "health".into(),
+            public: true,
             input_schema: None,
             output_schema: None,
         };
         let value = serde_json::to_value(&meta).unwrap();
         assert!(value.get("input_schema").is_none());
         assert!(value.get("output_schema").is_none());
+        assert_eq!(value["public"], true);
 
         let parsed: RouteMeta = serde_json::from_value(value).unwrap();
         assert!(parsed.input_schema.is_none());
         assert!(parsed.output_schema.is_none());
+        assert!(parsed.public);
     }
 
     #[test]

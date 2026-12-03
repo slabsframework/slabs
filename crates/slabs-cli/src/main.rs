@@ -143,6 +143,9 @@ enum Commands {
         /// Diff the current manifest against a JSON snapshot file or a git ref (for example `HEAD` or `origin/main`)
         #[arg(long)]
         diff: Option<String>,
+        /// Exit non-zero if `--diff` reports any `[SECURITY]` auth guard downgrade or newly enabled `skip_csrf`
+        #[arg(long)]
+        fail_on_auth_downgrade: bool,
     },
     /// Diagnose local toolchain, security posture, schema, and production environment settings
     Doctor,
@@ -622,8 +625,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             run_check(&cli.app_dir, &opts).await?;
         }
-        Commands::Manifest { json, write, diff } => {
-            run_manifest(&cli.app_dir, json, write.as_deref(), diff.as_deref())?;
+        Commands::Manifest {
+            json,
+            write,
+            diff,
+            fail_on_auth_downgrade,
+        } => {
+            run_manifest(
+                &cli.app_dir,
+                json,
+                write.as_deref(),
+                diff.as_deref(),
+                fail_on_auth_downgrade,
+            )?;
         }
         Commands::Doctor => {
             run_doctor(&cli.app_dir).await?;
@@ -1621,6 +1635,7 @@ pub fn slab() -> SlabDef {{
     SlabDef::get("/", handle)
         .name("pages.show_home")
         .summary("Render the {name} home page")
+        .public()
 }}
 
 async fn handle(State(ctx): State<AppCtx>) -> Markup {{
@@ -1667,6 +1682,7 @@ pub fn slab() -> SlabDef {{
     SlabDef::get("/manifest.webmanifest", handle)
         .name("pwa.manifest")
         .summary("Serve the Progressive Web App manifest")
+        .public()
 }}
 
 async fn handle(State(ctx): State<AppCtx>) -> impl IntoResponse {{
@@ -1725,6 +1741,7 @@ pub fn slab() -> SlabDef {{
     SlabDef::get("/service-worker.js", handle)
         .name("pwa.service_worker")
         .summary("Serve the Progressive Web App service worker")
+        .public()
 }}
 
 const SW_JS: &str = r#"const CACHE_NAME = "{name}-v1";
@@ -2723,7 +2740,7 @@ async fn run_selective_slabs_check(
     print_security_report(&report, verbose);
     if report.error_count() > 0 {
         return Err(format!(
-            "[security] static analyzer failed with {} error(s) and {} warning(s)",
+            "[security] static analyzer failed with {} error(s) and {} warning(s) (hint: run `slabs docs read authentication`)",
             report.error_count(),
             report.warning_count()
         )
@@ -2919,7 +2936,7 @@ async fn run_check(app_dir: &Path, opts: &CheckOptions) -> Result<(), Box<dyn st
     print_security_report(&report, opts.verbose);
     if report.error_count() > 0 {
         return Err(format!(
-            "[security] static analyzer failed with {} error(s) and {} warning(s)",
+            "[security] static analyzer failed with {} error(s) and {} warning(s) (hint: run `slabs docs read authentication`)",
             report.error_count(),
             report.warning_count()
         )
@@ -4301,7 +4318,10 @@ async fn run_sql_schema_check(
 
     if total_errors > 0 {
         return Err(
-            format!("[sql] offline schema validation failed with {total_errors} error(s)").into(),
+            format!(
+                "[sql] offline schema validation failed with {total_errors} error(s) (hint: run `slabs docs read sql-and-migrations`)"
+            )
+            .into(),
         );
     }
 
@@ -4387,7 +4407,7 @@ async fn run_explain_check(
 
     if strict && !report.findings.is_empty() {
         return Err(format!(
-            "[explain] failed with {} unannotated full-table SCAN warning(s) (`--strict-explain`)",
+            "[explain] failed with {} unannotated full-table SCAN warning(s) (`--strict-explain`; hint: run `slabs docs read sqlite-wal`)",
             report.findings.len()
         )
         .into());
@@ -4584,6 +4604,53 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "SLABS_ENV={slabs_env} (set SLABS_SECRET_KEY >= 32 bytes in staging/production)"
             ),
         );
+    }
+
+    // 5b. Unknown SLABS_* environment variables
+    let unknown_env = slabs_core::AppConfig::unknown_slabs_env_vars();
+    if unknown_env.is_empty() {
+        record(
+            "PASS",
+            "SLABS_* env vars",
+            "no unknown SLABS_* environment variables set",
+        );
+    } else if env_lower == "staging" || env_lower == "production" {
+        record(
+            "FAIL",
+            "SLABS_* env vars",
+            &format!(
+                "unknown SLABS_* variable(s) set in {slabs_env}: {} (run `slabs docs read cli-and-env`)",
+                unknown_env.join(", ")
+            ),
+        );
+    } else {
+        record(
+            "WARN",
+            "SLABS_* env vars",
+            &format!(
+                "unknown SLABS_* variable(s) set: {} (will fail boot in staging/production; run `slabs docs read cli-and-env`)",
+                unknown_env.join(", ")
+            ),
+        );
+    }
+
+    // 5c. AGENTS.md offline docs discovery tip
+    let agents_md_path = app_dir.join("AGENTS.md");
+    if agents_md_path.is_file() {
+        let agents_md = fs::read_to_string(&agents_md_path).unwrap_or_default();
+        if agents_md.contains("slabs docs") {
+            record(
+                "PASS",
+                "AGENTS.md offline docs",
+                "references `slabs docs` for version-matched offline documentation",
+            );
+        } else {
+            record(
+                "WARN",
+                "AGENTS.md offline docs",
+                "AGENTS.md does not mention `slabs docs read <topic>`; add it so coding agents discover offline docs",
+            );
+        }
     }
 
     // 6. Static security scan summary
@@ -5152,8 +5219,8 @@ fn scan_rust_file(
         }
     }
 
-    // Rule 14: IDOR ownership heuristic (`possible-idor`) on authenticated parameterized slabs
-    if area == FileArea::Slabs && !lines.iter().any(|l| l.contains("// slabs:allow-unscoped:")) {
+    // Rule 14 & Rule 15: IDOR ownership heuristic (`possible-idor`) and explicit auth guard or `.public()` (`missing-auth-guard`)
+    if area == FileArea::Slabs {
         let route_calls = extract_call_first_string_arg(
             &content,
             &[
@@ -5164,32 +5231,61 @@ fn scan_rust_file(
                 "SlabDef::delete",
             ],
         );
-        let has_param_route = route_calls.iter().any(|(_, p)| route_has_path_param(p));
-        if has_param_route {
+        if !route_calls.is_empty() {
             let non_test_code = non_test_code_string(&content);
-            let has_user_auth =
-                non_test_code.contains("require_session") || non_test_code.contains("require_auth");
-            let has_admin_auth = non_test_code.contains("require_admin");
-            if has_user_auth && !has_admin_auth {
-                let sql_queries = extract_sql_queries_from_source(&content, false);
-                if !sql_queries.is_empty() {
-                    let (reads, writes) = extract_tables_from_sql_queries(&sql_queries);
-                    let touches_domain_table = reads.iter().chain(writes.iter()).any(|table| {
-                        !table.eq_ignore_ascii_case("users")
-                            && !table.to_ascii_lowercase().starts_with("slabs_")
-                    });
-                    let has_scoping_ident = sql_queries
-                        .iter()
-                        .any(|q| sql_mentions_scoping_ident(&q.sql));
-                    if touches_domain_table && !has_scoping_ident {
-                        report.findings.push(SecurityFinding {
-                            severity: Severity::Warning,
-                            rule: "possible-idor",
-                            file: path.to_path_buf(),
-                            line: sql_queries[0].line,
-                            message: "parameterized route queries a domain table without visible ownership/tenant scoping (for example `user_id`, `account_id`, `owner_id`, or `memberships`); verify access control or add `// slabs:allow-unscoped: <reason>`".to_string(),
-                        });
+
+            // Rule 14: IDOR ownership heuristic (`possible-idor`) on authenticated parameterized slabs
+            if !lines.iter().any(|l| l.contains("// slabs:allow-unscoped:")) {
+                let has_param_route = route_calls.iter().any(|(_, p)| route_has_path_param(p));
+                if has_param_route {
+                    let has_user_auth = non_test_code.contains("require_session")
+                        || non_test_code.contains("require_auth");
+                    let has_admin_auth = non_test_code.contains("require_admin");
+                    if has_user_auth && !has_admin_auth {
+                        let sql_queries = extract_sql_queries_from_source(&content, false);
+                        if !sql_queries.is_empty() {
+                            let (reads, writes) = extract_tables_from_sql_queries(&sql_queries);
+                            let touches_domain_table =
+                                reads.iter().chain(writes.iter()).any(|table| {
+                                    !table.eq_ignore_ascii_case("users")
+                                        && !table.to_ascii_lowercase().starts_with("slabs_")
+                                });
+                            let has_scoping_ident = sql_queries
+                                .iter()
+                                .any(|q| sql_mentions_scoping_ident(&q.sql));
+                            if touches_domain_table && !has_scoping_ident {
+                                report.findings.push(SecurityFinding {
+                                    severity: Severity::Warning,
+                                    rule: "possible-idor",
+                                    file: path.to_path_buf(),
+                                    line: sql_queries[0].line,
+                                    message: "parameterized route queries a domain table without visible ownership/tenant scoping (for example `user_id`, `account_id`, `owner_id`, or `memberships`); verify access control or add `// slabs:allow-unscoped: <reason>`".to_string(),
+                                });
+                            }
+                        }
                     }
+                }
+            }
+
+            // Rule 15: Explicit auth guard or `.public()` opt-out (`missing-auth-guard`)
+            if !lines.iter().any(|l| l.contains("// slabs:allow-public:")) {
+                let has_auth_guard = non_test_code.contains("require_session(")
+                    || non_test_code.contains("require_admin(")
+                    || non_test_code.contains("require_auth(")
+                    || non_test_code.contains("require_write_auth(");
+                let is_explicit_public = non_test_code.contains(".public()");
+                if !has_auth_guard && !is_explicit_public {
+                    let line_num = lines
+                        .iter()
+                        .position(|l| l.contains("SlabDef::"))
+                        .map_or(1, |i| i + 1);
+                    report.findings.push(SecurityFinding {
+                        severity: Severity::Error,
+                        rule: "missing-auth-guard",
+                        file: path.to_path_buf(),
+                        line: line_num,
+                        message: "slab neither calls an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) nor opts out explicitly with `.public()` (or `// slabs:allow-public: <reason>`)".to_string(),
+                    });
                 }
             }
         }
@@ -7272,7 +7368,12 @@ fn run_manifest(
     json_out: bool,
     write_path: Option<&Path>,
     diff_target: Option<&str>,
+    fail_on_auth_downgrade: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if fail_on_auth_downgrade && diff_target.is_none() {
+        return Err("`--fail-on-auth-downgrade` requires `--diff <snapshot_or_git_ref>`".into());
+    }
+
     let current = build_manifest(app_dir)?;
 
     if let Some(target_path) = write_path {
@@ -7304,6 +7405,19 @@ fn run_manifest(
             );
         } else {
             print!("{}", format_manifest_diff(&diff));
+        }
+        if fail_on_auth_downgrade {
+            let security_warnings: usize = diff
+                .changed_slabs
+                .iter()
+                .map(|c| c.security_warnings.len())
+                .sum();
+            if security_warnings > 0 {
+                return Err(format!(
+                    "manifest diff failed: {security_warnings} [SECURITY] auth or CSRF downgrade(s) detected (hint: run `slabs docs read authentication`)"
+                )
+                .into());
+            }
         }
         return Ok(());
     }
@@ -8077,10 +8191,10 @@ Use Axum 0.8 path syntax: `{id}` for parameters and `{*path}` for wildcards. Nev
 
 Structure the file from top to bottom:
 
-1. `pub fn slab() -> SlabDef` with `.name("<feature>.<action>")`, `.summary("...")`, and optional per-slab `.max_body_bytes(...)` to raise or lower the payload limit for upload or webhook endpoints without raising the app-wide cap.
+1. `pub fn slab() -> SlabDef` with `.name("<feature>.<action>")`, `.summary("...")`, `.public()` if the endpoint intentionally accepts unauthenticated requests (`slabs check` fails with `missing-auth-guard` if a slab neither calls an auth guard nor declares `.public()`), and optional per-slab `.max_body_bytes(...)` to raise or lower the payload limit for upload or webhook endpoints without raising the app-wide cap.
 2. Local `Input` and `Output` structs: duplicate small read queries and DTOs freely across slabs instead of creating shared `models/` or `services/` abstractions, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
 3. `async fn handle(...)`:
-   - Put authentication and rate-limit guards on line 1 (`ctx.auth.require_session(&jar).await?`, `require_admin`, `require_auth`, `require_write_auth`, and `ctx.rate_limit.check(&key, limit, window_secs)?` on auth or expensive routes).
+   - Put authentication and rate-limit guards on line 1 (`ctx.auth.require_session(&jar).await?`, `require_admin`, `require_auth`, `require_write_auth`, and `ctx.rate_limit.check(&key, limit, window_secs)?` on auth or expensive routes). If the route is intentionally public (including routes using `optional_session` or `optional_auth`), call `.public()` on `SlabDef`.
    - Verify resource ownership or tenant/role permissions against `session.user_id` before reading private data or mutating rows (`slabs check` flags unguarded parameterized domain queries with `possible-idor`; annotate intentional public or shared access with `// slabs:allow-unscoped: <reason>`).
    - Validate and trim inputs, returning `SlabError::validation(field, message)`, `SlabError::ValidationErrors`, or `SlabError::bad_request(message)`.
    - Never use `.unwrap()` or `.expect()` in request handler code; propagate errors with `?`. `slabs check` fails on `.unwrap()` and `.expect()` outside `#[cfg(test)]` in `slabs/` and `jobs/`.
@@ -8130,7 +8244,7 @@ Follow every step in order so `migrations/`, `schema.sql`, and any `.sqlx/` cach
 
 ## 1. Check existing migrations
 
-List `migrations/` and read `schema.sql` to see the current domain schema. Never modify an already-applied migration file; generate a new UTC-timestamped file with `slabs new migration <name>`.
+List `migrations/` and read `schema.sql` to see the current domain schema. For exact migration, FTS5, and WAL conventions matching your `Cargo.lock` version, run `slabs docs read sql-and-migrations`. Never modify an already-applied migration file; generate a new UTC-timestamped file with `slabs new migration <name>`.
 
 ## 2. Design for expand-and-contract rollbacks
 
@@ -8191,7 +8305,7 @@ description: Audit a Slabs application or pull request for common agent and Rust
 
 # Review a slab
 
-Inspect every added or modified file in `slabs/` and `jobs/` against this checklist and `PRINCIPLES.md`. Report concrete `file:line` references for every defect found.
+Inspect every added or modified file in `slabs/` and `jobs/` against this checklist and `PRINCIPLES.md`. Run `slabs docs read authentication` and `slabs docs read sqlite-wal` when checking version-matched security or indexing rules. Report concrete `file:line` references for every defect found.
 
 ## Architecture and discovery
 
@@ -8213,7 +8327,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 
 ## Security, payloads, and HTML
 
-- Protected endpoints call `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle`, and verify resource ownership or tenant scoping against `session.user_id`. Review every `possible-idor` warning from `[security]` and add `// slabs:allow-unscoped: <reason>` only for genuinely public or shared resources.
+- Every slab either calls `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle` or explicitly declares `.public()` on `SlabDef` (enforced as a hard `missing-auth-guard` error by `slabs check`). Protected slabs verify resource ownership or tenant scoping against `session.user_id`; review every `possible-idor` warning from `[security]` and add `// slabs:allow-unscoped: <reason>` only for genuinely public or shared resources.
 - Auth, magic-link, and expensive endpoints call `ctx.rate_limit.check(...)`.
 - Upload and webhook slabs set explicit `.max_body_bytes(...)` limits and stream large blobs via `ctx.storage.put_stream(...)` / `get_stream(...)` instead of buffering entire payloads in RAM.
 - State-changing HTML form endpoints rely on Slabs Fetch Metadata CSRF checks and do not disable origin protections.
@@ -8227,7 +8341,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 
 - No `.unwrap()` or `.expect(` calls appear outside `#[cfg(test)]` in `slabs/` or `jobs/`.
 - Every new or changed slab includes a co-located `#[cfg(test)] mod tests` block with at least one `#[test]` or `#[tokio::test]` using `crate::test_app().await` (enforced by fail-on-zero-tests in `slabs check --changed` / `--slab`).
-- Run `slabs manifest --diff HEAD` (or `--diff origin/main`) to review added, removed, and changed routes, tables, and jobs and confirm zero `[SECURITY]` auth guard downgrades.
+- Run `slabs manifest --diff origin/main --fail-on-auth-downgrade` (or `--diff HEAD --fail-on-auth-downgrade`) to review added, removed, and changed routes, tables, and jobs and fail automatically on any `[SECURITY]` auth guard downgrade or newly enabled `skip_csrf`.
 - Run `slabs fmt --check` (instead of `cargo fmt --check` alone, which skips `slabs/` and `jobs/`).
 - Run `slabs doctor` and `slabs check --no-docs --strict-explain` (add `--verbose` to expand all collapsed `[security]` warnings; runs `[security]` including `possible-idor`, `[sql]` schema + `?`/`.bind(...)` count + `[SCHEMA]` drift, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
 "#;
@@ -8243,7 +8357,7 @@ Follow this checklist before every production release and keep the rollback step
 
 ## 1. Pre-flight verification
 
-Run every local gate before building an image:
+Run `slabs docs read deployment` if you need the version-matched deployment and environment reference for your `Cargo.lock`. Run every local gate before building an image:
 
 ```bash
 slabs doctor
@@ -8251,7 +8365,7 @@ slabs check --no-docs
 slabs css
 ```
 
-Confirm all required production environment variables are set in your target secret store:
+Confirm all required production environment variables are set in your target secret store (and remove typos or stale `SLABS_*` variables: unknown `SLABS_*` env vars fail closed in `staging` and `production`):
 
 - `SLABS_ENV=production` (enables fail-closed boot checks)
 - `SLABS_SECRET_KEY` (at least 32 random bytes, for example `openssl rand -hex 32`; Slabs refuses to boot in `staging` or `production` with a short or default key)
@@ -8366,7 +8480,7 @@ Follow every step in order to turn a production error or slow route into a verif
 
 ## 1. Pull active incidents and slowest routes
 
-Set `SLABS_URL` and `SLABS_METRICS_TOKEN` (or pass `--url` and `--token`), then pull both active incidents (`open` and `reopened`) and live per-route latency percentiles:
+Run `slabs docs read incidents-and-performance` if you need the version-matched incident endpoint and metrics schema for your `Cargo.lock`. Set `SLABS_URL` and `SLABS_METRICS_TOKEN` (or pass `--url` and `--token`), then pull both active incidents (`open` and `reopened`) and live per-route latency percentiles:
 
 ```bash
 slabs incidents list --json
@@ -9504,6 +9618,7 @@ ENV SLABS_ENV=development
             "manifest.json",
             "--diff",
             "HEAD",
+            "--fail-on-auth-downgrade",
         ])
         .unwrap();
         assert!(matches!(
@@ -9512,6 +9627,7 @@ ENV SLABS_ENV=development
                 json: true,
                 write: Some(_),
                 diff: Some(ref d),
+                fail_on_auth_downgrade: true,
             } if d == "HEAD"
         ));
 
@@ -10752,5 +10868,195 @@ async fn handle(ctx: AppCtx) {
             docs_dir.join("database/sqlite-wal.md")
         );
         assert!(find_bundled_doc_file(&docs_dir, Some("../Cargo.toml")).is_err());
+    }
+
+    #[test]
+    fn missing_auth_guard_rule_enforces_guard_or_explicit_public() {
+        let tmp = temp_test_dir("missing_auth_guard");
+        fs::create_dir_all(tmp.join("slabs/items")).unwrap();
+
+        // Missing both guard and .public() -> hard error
+        let missing = tmp.join("slabs/items/missing.rs");
+        fs::write(
+            &missing,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/items", handle).name("items.missing")
+}
+async fn handle(ctx: AppCtx) {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut missing_report = SecurityReport::default();
+        scan_rust_file(&missing, FileArea::Slabs, None, &mut missing_report).unwrap();
+        assert!(
+            missing_report
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Error && f.rule == "missing-auth-guard"),
+            "expected missing-auth-guard error: {:?}",
+            missing_report.findings
+        );
+
+        // Explicit .public() -> passes
+        let explicit_public = tmp.join("slabs/items/public_list.rs");
+        fs::write(
+            &explicit_public,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/items", handle)
+        .name("items.public_list")
+        .public()
+}
+async fn handle(ctx: AppCtx) {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut public_report = SecurityReport::default();
+        scan_rust_file(&explicit_public, FileArea::Slabs, None, &mut public_report).unwrap();
+        assert!(
+            !public_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "missing-auth-guard"),
+            ".public() slab must pass: {:?}",
+            public_report.findings
+        );
+
+        // Explicit auth guard -> passes
+        let guarded = tmp.join("slabs/items/guarded.rs");
+        fs::write(
+            &guarded,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/items/mine", handle).name("items.guarded")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _session = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut guarded_report = SecurityReport::default();
+        scan_rust_file(&guarded, FileArea::Slabs, None, &mut guarded_report).unwrap();
+        assert!(
+            !guarded_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "missing-auth-guard"),
+            "guarded slab must pass: {:?}",
+            guarded_report.findings
+        );
+
+        // Escape-hatch comment -> passes
+        let annotated = tmp.join("slabs/items/annotated.rs");
+        fs::write(
+            &annotated,
+            r#"
+// slabs:allow-public: legacy webhook callback
+pub fn slab() -> SlabDef {
+    SlabDef::post("/hooks/legacy", handle).name("items.annotated")
+}
+async fn handle(ctx: AppCtx) {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut annotated_report = SecurityReport::default();
+        scan_rust_file(&annotated, FileArea::Slabs, None, &mut annotated_report).unwrap();
+        assert!(
+            !annotated_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "missing-auth-guard"),
+            "annotated slab must pass: {:?}",
+            annotated_report.findings
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_manifest_fail_on_auth_downgrade_exits_err_when_auth_weakens() {
+        let tmp = temp_test_dir("manifest_fail_downgrade");
+        fs::create_dir_all(tmp.join("slabs/items")).unwrap();
+
+        let slab_path = tmp.join("slabs/items/delete_item.rs");
+        fs::write(
+            &slab_path,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::delete("/api/items/{id}", handle).name("items.delete")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _admin = ctx.auth.require_admin(&jar).await;
+}
+"#,
+        )
+        .unwrap();
+
+        let snapshot_path = tmp.join("baseline.json");
+        run_manifest(&tmp, false, Some(&snapshot_path), None, false).unwrap();
+
+        // Identical manifest passes with --fail-on-auth-downgrade
+        run_manifest(
+            &tmp,
+            false,
+            None,
+            Some(snapshot_path.to_str().unwrap()),
+            true,
+        )
+        .unwrap();
+
+        // Weakening require_admin -> public fails with --fail-on-auth-downgrade
+        fs::write(
+            &slab_path,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::delete("/api/items/{id}", handle)
+        .name("items.delete")
+        .public()
+}
+async fn handle(ctx: AppCtx) {}
+"#,
+        )
+        .unwrap();
+
+        let err = run_manifest(
+            &tmp,
+            false,
+            None,
+            Some(snapshot_path.to_str().unwrap()),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("[SECURITY]"),
+            "unexpected error: {err}"
+        );
+
+        // Passing --fail-on-auth-downgrade without --diff fails cleanly
+        assert!(run_manifest(&tmp, false, None, None, true).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

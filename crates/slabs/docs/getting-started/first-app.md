@@ -75,6 +75,7 @@ pub fn slab() -> SlabDef {
     SlabDef::get("/", handle)
         .name("notes.list_notes")
         .summary("Render the notes page and creation form")
+        .public()
 }
 
 #[derive(sqlx::FromRow)]
@@ -165,6 +166,7 @@ pub fn slab() -> SlabDef {
     SlabDef::post("/notes", handle)
         .name("notes.create_note")
         .summary("Insert a note and return an HTML fragment")
+        .public()
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +246,7 @@ Open `http://127.0.0.1:3000`. Submit a note and watch HTMX prepend it without a 
 ## What you built
 
 - `slabs-build` discovered every `.rs` file in `slabs/<feature>/` at compile time without a central router file.
+- `.public()` declared both demo slabs intentionally unauthenticated so `slabs check` can enforce an explicit auth guard on every other route.
 - `ctx.db.reader()` ran reads concurrently, and `ctx.db.begin().await?` opened a `BEGIN IMMEDIATE` write transaction.
 - Each slab carried its own input validation, SQL, HTML template, and isolated `#[tokio::test]` tests.
 

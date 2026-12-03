@@ -13,6 +13,12 @@
 //! - [`SlabsApp`]: validates config, boots [`AppCtx`], runs migrations, builds the router, and serves HTTP plus background workers.
 //! - [`init_tracing`]: initializes `tracing_subscriber` with `RUST_LOG` and optional JSON output.
 //!
+//! # Offline version-matched documentation
+//!
+//! Full Markdown guides matching this exact `slabs-framework` version ship inside this crate
+//! under `docs/INDEX.md`. From any Slabs application directory, run `slabs docs list` or
+//! `slabs docs read <topic>` (or `slabs docs path`) to read them offline.
+//!
 //! # Agent invariants
 //!
 //! - Invoke `slabs::discover_slabs!();` once in the application crate's `src/lib.rs`. It generates `discovered_slabs`, `discovered_jobs`, `collect_slabs()`, and `collect_jobs()`.

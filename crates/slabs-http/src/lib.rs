@@ -750,6 +750,8 @@ pub struct SlabDef {
     pub skip_csrf: bool,
     /// Optional per-slab request body size limit in bytes overriding `SLABS_MAX_BODY_BYTES`.
     pub max_body_bytes: Option<usize>,
+    /// When `true`, explicitly marks this slab as public (unauthenticated) for `slabs check` and manifest metadata.
+    pub public: bool,
     /// Axum method router wrapping the slab's handler.
     pub router: MethodRouter<AppCtx>,
 }
@@ -811,6 +813,7 @@ impl SlabDef {
             output_schema: None,
             skip_csrf: false,
             max_body_bytes: None,
+            public: false,
             path,
             router,
         }
@@ -874,6 +877,16 @@ impl SlabDef {
         self
     }
 
+    /// Mark this slab as intentionally public (unauthenticated).
+    ///
+    /// Use on login, sign-up, public pages, PWA manifest/service worker, and HMAC-verified
+    /// webhook receivers so `slabs check` knows omitting `ctx.auth.require_*` is deliberate.
+    #[must_use]
+    pub fn public(mut self) -> Self {
+        self.public = true;
+        self
+    }
+
     /// Extract serializable route metadata for the application manifest.
     pub fn meta(&self) -> RouteMeta {
         RouteMeta {
@@ -884,6 +897,7 @@ impl SlabDef {
             feature: self.feature.clone(),
             input_schema: self.input_schema.clone(),
             output_schema: self.output_schema.clone(),
+            public: self.public,
         }
     }
 }
@@ -3857,5 +3871,20 @@ mod tests {
         assert_eq!(report.total(), 6);
 
         let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn slab_def_public_flag_propagates_to_route_meta() {
+        async fn ok() -> &'static str {
+            "ok"
+        }
+
+        let private_slab = SlabDef::get("/api/private", ok).name("demo.private");
+        assert!(!private_slab.public);
+        assert!(!private_slab.meta().public);
+
+        let public_slab = SlabDef::get("/public", ok).name("demo.public").public();
+        assert!(public_slab.public);
+        assert!(public_slab.meta().public);
     }
 }

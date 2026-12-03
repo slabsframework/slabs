@@ -1,6 +1,6 @@
 # Slabs documentation
 
-Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQLite queries, explicit transactions, and server-rendered HTML. This site documents Slabs `v0.8.0` across six sections: Getting Started, The Basics, Database, Security, Operations and AI Agents, and Reference. For the project overview, visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/).
+Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQLite queries, explicit transactions, and server-rendered HTML. This site documents Slabs `v0.9.0` across six sections: Getting Started, The Basics, Database, Security, Operations and AI Agents, and Reference. For the project overview, visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/).
 
 ## Prerequisites
 
@@ -28,7 +28,7 @@ slabs dev
 ## Navigating the documentation
 
 - [Build your first app](getting-started/first-app.md) creates a project, adds a SQLite migration and two route slabs with co-located tests, and starts `slabs dev`.
-- [Principles](getting-started/principles.md) explains the eight engineering choices behind Slabs.
+- [Architectural principles](getting-started/principles.md) explains the eight engineering choices behind Slabs.
 - [Directory structure](getting-started/directory-structure.md) explains how route files, background jobs, migrations, and `schema.sql` fit together.
 - [Development and CI](getting-started/development.md) documents `slabs check`, static security scanning, offline SQL checks, and parallel tests.
 - [Deployment](getting-started/deployment.md) covers `SLABS_ENV=production`, health probes, Litestream backups, and rollbacks.
@@ -40,7 +40,7 @@ slabs dev
 
 ## Version and source
 
-This documentation covers Slabs `v0.8.0`. Use the version selector in the top bar to switch to archived releases such as `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
+This documentation covers Slabs `v0.9.0`. Use the version selector in the top bar to switch to `main` or archived releases such as `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
 
 - Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.
 - Framework source lives at [sogamoso/slabs](https://github.com/sogamoso/slabs).
