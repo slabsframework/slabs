@@ -1,4 +1,10 @@
-# Slabs documentation
+<p align="left">
+  <a href="https://sogamoso.github.io/slabs-website/">
+    <img src="docs/assets/slabs-logo.svg" alt="Slabs" height="48" />
+  </a>
+</p>
+
+# Documentation
 
 Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework, version `v0.8.0`, built with [mdBook](https://rust-lang.github.io/mdBook/) and deployed to GitHub Pages.
 
@@ -6,7 +12,7 @@ Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rus
 - Project homepage lives at [sogamoso.github.io/slabs-website](https://sogamoso.github.io/slabs-website/).
 - Agent exports live at [llms.txt](https://sogamoso.github.io/slabs-docs/llms.txt) and [llms-full.txt](https://sogamoso.github.io/slabs-docs/llms-full.txt).
 - Framework source lives at [sogamoso/slabs](https://github.com/sogamoso/slabs).
-- Example applications live at [sogamoso/slabs-examples](https://github.com/sogamoso/slabs-examples).
+- Reference applications live at [sogamoso/slabs-reference-apps](https://github.com/sogamoso/slabs-reference-apps).
 
 ## Quickstart
 
@@ -29,27 +35,22 @@ Pages in `docs/` are grouped into six topic sections:
 
 | Section | Directory | Topics |
 | --- | --- | --- |
-| Getting Started | `docs/getting-started/` | First app tutorial, Slabs principles, directory structure and Transaction Scripts, development checks and CI, deployment and PWA. |
-| The Basics | `docs/basics/` | Server-rendered HTML with Maud, Tailwind v4, Basecoat, HTMX, Idiomorph, and Alpine; real-time SSE and WebSockets. |
-| Database | `docs/database/` | SQLite WAL split pools and `BEGIN IMMEDIATE`, raw SQL verification and migrations, atomic transactions, background jobs, and streaming blobs. |
-| Security | `docs/security/` | Argon2id sessions, magic links, Bearer tokens, Fetch Metadata CSRF checks, and rate limits. |
-| Operations and AI Agents | `docs/operations/` | Incident tracking, bug reports, `/_slabs/metrics`, and bundled agent skills. |
-| Reference | `docs/reference/` | Workspace crates and `AppCtx`, CLI commands and environment variables, system tables and built-in routes, and Glossary. |
+| Getting Started | `docs/getting-started/` | First app walkthrough, eight Slabs principles, directory structure, local checks and CI, and production deployment. |
+| The Basics | `docs/basics/` | Server HTML with Maud, Tailwind v4, Basecoat, HTMX, Idiomorph, Alpine, and live SSE and WebSocket updates. |
+| Database | `docs/database/` | SQLite WAL split pools, raw SQL verification, migrations, domain `schema.sql`, atomic transactions, jobs, and streaming blobs. |
+| Security | `docs/security/` | Sessions, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits. |
+| Operations and AI Agents | `docs/operations/` | Runtime incidents, user bug reports, per-route metrics, offline docs CLI, and bundled agent skills. |
+| Reference | `docs/reference/` | All 16 workspace crates and `AppCtx`, CLI subcommands, environment variables, SQLite system tables, error codes, and glossary. |
 
-## Versioned builds and theming
+## Versioned snapshots and agent exports
 
-`versions.json` defines the latest release and archived versions (`v0.7.2`, `v0.7.1`, `v0.7.0`, and `v0.6.0`). After `mdbook build`, `scripts/build-llms.sh` writes `book/versions.json`, builds versioned snapshots under `book/<version>/` from git tags with the current `theme/` overlaid, and generates `llms.txt`, `llms-full.txt`, and `raw/` Markdown copies.
+`scripts/build-llms.sh` writes plain-text exports and versioned snapshots into `book/`:
 
-The theme follows the Rust Foundation palette (`#1E2650`, `#D34516`, `#28607F`, `#67737A`, and `#61784D`) in `theme/custom.css`. An inline script in `theme/head.hbs` selects Light or Dark mode from `localStorage` or `prefers-color-scheme` before first paint, and `theme/theme-switcher.js` mounts the top-bar Homepage link, version selector, Light/Dark toggle, and outdated-version notice banner.
+- `/llms.txt` lists every documentation page with its raw Markdown URL.
+- `/llms-full.txt` concatenates the full documentation into one file.
+- `/raw/<section>/<slug>.md` contains the raw Markdown source for every page.
+- `/versions.json` and `/<version>/` serve archived snapshots (`v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.0`), while `/` serves the latest release.
 
-## Deployment
+## Deployment and contributing
 
-Pushes to `main` run [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml), which builds the site with `mdBook` 0.5.4, runs `sh scripts/build-llms.sh book`, and deploys `book/` via `actions/deploy-pages`.
-
-## Contributing
-
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) before opening a pull request.
-
-## License
-
-MIT. See [`LICENSE`](LICENSE).
+Pushes to `main` run [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml), which builds the site with `mdBook` 0.5.4, runs `scripts/build-llms.sh`, and deploys `book/` via `actions/deploy-pages`. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.

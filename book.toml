@@ -1,5 +1,5 @@
 [book]
-title = "Slabs Documentation"
+title = "Documentation"
 description = "Documentation for Slabs, a batteries-included Rust web framework built for parallel AI agents and humans."
 authors = ["Sebastian Sogamoso"]
 language = "en"
@@ -15,7 +15,6 @@ preferred-dark-theme = "coal"
 additional-css = ["theme/custom.css"]
 additional-js = ["theme/theme-switcher.js"]
 git-repository-url = "https://github.com/sogamoso/slabs-docs"
-edit-url-template = "https://github.com/sogamoso/slabs-docs/edit/main/{path}"
 site-url = "/slabs-docs/"
 
 [output.html.search]

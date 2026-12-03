@@ -1,10 +1,14 @@
-// Unified Light/Dark theme toggle, Homepage link, Version Picker, and outdated-version banner.
+// Unified Light/Dark theme toggle, responsive Slabs logo, versioned GitHub source link,
+// Version Picker, Phoenix-style bottom prev/next cards, and page footer.
 (function () {
   var DEFAULT_VERSIONS = {
     latest: "v0.8.0",
     versions: ["v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
   };
   var HOMEPAGE_URL = "https://sogamoso.github.io/slabs-website/";
+  var DOCS_REPO_URL = "https://github.com/sogamoso/slabs-docs";
+  var CRATE_URL = "https://crates.io/crates/slabs-framework";
+  var MDBOOK_VERSION = "v0.5.4";
   var DOCS_SITE_PREFIX = "/slabs-docs";
 
   function getSavedTheme() {
@@ -67,11 +71,73 @@
       relPath = path.slice(DOCS_SITE_PREFIX.length) || "/";
     }
 
-    var match = relPath.match(/^\/(v\d+\.\d+\.\d+(?:-[^/]+)?)(\/|$)/);
+    var match = relPath.match(/^\/(v\d+\.\d+\.\d+(?:-[^/]+)?)(\/.*|$)/);
+    var currentVersion = match ? match[1] : null;
+    var pagePath = match ? match[2] || "/" : relPath;
+    var versionRoot = (basePrefix || "") + (currentVersion ? "/" + currentVersion : "");
+
     return {
       basePrefix: basePrefix,
-      currentVersion: match ? match[1] : null,
+      currentVersion: currentVersion,
+      versionRoot: versionRoot,
+      pagePath: pagePath,
     };
+  }
+
+  function resolveDocSourcePath(pagePath) {
+    var clean = (pagePath || "/").split("?")[0].split("#")[0];
+    if (clean === "/" || clean === "" || clean === "/index.html" || clean === "/print.html") {
+      return "docs/introduction.md";
+    }
+    clean = clean.replace(/^\/+/, "");
+    if (clean.slice(-5) === ".html") {
+      clean = clean.slice(0, -5) + ".md";
+    }
+    return "docs/" + clean;
+  }
+
+  function updateGithubSourceLink(loc, latest) {
+    var gitBtn =
+      document.getElementById("git-repository-button") ||
+      document.querySelector('.right-buttons a[href*="github.com/sogamoso/slabs-docs"]');
+    if (!gitBtn) return;
+
+    var tag = loc.currentVersion || latest || DEFAULT_VERSIONS.latest;
+    var docPath = resolveDocSourcePath(loc.pagePath);
+    gitBtn.href = DOCS_REPO_URL + "/blob/" + tag + "/" + docPath;
+    gitBtn.setAttribute("title", "View source on GitHub (" + tag + ": " + docPath + ")");
+    gitBtn.setAttribute("aria-label", "View source on GitHub (" + tag + ": " + docPath + ")");
+  }
+
+  function mountBrandLogo(loc) {
+    var leftButtons = document.querySelector(".menu-bar .left-buttons");
+    if (!leftButtons || document.getElementById("slabs-brand-link")) return;
+
+    var link = document.createElement("a");
+    link.id = "slabs-brand-link";
+    link.className = "slabs-brand-link";
+    link.href = HOMEPAGE_URL;
+    link.setAttribute("aria-label", "Slabs homepage");
+    link.setAttribute("title", "Slabs homepage");
+
+    var assetBase = (loc.versionRoot || "") + "/assets/";
+
+    var fullLogo = document.createElement("img");
+    fullLogo.className = "slabs-brand-full";
+    fullLogo.src = assetBase + "slabs-logo.svg";
+    fullLogo.alt = "Slabs";
+    fullLogo.height = 22;
+
+    var markLogo = document.createElement("img");
+    markLogo.className = "slabs-brand-mark";
+    markLogo.src = assetBase + "slabs-mark.svg";
+    markLogo.alt = "Slabs";
+    markLogo.height = 22;
+
+    link.appendChild(fullLogo);
+    link.appendChild(markLogo);
+
+    leftButtons.insertBefore(link, leftButtons.firstChild);
   }
 
   function createThemeToggle() {
@@ -116,11 +182,7 @@
     });
 
     var active = loc.currentVersion || latest;
-    if (versions.indexOf(active) !== -1) {
-      select.value = active;
-    } else {
-      select.value = latest;
-    }
+    select.value = versions.indexOf(active) !== -1 ? active : latest;
 
     select.onchange = function () {
       var chosen = select.value;
@@ -131,6 +193,7 @@
       }
     };
 
+    updateGithubSourceLink(loc, latest);
     renderOutdatedBanner(loc, latest);
   }
 
@@ -160,24 +223,166 @@
     main.insertBefore(banner, main.firstChild);
   }
 
+  function lookupChapterTitle(href) {
+    if (!href) return "";
+    var targetUrl;
+    try {
+      targetUrl = new URL(href, window.location.href);
+    } catch (_) {
+      return "";
+    }
+
+    var sidebarLinks = document.querySelectorAll("#mdbook-sidebar ol.chapter a, .sidebar ol.chapter a");
+    for (var i = 0; i < sidebarLinks.length; i++) {
+      var a = sidebarLinks[i];
+      try {
+        var linkUrl = new URL(a.getAttribute("href"), window.location.href);
+        if (linkUrl.pathname === targetUrl.pathname) {
+          var clone = a.cloneNode(true);
+          var nums = clone.querySelectorAll("strong[aria-hidden='true']");
+          for (var j = 0; j < nums.length; j++) {
+            nums[j].remove();
+          }
+          var txt = (clone.textContent || "").replace(/\s+/g, " ").trim();
+          if (txt) return txt;
+        }
+      } catch (_) {}
+    }
+
+    var stem = targetUrl.pathname
+      .split("/")
+      .pop()
+      .replace(/\.html$/, "")
+      .replace(/[-_]+/g, " ");
+    return stem ? stem.charAt(0).toUpperCase() + stem.slice(1) : "Documentation";
+  }
+
+  function renderPageNavAndFooter(loc) {
+    if (loc.pagePath === "/print.html") return;
+
+    var main = document.querySelector("#mdbook-content main") || document.querySelector("main");
+    if (!main) return;
+
+    if (!document.getElementById("slabs-page-nav")) {
+      var prevEl = document.querySelector("a.nav-chapters.previous");
+      var nextEl = document.querySelector("a.nav-chapters.next");
+
+      if (prevEl || nextEl) {
+        var nav = document.createElement("nav");
+        nav.id = "slabs-page-nav";
+        nav.className = "slabs-page-nav";
+        nav.setAttribute("aria-label", "Page navigation");
+
+        if (prevEl) {
+          var prevHref = prevEl.getAttribute("href");
+          var prevCard = document.createElement("a");
+          prevCard.className = "slabs-page-nav-card slabs-page-nav-prev";
+          prevCard.href = prevHref;
+          prevCard.setAttribute("rel", "prev");
+
+          var prevDir = document.createElement("span");
+          prevDir.className = "slabs-page-nav-dir";
+          prevDir.textContent = "\u2190 Previous Page";
+
+          var prevTitle = document.createElement("span");
+          prevTitle.className = "slabs-page-nav-title";
+          prevTitle.textContent = lookupChapterTitle(prevHref);
+
+          prevCard.appendChild(prevDir);
+          prevCard.appendChild(prevTitle);
+          nav.appendChild(prevCard);
+        } else {
+          var spacer = document.createElement("div");
+          spacer.className = "slabs-page-nav-spacer";
+          spacer.setAttribute("aria-hidden", "true");
+          nav.appendChild(spacer);
+        }
+
+        if (nextEl) {
+          var nextHref = nextEl.getAttribute("href");
+          var nextCard = document.createElement("a");
+          nextCard.className = "slabs-page-nav-card slabs-page-nav-next";
+          nextCard.href = nextHref;
+          nextCard.setAttribute("rel", "next");
+
+          var nextDir = document.createElement("span");
+          nextDir.className = "slabs-page-nav-dir";
+          nextDir.textContent = "Next Page \u2192";
+
+          var nextTitle = document.createElement("span");
+          nextTitle.className = "slabs-page-nav-title";
+          nextTitle.textContent = lookupChapterTitle(nextHref);
+
+          nextCard.appendChild(nextDir);
+          nextCard.appendChild(nextTitle);
+          nav.appendChild(nextCard);
+        }
+
+        main.appendChild(nav);
+      }
+    }
+
+    if (!document.getElementById("slabs-doc-footer")) {
+      var footer = document.createElement("footer");
+      footer.id = "slabs-doc-footer";
+      footer.className = "slabs-doc-footer";
+
+      var linksRow = document.createElement("p");
+      linksRow.className = "slabs-doc-footer-links";
+
+      var llmsHref = (loc.versionRoot || "") + "/llms.txt";
+      var pdfHref = (loc.versionRoot || "") + "/print.html";
+
+      var items = [
+        { text: "Crate", href: CRATE_URL },
+        { text: "View llms.txt", href: llmsHref },
+        { text: "Download PDF version", href: pdfHref },
+      ];
+
+      items.forEach(function (item) {
+        var a = document.createElement("a");
+        a.href = item.href;
+        a.textContent = item.text;
+        linksRow.appendChild(a);
+      });
+
+      var metaRow = document.createElement("p");
+      metaRow.className = "slabs-doc-footer-meta";
+      metaRow.appendChild(document.createTextNode("Built using "));
+
+      var mdbookLink = document.createElement("a");
+      mdbookLink.href = "https://rust-lang.github.io/mdBook/";
+      mdbookLink.textContent = "mdBook";
+      metaRow.appendChild(mdbookLink);
+
+      metaRow.appendChild(document.createTextNode(" (" + MDBOOK_VERSION + ") for the "));
+
+      var rustLink = document.createElement("a");
+      rustLink.href = "https://www.rust-lang.org/";
+      rustLink.textContent = "Rust programming language";
+      metaRow.appendChild(rustLink);
+
+      footer.appendChild(linksRow);
+      footer.appendChild(metaRow);
+      main.appendChild(footer);
+    }
+  }
+
   function init() {
-    // Remove mdBook's multi-theme picker completely from the DOM.
-    var oldToggle = document.getElementById("mdbook-theme-toggle");
-    if (oldToggle) oldToggle.remove();
-    var oldList = document.getElementById("mdbook-theme-list");
-    if (oldList) oldList.remove();
+    // Remove mdBook's multi-theme picker and edit pencil button from the DOM.
+    ["mdbook-theme-toggle", "mdbook-theme-list", "git-edit-button"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.remove();
+    });
+
+    var loc = detectLocation();
+    mountBrandLogo(loc);
 
     var rightButtons = document.querySelector(".menu-bar .right-buttons");
     if (rightButtons && !document.getElementById("slabs-topbar-controls")) {
       var controls = document.createElement("div");
       controls.id = "slabs-topbar-controls";
       controls.className = "slabs-topbar-controls";
-
-      var homeLink = document.createElement("a");
-      homeLink.className = "slabs-home-link";
-      homeLink.href = HOMEPAGE_URL;
-      homeLink.textContent = "Homepage";
-      controls.appendChild(homeLink);
 
       var versionSelect = document.createElement("select");
       versionSelect.id = "slabs-version-select";
@@ -190,7 +395,6 @@
 
       rightButtons.insertBefore(controls, rightButtons.firstChild);
 
-      var loc = detectLocation();
       populateVersionSelect(versionSelect, DEFAULT_VERSIONS, loc);
 
       var versionsUrl = (loc.basePrefix || "") + "/versions.json";
@@ -207,7 +411,11 @@
           })
           .catch(function () {});
       }
+    } else {
+      updateGithubSourceLink(loc, DEFAULT_VERSIONS.latest);
     }
+
+    renderPageNavAndFooter(loc);
 
     // Apply initial theme (explicit user choice or system preference).
     var initial = getSavedTheme() || getSystemTheme();

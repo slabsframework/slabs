@@ -28,7 +28,7 @@ cat <<EOF > "$LLMS_TXT"
 - Homepage: https://sogamoso.github.io/slabs-website/
 - Full concatenated handbook: $BASE_URL/llms-full.txt
 - Framework repository: https://github.com/sogamoso/slabs
-- Example apps: https://github.com/sogamoso/slabs-examples
+- Reference apps: https://github.com/sogamoso/slabs-reference-apps
 EOF
 
 cat <<'EOF' > "$LLMS_FULL"
@@ -128,9 +128,15 @@ build_version() {
         git archive "$ver" | tar -x -C "$tmp_dir"
         rm -rf "$tmp_dir/theme"
         cp -R theme "$tmp_dir/theme"
+        mkdir -p "$tmp_dir/docs/assets"
+        cp -f docs/assets/slabs-logo.svg docs/assets/slabs-mark.svg "$tmp_dir/docs/assets/"
     fi
 
-    sed "s|site-url = \"/slabs-docs/\"|site-url = \"/slabs-docs/$ver/\"|" "$tmp_dir/book.toml" > "$tmp_dir/book.toml.tmp"
+    sed \
+        -e "s|site-url = \"/slabs-docs/\"|site-url = \"/slabs-docs/$ver/\"|" \
+        -e 's|^title = "Slabs Documentation"$|title = "Documentation"|' \
+        -e '/^edit-url-template = /d' \
+        "$tmp_dir/book.toml" > "$tmp_dir/book.toml.tmp"
     mv "$tmp_dir/book.toml.tmp" "$tmp_dir/book.toml"
 
     if ! grep -q '\[output\.html\.playground\]' "$tmp_dir/book.toml"; then
