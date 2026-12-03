@@ -459,6 +459,35 @@ fn parse_bool_env(key: &str) -> Option<bool> {
     }
 }
 
+fn resolve_bind_addr(slabs_bind: Option<&str>, port: Option<&str>, env: AppEnv) -> String {
+    if let Some(bind) = slabs_bind.map(str::trim).filter(|s| !s.is_empty()) {
+        return bind.to_owned();
+    }
+    if let Some(port) = port.map(str::trim).filter(|s| !s.is_empty()) {
+        let host = if env.is_prod_like() {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        return format!("{host}:{port}");
+    }
+    "127.0.0.1:3000".to_owned()
+}
+
+fn resolve_git_sha(
+    slabs_git_sha: Option<&str>,
+    render_commit: Option<&str>,
+    railway_commit: Option<&str>,
+    fly_image_ref: Option<&str>,
+) -> Option<String> {
+    [slabs_git_sha, render_commit, railway_commit, fly_image_ref]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn redact_database_url(raw: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(raw) {
         if parsed.password().is_some() {
@@ -644,9 +673,12 @@ impl AppConfig {
     pub const DEV_SECRET_FALLBACK_SENTINEL: &str =
         "dev-only-change-me-in-production-slabs-secret-key";
 
-    /// Loads configuration from `SLABS_*` and `DATABASE_URL` environment variables.
+    /// Loads configuration from `SLABS_*`, `PORT`, and `DATABASE_URL` environment variables.
     ///
     /// Falls back to local development defaults derived from `app_name` when variables are unset.
+    /// When `SLABS_BIND` is unset and `PORT` is set, binds to `0.0.0.0:<PORT>` in staging/production
+    /// or `127.0.0.1:<PORT>` in development/test. When `SLABS_GIT_SHA` is unset, falls back to
+    /// platform commit variables (`RENDER_GIT_COMMIT`, `RAILWAY_GIT_COMMIT_SHA`, `FLY_IMAGE_REF`).
     /// When `SLABS_SECRET_KEY` is unset in development or test, generates a random ephemeral
     /// 32-byte hex key and logs a warning; in staging or production it leaves `secret_key` empty
     /// so [`AppConfig::validate`] fails closed.
@@ -685,10 +717,18 @@ impl AppConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let git_sha = std::env::var("SLABS_GIT_SHA")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let git_sha = resolve_git_sha(
+            std::env::var("SLABS_GIT_SHA").ok().as_deref(),
+            std::env::var("RENDER_GIT_COMMIT").ok().as_deref(),
+            std::env::var("RAILWAY_GIT_COMMIT_SHA").ok().as_deref(),
+            std::env::var("FLY_IMAGE_REF").ok().as_deref(),
+        );
+
+        let bind_addr = resolve_bind_addr(
+            std::env::var("SLABS_BIND").ok().as_deref(),
+            std::env::var("PORT").ok().as_deref(),
+            env,
+        );
 
         let incident_webhook_url = std::env::var("SLABS_INCIDENT_WEBHOOK_URL")
             .ok()
@@ -703,7 +743,7 @@ impl AppConfig {
         Self {
             env,
             app_name: app_name.clone(),
-            bind_addr: std::env::var("SLABS_BIND").unwrap_or_else(|_| "127.0.0.1:3000".into()),
+            bind_addr,
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| format!("sqlite://{app_name}.db?mode=rwc")),
             secret_key,
@@ -1377,5 +1417,56 @@ mod tests {
         let parsed: RouteMeta = serde_json::from_value(value).unwrap();
         assert!(parsed.input_schema.is_none());
         assert!(parsed.output_schema.is_none());
+    }
+
+    #[test]
+    fn resolve_bind_addr_honors_slabs_bind_then_port_by_env() {
+        assert_eq!(
+            resolve_bind_addr(Some("0.0.0.0:9000"), Some("8080"), AppEnv::Development),
+            "0.0.0.0:9000"
+        );
+        assert_eq!(
+            resolve_bind_addr(None, Some("10000"), AppEnv::Production),
+            "0.0.0.0:10000"
+        );
+        assert_eq!(
+            resolve_bind_addr(Some("  "), Some("4000"), AppEnv::Staging),
+            "0.0.0.0:4000"
+        );
+        assert_eq!(
+            resolve_bind_addr(None, Some("4000"), AppEnv::Development),
+            "127.0.0.1:4000"
+        );
+        assert_eq!(
+            resolve_bind_addr(None, None, AppEnv::Production),
+            "127.0.0.1:3000"
+        );
+    }
+
+    #[test]
+    fn resolve_git_sha_falls_back_to_paas_commit_vars() {
+        assert_eq!(
+            resolve_git_sha(
+                Some("explicit123"),
+                Some("render456"),
+                Some("rail789"),
+                Some("fly000")
+            )
+            .as_deref(),
+            Some("explicit123")
+        );
+        assert_eq!(
+            resolve_git_sha(None, Some("render456"), Some("rail789"), None).as_deref(),
+            Some("render456")
+        );
+        assert_eq!(
+            resolve_git_sha(Some(""), Some(" "), Some("rail789"), Some("fly000")).as_deref(),
+            Some("rail789")
+        );
+        assert_eq!(
+            resolve_git_sha(None, None, None, Some("registry.fly.io/app:sha")).as_deref(),
+            Some("registry.fly.io/app:sha")
+        );
+        assert_eq!(resolve_git_sha(None, None, None, None), None);
     }
 }

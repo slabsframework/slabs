@@ -516,17 +516,24 @@ pub struct AppCtx {
     metrics: Arc<HttpMetrics>,
 }
 
+fn resolve_mail_from(env_val: Option<&str>, app_name: &str) -> String {
+    env_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("noreply@{app_name}.local"), ToOwned::to_owned)
+}
+
 impl AppCtx {
     /// Initialize database connections and all framework subsystems from `config`.
     pub async fn connect(config: AppConfig) -> SlabResult<Self> {
         let db = Db::connect(&config.database_url).await?;
         let auth = Auth::new(db.clone(), config.secret_key.clone(), config.cookie_secure);
         let jobs = Jobs::new(db.clone());
-        let mail = Mailer::with_transport(
-            db.clone(),
-            format!("noreply@{}.local", config.app_name),
-            MailTransport::from_env(),
+        let mail_from = resolve_mail_from(
+            std::env::var("SLABS_MAIL_FROM").ok().as_deref(),
+            &config.app_name,
         );
+        let mail = Mailer::with_transport(db.clone(), mail_from, MailTransport::from_env());
         let storage_backend = match S3Config::from_env() {
             Some(s3) => StorageBackend::S3(s3),
             None => StorageBackend::Local {
@@ -3510,5 +3517,21 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn resolve_mail_from_honors_env_or_falls_back_to_app_local() {
+        assert_eq!(
+            resolve_mail_from(Some("Fizzy <noreply@example.com>"), "fizzy"),
+            "Fizzy <noreply@example.com>"
+        );
+        assert_eq!(
+            resolve_mail_from(Some("   "), "fizzy"),
+            "noreply@fizzy.local"
+        );
+        assert_eq!(
+            resolve_mail_from(None, "campfire"),
+            "noreply@campfire.local"
+        );
     }
 }

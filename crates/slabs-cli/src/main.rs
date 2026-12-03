@@ -1713,7 +1713,7 @@ mod tests {{
 "##;
 
     let dockerfile = format!(
-        r#"FROM lukemathwalker/cargo-chef:latest-rust-1.88-slim AS chef
+        r#"FROM lukemathwalker/cargo-chef:latest-rust-1-slim AS chef
 WORKDIR /app
 
 FROM chef AS planner
@@ -1733,13 +1733,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
-RUN cargo build --release --locked
+RUN cargo build --release --locked \
+    && strip /app/target/release/{name}
 
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -m slabs
+    && groupadd -r -g 10001 slabs \
+    && useradd -r -u 10001 -g slabs -m slabs
 COPY --from=builder /app/target/release/{name} /usr/local/bin/{name}
 COPY --from=builder /usr/local/bin/litestream /usr/local/bin/litestream
 COPY --from=builder /app/litestream.yml /etc/litestream.yml
@@ -1747,19 +1749,25 @@ COPY --from=builder /app/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.s
 COPY --from=builder --chown=root:root /app/assets /app/assets
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
     && chmod -R a-w /app/assets \
-    && mkdir -p /data \
+    && mkdir -p /data /data/storage \
     && chown -R slabs:slabs /data
-USER slabs
+
+# Entrypoint fixes root-owned mounted volumes (Fly.io, Railway, Docker) on boot
+# and immediately drops privileges to `slabs` (10001:10001) via `setpriv`.
+ARG SLABS_GIT_SHA=""
+ENV HOME=/home/slabs
 ENV SLABS_ENV=production
 ENV SLABS_COOKIE_SECURE=true
-ENV SLABS_BIND=0.0.0.0:3000
+ENV SLABS_TRUST_PROXY=true
+ENV PORT=3000
 ENV DATABASE_URL=sqlite:///data/{name}.db?mode=rwc
 ENV SLABS_STORAGE_DIR=/data/storage
 ENV SLABS_ASSETS_DIR=/app/assets
 ENV SLABS_LOG_FORMAT=json
+ENV SLABS_GIT_SHA=${{SLABS_GIT_SHA}}
 EXPOSE 3000
-HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3000/health/ready || exit 1
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${{PORT:-3000}}/health/ready" || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 "#
     );
@@ -1767,6 +1775,20 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
     let entrypoint_sh = format!(
         r#"#!/bin/sh
 set -eu
+
+DATA_DIR="/data"
+STORAGE_DIR="${{SLABS_STORAGE_DIR:-/data/storage}}"
+
+# Fresh persistent volumes on Fly.io, Railway, and Docker hosts mount as root:root.
+# Fix ownership once at boot and immediately drop privileges to `slabs` (10001:10001).
+if [ "$(id -u)" = "0" ]; then
+  mkdir -p "$DATA_DIR" "$STORAGE_DIR"
+  chown -R 10001:10001 "$DATA_DIR" "$STORAGE_DIR"
+  exec setpriv --reuid=10001 --regid=10001 --clear-groups "$0" "$@"
+fi
+
+mkdir -p "$DATA_DIR" "$STORAGE_DIR"
+export SLABS_BIND="${{SLABS_BIND:-0.0.0.0:${{PORT:-3000}}}}"
 
 if [ -n "${{LITESTREAM_BUCKET:-}}" ]; then
   litestream restore -if-db-not-exists -if-replica-exists -config /etc/litestream.yml "/data/{name}.db"
@@ -3829,12 +3851,13 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let dockerfile_path = app_dir.join("Dockerfile");
     if dockerfile_path.is_file() {
         let content = fs::read_to_string(&dockerfile_path).unwrap_or_default();
-        let missing = missing_dockerfile_hardening_tokens(&content);
+        let entrypoint_content = fs::read_to_string(app_dir.join("docker-entrypoint.sh")).ok();
+        let missing = missing_dockerfile_hardening_tokens(&content, entrypoint_content.as_deref());
         if missing.is_empty() {
             record(
                 "PASS",
                 "dockerfile-hardening",
-                "Dockerfile sets SLABS_ENV=production, SLABS_COOKIE_SECURE=true, --locked, non-root USER, and /health/ready",
+                "Dockerfile sets SLABS_ENV=production, SLABS_COOKIE_SECURE=true, --locked, non-root execution, and /health/ready",
             );
         } else {
             record(
@@ -4403,22 +4426,59 @@ fn is_auth_or_web_slab(path: &Path) -> bool {
     false
 }
 
-fn missing_dockerfile_hardening_tokens(content: &str) -> Vec<&'static str> {
-    let active: String = content
+fn missing_dockerfile_hardening_tokens(
+    content: &str,
+    entrypoint_content: Option<&str>,
+) -> Vec<&'static str> {
+    let active_lines: Vec<&str> = content
         .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    [
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let active = active_lines.join("\n");
+
+    let mut missing: Vec<&'static str> = [
         "SLABS_ENV=production",
         "SLABS_COOKIE_SECURE=true",
         "--locked",
-        "USER ",
         "/health/ready",
     ]
     .into_iter()
     .filter(|token| !active.contains(token))
-    .collect()
+    .collect();
+
+    let has_non_root_user = active_lines.iter().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            return false;
+        };
+        if !cmd.eq_ignore_ascii_case("USER") {
+            return false;
+        }
+        let Some(target) = parts.next() else {
+            return false;
+        };
+        let user = target.split(':').next().unwrap_or("");
+        !user.is_empty() && !user.eq_ignore_ascii_case("root") && user != "0"
+    });
+
+    let has_entrypoint_priv_drop = active.contains("docker-entrypoint.sh")
+        && entrypoint_content.is_some_and(|script| {
+            script.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#')
+                    && (trimmed.contains("setpriv")
+                        || trimmed.contains("gosu")
+                        || trimmed.contains("su-exec"))
+            })
+        });
+
+    if !has_non_root_user && !has_entrypoint_priv_drop {
+        missing
+            .push("non-root USER (or setpriv/gosu/su-exec privilege drop in docker-entrypoint.sh)");
+    }
+
+    missing
 }
 
 fn is_discovered_slab_file(path: &Path) -> bool {
@@ -7631,8 +7691,41 @@ ENV SLABS_COOKIE_SECURE=true
 HEALTHCHECK CMD curl -fsS http://127.0.0.1:3000/health/ready || exit 1
 ";
         assert_eq!(
-            missing_dockerfile_hardening_tokens(hardened),
+            missing_dockerfile_hardening_tokens(hardened, None),
             Vec::<&str>::new()
+        );
+
+        let priv_drop_dockerfile = r#"
+FROM debian:bookworm-slim
+RUN cargo build --release --locked
+ENV SLABS_ENV=production
+ENV SLABS_COOKIE_SECURE=true
+HEALTHCHECK CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/health/ready" || exit 1
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+"#;
+        let priv_drop_entrypoint = r#"#!/bin/sh
+if [ "$(id -u)" = "0" ]; then
+  chown -R 10001:10001 /data
+  exec setpriv --reuid=10001 --regid=10001 --clear-groups "$0" "$@"
+fi
+exec /usr/local/bin/app
+"#;
+        assert_eq!(
+            missing_dockerfile_hardening_tokens(priv_drop_dockerfile, Some(priv_drop_entrypoint)),
+            Vec::<&str>::new()
+        );
+
+        let root_user_dockerfile = r"
+FROM debian:bookworm-slim
+RUN cargo build --release --locked
+USER root
+ENV SLABS_ENV=production
+ENV SLABS_COOKIE_SECURE=true
+HEALTHCHECK CMD curl -fsS http://127.0.0.1:3000/health/ready || exit 1
+";
+        assert_eq!(
+            missing_dockerfile_hardening_tokens(root_user_dockerfile, None),
+            vec!["non-root USER (or setpriv/gosu/su-exec privilege drop in docker-entrypoint.sh)"]
         );
 
         let weak = r"
@@ -7641,15 +7734,15 @@ FROM debian:bookworm-slim
 RUN cargo build --release
 ENV SLABS_ENV=development
 ";
-        let missing = missing_dockerfile_hardening_tokens(weak);
+        let missing = missing_dockerfile_hardening_tokens(weak, None);
         assert_eq!(
             missing,
             vec![
                 "SLABS_ENV=production",
                 "SLABS_COOKIE_SECURE=true",
                 "--locked",
-                "USER ",
                 "/health/ready",
+                "non-root USER (or setpriv/gosu/su-exec privilege drop in docker-entrypoint.sh)",
             ]
         );
     }
@@ -7827,17 +7920,23 @@ ENV SLABS_ENV=development
         assert!(lib_rs.contains("#[cfg(test)]\npub async fn test_app()"));
 
         let dockerfile = fs::read_to_string(app_dir.join("Dockerfile")).unwrap();
-        assert!(dockerfile.contains("lukemathwalker/cargo-chef:latest-rust-1.88-slim"));
+        assert!(dockerfile.contains("lukemathwalker/cargo-chef:latest-rust-1-slim"));
         assert!(dockerfile.contains("cargo build --release --locked"));
         assert!(dockerfile.contains("LITESTREAM_VERSION=v0.3.13"));
-        assert!(dockerfile.contains("USER slabs"));
         assert!(dockerfile.contains("ENV SLABS_ENV=production"));
         assert!(dockerfile.contains("ENV SLABS_COOKIE_SECURE=true"));
+        assert!(dockerfile.contains("ENV SLABS_TRUST_PROXY=true"));
         assert!(dockerfile.contains("/health/ready"));
 
         let entrypoint = fs::read_to_string(app_dir.join("docker-entrypoint.sh")).unwrap();
+        assert!(entrypoint.contains("setpriv --reuid=10001 --regid=10001 --clear-groups"));
+        assert!(entrypoint.contains("SLABS_BIND"));
         assert!(entrypoint.contains("litestream restore"));
         assert!(entrypoint.contains("litestream replicate"));
+        assert_eq!(
+            missing_dockerfile_hardening_tokens(&dockerfile, Some(&entrypoint)),
+            Vec::<&str>::new()
+        );
 
         let dockerignore = fs::read_to_string(app_dir.join(".dockerignore")).unwrap();
         assert!(dockerignore.contains(".git"));
