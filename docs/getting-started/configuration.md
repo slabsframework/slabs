@@ -40,10 +40,10 @@ Available typed builders on `AppConfig`:
 | `with_max_blob_bytes(usize)` | `max_blob_bytes` | `10_485_760` (10 MiB) |
 | `with_job_concurrency(usize)` | `job_concurrency` | `4` (clamped to at least `1`) |
 | `with_job_poll_interval_ms(u64)` | `job_poll_interval_ms` | `500` (clamped to at least `50`) |
-| `with_job_retention_days(u32)` | `job_retention_days` | `7` (`0` disables pruning) |
+| `with_job_retention_days(u64)` | `job_retention_days` | `7` (`0` disables pruning) |
 | `with_slow_request_ms(u64)` | `slow_request_ms` | `500` |
 | `with_slow_job_ms(u64)` | `slow_job_ms` | `5000` |
-| `with_incident_stale_days(u32)` | `incident_stale_days` | `30` (`0` disables auto-close) |
+| `with_incident_stale_days(u64)` | `incident_stale_days` | `30` (`0` disables auto-close) |
 | `with_webhooks_live(bool)` | `webhooks_live` | `false` |
 | `with_webhooks_allow_local(bool)` | `webhooks_allow_local` | `false` |
 
@@ -51,12 +51,13 @@ To override a single route's payload limit without changing the app-wide cap, ca
 
 ## Environments and fail-closed validation
 
-`SLABS_ENV` accepts `development` (default), `test`, `staging`, and `production`. At startup, `App::boot` calls `config.validate()`. In `staging` and `production`, `validate()` refuses to boot if any of these checks fail:
+`SLABS_ENV` accepts `development` (default, alias `dev`), `test`, `staging` (alias `review`), and `production` (alias `prod`). At startup, `SlabsApp::boot` calls `config.validate()`. In `staging` and `production`, `validate()` refuses to boot if any of these checks fail:
 
 - `SLABS_SECRET_KEY` is unset, shorter than 32 bytes, or matches the development sentinel.
 - Any entry in `SLABS_PREVIOUS_SECRET_KEYS` is shorter than 32 bytes or matches the development sentinel.
 - Any unknown `SLABS_*` environment variable is present in the process environment.
-- `DATABASE_URL` points to an unsupported database engine.
+
+Separately from `AppConfig::validate()`, `Db::connect` rejects unsupported `DATABASE_URL` engines (such as `postgres://` or `postgresql://`) across all environments, including `development` and `test`.
 
 In `development` and `test`, Slabs generates a random ephemeral 32-byte `SLABS_SECRET_KEY` when none is set so local apps boot with zero setup.
 

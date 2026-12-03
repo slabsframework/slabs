@@ -198,9 +198,9 @@ Create `slabs/products/create_product.rs`. Validate input with `Validate`, gener
 
 ```rust
 use axum::{extract::State, http::StatusCode, Form};
-use chrono::Utc;
 use serde::Deserialize;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/products", handle)
@@ -227,13 +227,19 @@ async fn handle(
     let description = input.description.trim().to_string();
 
     let mut v = Validate::new();
-    v.required("name", &name, "Product name is required");
-    v.max_len("name", &name, 140, "Product name must be 140 characters or fewer");
+    v.required("name", &name);
+    v.max_len("name", &name, 140);
+    v.check(
+        "price_cents",
+        input.price_cents >= 0,
+        "Price must be non-negative",
+    );
+    v.check(
+        "inventory_count",
+        input.inventory_count >= 0,
+        "Inventory must be non-negative",
+    );
     v.finish()?;
-
-    if input.price_cents < 0 || input.inventory_count < 0 {
-        return Err(SlabError::validation("price_cents", "Price and inventory must be non-negative"));
-    }
 
     let product_id = id::new("prd");
     let now = Utc::now().to_rfc3339();
@@ -272,11 +278,11 @@ mod tests {
     async fn creates_product_and_rejects_blank_name() {
         let app = crate::test_app().await;
 
-        app.post_form("/products", &[("name", "   "), ("price_cents", "1500")])
+        app.post_form_with_cookie("/products", "", "name=%20%20%20&price_cents=1500")
             .await
             .assert_unprocessable();
 
-        app.post_form("/products", &[("name", "Cast Iron Mug"), ("price_cents", "2400")])
+        app.post_form_with_cookie("/products", "", "name=Cast+Iron+Mug&price_cents=2400")
             .await
             .assert_created()
             .assert_contains("Cast Iron Mug");

@@ -97,12 +97,16 @@ async fn run(ctx: AppCtx, raw: Value) -> SlabResult<()> {
 Create `slabs/reviews/create_review.rs`. Inside one `BEGIN IMMEDIATE` transaction, insert the review, index it into `reviews_fts`, and enqueue `notify_new_review` with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`. After commit, render the sanitized Markdown HTML with `html::render_markdown` and publish the fragment on `ctx.realtime`:
 
 ```rust
-use axum::{extract::{Path, State}, http::StatusCode, Form};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Form,
+};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/products/{product_id}/reviews", handle)
@@ -178,8 +182,11 @@ async fn handle(
         }
     };
 
-    ctx.realtime
-        .publish(&format!("product:{product_id}:reviews"), "review", fragment.clone().into_string());
+    ctx.realtime.publish_html(
+        &format!("product:{product_id}:reviews"),
+        "review",
+        fragment.clone().into_string(),
+    );
 
     Ok((StatusCode::CREATED, fragment))
 }
@@ -189,9 +196,10 @@ mod tests {
     #[tokio::test]
     async fn requires_authentication_to_post_review() {
         let app = crate::test_app().await;
-        app.post_form(
+        app.post_form_with_cookie(
             "/products/prd_1/reviews",
-            &[("rating", "5"), ("body_md", "Great mug.")],
+            "",
+            "rating=5&body_md=Great+mug.",
         )
         .await
         .assert_unauthorized();
@@ -205,7 +213,7 @@ Create `slabs/reviews/stream_reviews.rs` marked `.public()` so shoppers viewing 
 
 ```rust
 use axum::extract::{Path, State};
-use axum::response::sse::Sse;
+use axum::response::IntoResponse;
 use slabs::prelude::*;
 
 pub fn slab() -> SlabDef {
@@ -215,11 +223,9 @@ pub fn slab() -> SlabDef {
         .public()
 }
 
-async fn handle(
-    State(ctx): State<AppCtx>,
-    Path(product_id): Path<String>,
-) -> Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>> {
-    ctx.realtime.sse_stream(&format!("product:{product_id}:reviews"))
+async fn handle(State(ctx): State<AppCtx>, Path(product_id): Path<String>) -> impl IntoResponse {
+    ctx.realtime
+        .sse_stream(&format!("product:{product_id}:reviews"))
 }
 
 #[cfg(test)]
@@ -227,8 +233,13 @@ mod tests {
     #[tokio::test]
     async fn exposes_sse_route() {
         let app = crate::test_app().await;
-        let meta = app.manifest();
-        assert!(meta.routes.iter().any(|r| r.name == "reviews.stream_reviews"));
+        let res = app.get("/_slabs/manifest").await;
+        res.assert_ok();
+        let meta: slabs::AppManifest = res.json();
+        assert!(meta
+            .routes
+            .iter()
+            .any(|r| r.name == "reviews.stream_reviews"));
     }
 }
 ```

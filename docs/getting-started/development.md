@@ -130,7 +130,7 @@ Before deploying or opening a pull request, run `slabs doctor`:
 slabs doctor
 ```
 
-`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, and prints a summary of the `[security]` static scan.
+`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `dockerfile-hardening`, `SLABS_ENV`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, and prints a summary of the `[security]` static scan.
 
 ## Format both `src/` and auto-discovered `slabs/` and `jobs/`
 
@@ -250,40 +250,29 @@ For production releases, the generated `Dockerfile` downloads the pinned standal
 ```yaml
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   check:
-    name: Format, Clippy, and Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
       - uses: taiki-e/install-action@nextest
-
-      - name: Check formatting
+      - name: Check formatting (crate + slabs/ + jobs/)
         run: |
           cargo fmt --all -- --check
-          rustfmt --edition 2021 --check slabs/*/*.rs
-
+          find slabs jobs -name '*.rs' -print0 2>/dev/null | xargs -0 -r rustfmt --edition 2021 --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-
       - name: Tests
         run: cargo nextest run
 ```

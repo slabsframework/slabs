@@ -10,10 +10,10 @@ Call `ctx.db.begin().await?` at the start of the write section. `begin()` opens 
 // slabs/orders/place_order.rs
 use axum::{extract::State, http::StatusCode, Json};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/api/orders", handle)
@@ -363,12 +363,21 @@ tx.commit().await?;
 When your app receives webhooks from external providers (such as Stripe, GitHub, or another Slabs app), verify the raw request bytes before parsing JSON, check the timestamp window, and claim an idempotency key inside the same database transaction as your domain update:
 
 ```rust
+// slabs/webhooks/receive_provider_event.rs
 use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
 };
 use slabs::{prelude::*, webhooks::Webhooks};
+
+pub fn slab() -> SlabDef {
+    SlabDef::post("/webhooks/provider", handle)
+        .name("webhooks.receive_provider_event")
+        .summary("Verify and ingest an inbound provider webhook")
+        .public()
+        .skip_csrf()
+}
 
 async fn handle(
     State(ctx): State<AppCtx>,
@@ -461,7 +470,7 @@ async fn handle(
 }
 ```
 
-On `StorageBackend::Local`, `put_stream` and `put_scoped_stream` write each chunk directly to a temporary file while computing the SHA-256 checksum incrementally. Every chunk checks `Storage::max_blob_bytes` (`SLABS_MAX_BLOB_BYTES`, default `10 MiB`) and deletes the temporary file immediately on size overflow or stream error before aborting.
+On `StorageBackend::Local`, `put_stream` and `put_scoped_stream` write each chunk directly to a temporary file while computing the SHA-256 checksum incrementally. Every chunk checks `Storage::max_blob_bytes` (`SLABS_MAX_BLOB_BYTES`, default `10 MiB`) and deletes the temporary file immediately on size overflow or stream error before aborting. Because this example accepts uploads up to 50 MiB, also raise the storage cap to match by setting `SLABS_MAX_BLOB_BYTES=52428800` or calling `.with_max_blob_bytes(50 * 1024 * 1024)` on `AppConfig` in `src/main.rs`.
 
 Serve stored blobs back as an HTTP stream with `get_scoped_stream` and `BlobMeta::into_safe_stream_response`:
 

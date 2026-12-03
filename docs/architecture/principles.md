@@ -49,7 +49,7 @@ Slabs keeps database access direct:
 - File-backed SQLite opens two pools in WAL mode behind `SqliteAdapter` (`DbAdapter::Sqlite`). `ctx.db.reader()` holds 16 read-only connections for concurrent `SELECT` traffic, and `ctx.db.writer()` holds 1 writer connection.
 - Multi-step writes open `let mut tx = ctx.db.begin().await?;`, which executes `BEGIN IMMEDIATE` on the writer pool so concurrent transactions never hit a `SQLITE_BUSY_SNAPSHOT` write-upgrade deadlock.
 - Full-text search uses SQLite FTS5 sanitized through `slabs::db::fts5_query`.
-- Slabs `v0.7.0` is SQLite-first, isolating SQLite behind a `#[non_exhaustive]` `DbAdapter` boundary (`Db::adapter()`, `Db::engine()`) so additional engines such as PostgreSQL can plug in cleanly in a future release. `Db::connect` fails closed with `400 Bad Request` when given a `postgres://` URL.
+- Slabs is SQLite-first, isolating SQLite behind a `#[non_exhaustive]` `DbAdapter` boundary (`Db::adapter()`, `Db::engine()`) so additional engines such as PostgreSQL can plug in cleanly in a future release. `Db::connect` fails closed with `400 Bad Request` when given a `postgres://` URL.
 
 ### Opt-in Optimistic Offline Lock for shared records
 

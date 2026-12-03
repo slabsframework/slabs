@@ -39,9 +39,9 @@ Create `slabs/auth/sign_up.rs`. Hash the password asynchronously with `ctx.auth.
 ```rust
 use axum::{extract::State, http::StatusCode, Form};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use serde::Deserialize;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/sign-up", handle)
@@ -65,12 +65,13 @@ async fn handle(
     let email = input.email.trim().to_lowercase();
     let display_name = input.display_name.trim().to_string();
 
-    ctx.rate_limit.check(&format!("auth:signup:{email}"), 5, 300)?;
+    ctx.rate_limit
+        .check(&format!("auth:signup:{email}"), 5, 300)?;
 
     let mut v = Validate::new();
-    v.required("email", &email, "Email is required");
-    v.required("display_name", &display_name, "Display name is required");
-    v.min_len("password", &input.password, 10, "Password must be at least 10 characters");
+    v.email("email", &email);
+    v.required("display_name", &display_name);
+    v.min_len("password", &input.password, 10);
     v.finish()?;
 
     let user_id = id::new("usr");
@@ -81,7 +82,11 @@ async fn handle(
     let existing_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&mut *tx)
         .await?;
-    let role = if existing_count.0 == 0 { "admin" } else { "member" };
+    let role = if existing_count.0 == 0 {
+        "admin"
+    } else {
+        "member"
+    };
 
     sqlx::query(
         "INSERT INTO users (id, email, display_name, password_hash, role, created_at, updated_at)
@@ -112,29 +117,27 @@ mod tests {
     async fn promotes_first_user_to_admin_and_sets_session_cookie() {
         let app = crate::test_app().await;
         let res = app
-            .post_form(
+            .post_form_with_cookie(
                 "/sign-up",
-                &[
-                    ("email", "owner@example.com"),
-                    ("display_name", "Store Owner"),
-                    ("password", "correct-horse-battery"),
-                ],
+                "",
+                "email=owner%40example.com&display_name=Store+Owner&password=correct-horse-battery",
             )
-            .await
-            .assert_created();
-
-        assert!(res.cookie_header().is_some());
+            .await;
+        res.assert_created();
+        assert!(res.session_cookie().is_some());
     }
 }
 ```
 
-Add `slabs/auth/sign_in.rs` (marked `.public()`) using `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?` so callers cannot enumerate registered emails by timing responses, and `slabs/auth/sign_out.rs` calling `ctx.auth.destroy_session(&jar).await?`.
+Add `slabs/auth/sign_in.rs` (marked `.public()`) using `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?` so callers cannot enumerate registered emails by timing responses, and `slabs/auth/sign_out.rs` calling `ctx.auth.require_session(&jar).await?` followed by `ctx.auth.destroy_session(&jar).await?`.
 
 ## 3. Lock down product writes to admins
 
-In `slabs/products/create_product.rs`, `update_product.rs`, and `delete_product.rs`, remove `.public()` and add an explicit line-1 admin guard:
+In `slabs/products/create_product.rs`, `update_product.rs`, and `delete_product.rs`, import `use axum_extra::extract::CookieJar;`, remove `.public()`, and add an explicit line-1 admin guard:
 
 ```rust
+use axum_extra::extract::CookieJar;
+
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
@@ -145,21 +148,21 @@ async fn handle(
 }
 ```
 
-Update the co-located test in `slabs/products/create_product.rs` to verify that anonymous callers receive `401 Unauthorized`, regular members receive `403 Forbidden`, and admins succeed:
+Update the co-located test in `slabs/products/create_product.rs` (and pass an admin cookie in your `update_product.rs` and `delete_product.rs` tests) to verify that anonymous callers receive `401 Unauthorized`, regular members receive `403 Forbidden`, and admins succeed:
 
 ```rust
 let app = crate::test_app().await;
-app.post_form("/products", &[("name", "Mug"), ("price_cents", "1200")])
+app.post_form_with_cookie("/products", "", "name=Mug&price_cents=1200")
     .await
     .assert_unauthorized();
 
 let member = app.acting_as("usr_member", "member").await;
-app.post_form_with_cookie("/products", &[("name", "Mug"), ("price_cents", "1200")], &member)
+app.post_form_with_cookie("/products", &member, "name=Mug&price_cents=1200")
     .await
     .assert_forbidden();
 
 let admin = app.acting_as("usr_admin", "admin").await;
-app.post_form_with_cookie("/products", &[("name", "Mug"), ("price_cents", "1200")], &admin)
+app.post_form_with_cookie("/products", &admin, "name=Mug&price_cents=1200")
     .await
     .assert_created();
 ```
@@ -172,9 +175,9 @@ Create `slabs/settings/show_settings.rs` and `slabs/settings/update_profile.rs`.
 // slabs/settings/update_profile.rs
 use axum::{extract::State, response::Response, Form};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use serde::Deserialize;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/settings/profile", handle)
@@ -195,7 +198,10 @@ async fn handle(
     let session = ctx.auth.require_session(&jar).await?;
     let display_name = input.display_name.trim().to_string();
     if display_name.is_empty() || display_name.len() > 80 {
-        return Err(SlabError::validation("display_name", "Display name must be 1 to 80 characters"));
+        return Err(SlabError::validation(
+            "display_name",
+            "Display name must be 1 to 80 characters",
+        ));
     }
 
     let now = Utc::now().to_rfc3339();
@@ -221,20 +227,21 @@ mod tests {
     #[tokio::test]
     async fn requires_session_to_update_profile() {
         let app = crate::test_app().await;
-        app.post_form("/settings/profile", &[("display_name", "Ada")])
+        app.post_form_with_cookie("/settings/profile", "", "display_name=Ada")
             .await
             .assert_unauthorized();
     }
 }
 ```
 
-In `slabs/settings/show_settings.rs`, call `let (jar, flash) = htmx::take_flash(&ctx.auth, jar);` and render `(html::flash_banner(flash.as_ref()))` above the form.
+In `slabs/settings/show_settings.rs`, call `let (jar, flash) = htmx::take_flash(&ctx.auth, jar);`, return `(jar, page)` so Axum clears the one-shot flash cookie, and render `(html::flash_banner(flash.as_ref()))` above the form.
 
 ## 5. Audit auth contracts with `slabs manifest`
 
-Run both `slabs check` and the manifest diff gate to confirm every route has an explicit auth contract and zero unintended auth downgrades:
+Run `slabs fmt` and `slabs check` first. If your project is tracked in Git with a commit from Tutorial 1, run the manifest diff gate to confirm every route has an explicit auth contract and zero unintended auth downgrades (otherwise run `slabs manifest` without `--diff` to inspect all routes):
 
 ```bash
+slabs fmt
 slabs check --no-docs --strict-explain
 slabs manifest --diff HEAD --fail-on-auth-downgrade
 ```

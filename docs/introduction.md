@@ -25,16 +25,6 @@ slabs dev
 
 `slabs new app` creates a standalone Cargo package that depends on `slabs-framework` and imports its symbols as `slabs::prelude::*`. The generated project includes compile-time route, job, and schedule discovery in `build.rs`, a SQLite WAL database setup, a `Dockerfile` with `cargo-chef` and Litestream, Tailwind CSS compilation without Node.js, agent skills in `.agents/skills/` with a `.claude/skills` symlink, and a GitHub Actions CI workflow.
 
-## Navigating the documentation
-
-- **Getting Started:** [Anatomy of a Slabs application](getting-started/anatomy.md), [Configuration](getting-started/configuration.md), [Agentic development](getting-started/agent-skills.md), [Development and CI](getting-started/development.md), and [Deployment](getting-started/deployment.md).
-- **Architectural Principles:** [The eight principles](architecture/principles.md), [Directory structure](architecture/directory-structure.md), and [Request lifecycle](architecture/request-lifecycle.md).
-- **The Basics:** [Routing and slabs](basics/routing-and-slabs.md), [Server HTML and frontend](basics/html-and-frontend.md), and [Real-time SSE and WebSockets](basics/realtime.md).
-- **Digging Deeper:** [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md) and [Incidents and performance](digging-deeper/incidents-and-performance.md).
-- **Database and Security:** [SQLite WAL split pools](database/sqlite-wal.md), [Raw SQL, migrations, and schema](database/sql-and-migrations.md), and [Authentication, CSRF, and rate limits](security/authentication.md).
-- **Tutorials:** Build a complete Store application step by step across [Create a store](tutorials/create-a-store.md), [Sign up and settings](tutorials/sign-up-and-settings.md), [User wishlists](tutorials/user-wishlists.md), and [Product reviews](tutorials/product-reviews.md).
-- **Reference:** [Workspace crates and AppCtx](reference/crates-and-appctx.md), [CLI commands and environment](reference/cli-and-env.md), [System tables, routes, and errors](reference/system-tables-and-routes.md), and [Glossary](reference/glossary.md).
-
 ## Version and source
 
 This documentation covers Slabs `v0.9.0`. Use the version selector in the top bar to switch to `main` or archived releases such as `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.

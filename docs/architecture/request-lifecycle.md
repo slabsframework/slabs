@@ -22,19 +22,22 @@ When `src/main.rs` calls `your_app::boot(config).await?`, Slabs executes these s
 2. Connects the split SQLite WAL pools (`Db::connect`): one serialized writer pool (`max_connections = 1`) and a concurrent 16-connection read-only pool (`reader()`).
 3. Runs framework system table migrations (the 12 `slabs_*` tables) followed by your application SQL migrations from `migrations/`.
 4. Scans `SLABS_ASSETS_DIR` with `Assets::from_dir` and computes SHA-256 content hashes for every static file.
-5. Builds the shared, cheaply cloneable `AppCtx` holding `db`, `auth`, `jobs`, `mail`, `storage`, `cache`, `realtime`, `webhooks`, `rate_limit`, `assets`, `incidents`, `metrics`, and `config`.
-6. Registers all discovered `SlabDef` routes, mounts built-in endpoints (`/health`, `/health/ready`, `/_slabs/vendor/*`, `/assets/*`, `/_slabs/metrics`, `/_slabs/incidents*`, and `/_slabs/manifest` in dev/test), and spawns the background job workers, recurring schedules, and hourly housekeeping loop.
+5. Builds the shared, cheaply cloneable `AppCtx` holding `db`, `auth`, `jobs`, `mail`, `storage`, `cache`, `realtime`, `webhooks`, `rate_limit`, `assets`, `audit`, `incidents`, and `config`.
+6. Registers all discovered `SlabDef` routes and mounts built-in endpoints (`/health`, `/health/live`, `/health/ready`, `/_slabs/health`, `/_slabs/vendor/*`, `/assets/*`, `/_slabs/metrics`, `/_slabs/incidents*`, and `/_slabs/manifest`, `/_slabs/openapi.json`, and `/_slabs/mail` in dev and test).
+
+When `src/main.rs` calls `app.serve().await?`, `SlabsApp::serve()` binds the TCP listener and spawns the background job workers, recurring schedules, and hourly housekeeping loop.
 
 ## 3. Middleware order on every HTTP request
 
-Every incoming HTTP request passes through a fixed, transparent middleware stack in `slabs-http`:
+Every incoming HTTP request passes through a fixed middleware stack in `slabs-http`, from outermost to innermost:
 
-1. **Request ID (`X-Request-Id`):** Assigns or propagates a request ID and attaches it to the structured `tracing` span.
-2. **Telemetry and panic recovery:** Measures request latency, records per-route `p50`/`p95`/`p99` histograms, catches any handler panic, and records `http_5xx`, `panic`, or `slow_request` entries into `slabs_incidents` with the owning `source_file`.
-3. **Security headers:** Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Strict-Transport-Security` when `cookie_secure` is enabled.
-4. **CORS (opt-in):** Applies cross-origin headers only when `SLABS_CORS_ORIGINS` (or `with_cors_origins`) is configured.
-5. **Fetch Metadata and Origin CSRF protection:** Runs on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `csrf_enforce` is `true`, unless the slab called `.skip_csrf()` or authenticates with a Bearer token.
-6. **Per-route body limit:** Enforces `SlabDef::max_body_bytes` if set on the slab, or falls back to `AppConfig::max_body_bytes` (default 4 MiB).
+1. **Request ID and tracing.** Sanitizes incoming `X-Request-Id` headers, generates a ULID request ID when absent, attaches it to the structured `tracing` span, and propagates `X-Request-Id` onto the response.
+2. **CORS (opt-in).** Applies cross-origin headers only when `SLABS_CORS_ORIGINS` (or `with_cors_origins`) is configured.
+3. **Security headers.** Sets `Strict-Transport-Security` when `cookie_secure` is `true`, plus `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`, and `X-Content-Type-Options: nosniff`.
+4. **Compression.** Runs `CompressionLayer` for gzip and brotli response compression.
+5. **Fetch Metadata and Origin CSRF protection.** Runs `csrf_middleware` on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `csrf_enforce` is `true`, unless the slab called `.skip_csrf()` or the request carries `Authorization: Bearer`.
+6. **Telemetry and panic recovery.** Runs `metrics_middleware` to measure request latency, record per-route `p50`/`p95`/`p99` histograms, catch handler panics, and record `http_5xx`, `panic`, or `slow_request` entries into `slabs_incidents` with the owning `source_file`.
+7. **Per-slab body limit.** Enforces `SlabDef::max_body_bytes` if set on the slab, or falls back to `AppConfig::max_body_bytes` (default 4 MiB).
 
 ## 4. Slab handler execution
 

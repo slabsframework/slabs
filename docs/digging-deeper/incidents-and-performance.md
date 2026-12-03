@@ -26,7 +26,7 @@ Deduplication and auto-close rules keep the inbox focused on live failures:
 - Repeating a `resolved` incident transitions it to `reopened`, clears `resolved_in_sha`, increments `occurrences`, updates `last_seen_at`, and emits an `incident.reopened` webhook.
 - Querying with `status=active` (the default) returns both `open` and `reopened` rows ordered by `last_seen_at DESC`.
 - Stale auto-close runs as part of `SlabsApp::serve`'s automatic hourly housekeeping task (`AppCtx::run_housekeeping_once`), transitioning any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`.
-- Every row stores `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, `repro_hint`, and `recent_occurrences_json`.
+- Every row in `slabs_incidents` stores `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, and `recent_occurrences_json`. The `/_slabs/incidents` HTTP handlers compute `repro_hint` and `repro_test` dynamically in the JSON response rather than storing them as database columns.
 - Structured `tracing` logs tag HTTP failures, panics, slow routes, and job errors with `slab_file = "<source_file>"` so log aggregation and `slabs_incidents` share the same file key.
 
 ### Pinpoint regressions with recent occurrence history
@@ -122,8 +122,8 @@ Slabs exposes four JSON and blob endpoints under `/_slabs/incidents`, protected 
 | Method | Path | Behavior |
 | --- | --- | --- |
 | `GET` | `/_slabs/incidents?status=active\|open\|reopened\|resolved\|all&limit=50` | Lists incidents ordered by `last_seen_at DESC`. Defaults to `status=active` (`open` plus `reopened`). |
-| `GET` | `/_slabs/incidents/{id}` | Returns one incident's full metadata, `source_file`, `context_json`, `recent_occurrences_json`, attachment IDs, and a ready-to-paste `repro_test` Rust test skeleton. |
-| `GET` | `/_slabs/incidents/{id}/attachments/{blob_id}` | Streams a scoped bug-report attachment blob stored for that incident with safe download headers. |
+| `GET` | `/_slabs/incidents/{id}` | Returns one incident's full metadata, `source_file`, `context_json`, `recent_occurrences_json`, and attachment IDs, plus dynamically computed `repro_hint` and `repro_test` fields. |
+| `GET` | `/_slabs/incidents/{id}/attachments/{blob_id}` | Reads a scoped bug-report attachment blob for that incident via `ctx.storage.get_scoped` and serves the buffered bytes with `BlobMeta::into_safe_response`. |
 | `POST` | `/_slabs/incidents/{id}/resolve` | Transitions the incident to `resolved` with an optional JSON body `{"resolved_in_sha": "<git_sha>"}`. |
 
 ```bash

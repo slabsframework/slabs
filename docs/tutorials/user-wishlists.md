@@ -44,14 +44,14 @@ DATABASE_URL="sqlite://store.db?mode=rwc" slabs db migrate
 
 ## 2. Create a user-owned wishlist
 
-Create `slabs/wishlists/create_wishlist.rs`. Generate an unguessable `share_token` using `id::new("wsh")` and bind `session.user_id` directly from the verified session:
+Create `slabs/wishlists/create_wishlist.rs`. Generate an unguessable `share_token` using `id::new("shr")` and bind `session.user_id` directly from the verified session:
 
 ```rust
 use axum::{extract::State, http::StatusCode, Form, Json};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/wishlists", handle)
@@ -116,7 +116,7 @@ mod tests {
     #[tokio::test]
     async fn requires_authentication_to_create_wishlist() {
         let app = crate::test_app().await;
-        app.post_form("/wishlists", &[("name", "Birthday")])
+        app.post_form_with_cookie("/wishlists", "", "name=Birthday")
             .await
             .assert_unauthorized();
     }
@@ -128,10 +128,13 @@ mod tests {
 Create `slabs/wishlists/toggle_item.rs`. Before inserting or deleting a row in `wishlist_items`, verify inside the transaction that `wishlists.user_id = session.user_id` so one user cannot mutate another user's wishlist:
 
 ```rust
-use axum::{extract::{Path, State}, http::StatusCode};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/wishlists/{wishlist_id}/items/{product_id}", handle)
@@ -204,7 +207,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_unauthenticated_toggle() {
         let app = crate::test_app().await;
-        app.post_form("/wishlists/wls_1/items/prd_1", &[])
+        app.post_empty_with_cookie("/wishlists/wls_1/items/prd_1", "")
             .await
             .assert_unauthorized();
     }

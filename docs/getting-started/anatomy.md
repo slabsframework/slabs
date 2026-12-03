@@ -23,19 +23,30 @@ my_app/
 │   ├── lib.rs
 │   └── main.rs
 ├── slabs/
-│   └── pages/
-│       └── show_home.rs
+│   ├── pages/
+│   │   └── show_home.rs
+│   └── pwa/
+│       ├── manifest.rs
+│       └── service_worker.rs
 ├── jobs/
 ├── migrations/
+│   └── 0001_init.sql
 ├── schema.sql
+├── seeds.sql
 ├── assets/
+│   ├── icon.svg
 │   └── input.css
 ├── .agents/
 │   └── skills/
 ├── .claude/
 │   └── skills -> ../.agents/skills
+├── AGENTS.md
+├── CLAUDE.md
 ├── Dockerfile
+├── docker-entrypoint.sh
 ├── litestream.yml
+├── .gitignore
+├── .dockerignore
 └── .github/
     └── workflows/
         └── ci.yml
@@ -47,12 +58,12 @@ my_app/
 | `build.rs` | Calls `slabs_build::discover()` so Cargo registers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time. |
 | `src/lib.rs` | Invokes `slabs::discover_slabs!()`, embeds `migrations/` into `MIGRATOR`, and exports `boot` plus a `#[cfg(test)]` `test_app` helper. |
 | `src/main.rs` | Initializes tracing, loads `AppConfig::from_env("my_app")`, boots `SlabsApp`, and binds the HTTP server. |
-| `slabs/<feature>/<action>.rs` | Holds one HTTP endpoint per file, including its route, guards, SQL, response markup, and co-located tests. |
-| `jobs/<name>.rs` | Holds one durable SQLite background job per file, with an optional recurring schedule. |
-| `migrations/` and `schema.sql` | Store UTC-timestamped SQL migrations and the domain-only schema snapshot verified by `slabs check`. |
-| `assets/input.css` | Imports Tailwind CSS v4 and scans `../slabs` for utility classes. Compiled `assets/styles/app.css` stays gitignored. |
-| `.agents/skills/` | Contains five bundled agent skills for authoring slabs, migrations, reviews, deploys, and incident fixes. |
-| `Dockerfile` and `litestream.yml` | Configure a multi-stage `cargo-chef` container build with standalone Tailwind CSS v4 and Litestream SQLite replication. |
+| `slabs/<feature>/<action>.rs` | Holds one HTTP endpoint per file, including its route, guards, SQL, response markup, and co-located tests. Starter slabs live in `slabs/pages/show_home.rs`, `slabs/pwa/manifest.rs`, and `slabs/pwa/service_worker.rs`. |
+| `jobs/<name>.rs` | Holds one durable SQLite background job per file, with an optional fixed-interval schedule. |
+| `migrations/`, `schema.sql`, and `seeds.sql` | Store SQL migrations (starting with `migrations/0001_init.sql`), the domain-only schema snapshot verified by `slabs check`, and idempotent development seed data for `slabs db seed`. |
+| `assets/input.css` and `assets/icon.svg` | Hold the Tailwind CSS v4 entry point scanning `../slabs` and the monochrome app icon. Compiled `assets/styles/app.css` stays gitignored. |
+| `.agents/skills/`, `.claude/skills`, `AGENTS.md`, and `CLAUDE.md` | Provide five bundled agent skills and root agent instructions for authoring slabs, migrations, reviews, deploys, and incident fixes. |
+| `Dockerfile`, `docker-entrypoint.sh`, `litestream.yml`, `.gitignore`, and `.dockerignore` | Configure a multi-stage `cargo-chef` container build with standalone Tailwind CSS v4, non-root privilege drop, Litestream SQLite replication, and clean local and container ignores. |
 
 There is no `routes.rs`, `models/`, `controllers/`, or `services/` directory anywhere in the tree.
 
@@ -146,23 +157,24 @@ mod tests {
         let app = crate::test_app().await;
         let res = app.get("/").await;
         assert_eq!(res.status, StatusCode::OK);
+        assert!(res.text().contains("my_app"));
     }
 }
 ```
 
 A typical production slab holds five parts in that same file:
 
-1. A `pub fn slab() -> SlabDef` declaration naming the HTTP method, path, route name, summary, optional rate limit or body limit, and `.public()` if the route does not require sign-in.
+1. A `pub fn slab() -> SlabDef` declaration naming the HTTP method, path, route name, summary, optional body limit (`.max_body_bytes(...)`), and `.public()` if the route does not require sign-in.
 2. Local input and query structs (`serde::Deserialize` for forms or JSON, `sqlx::FromRow` for SQL rows).
-3. Explicit guards on the first lines of `handle`, such as `ctx.auth.require_session(&jar).await?` or `ctx.auth.require_admin(&jar).await?`. `slabs check` rejects any non-public slab that omits an auth guard.
+3. Explicit guards on the first lines of `handle`, such as `ctx.auth.require_session(&jar).await?`, `ctx.auth.require_admin(&jar).await?`, and rate limits via `ctx.rate_limit.check(...)` or `ctx.rate_limit.check_pair(...)`. `slabs check` rejects any non-public slab that omits an auth guard.
 4. Raw parameterized SQL via `ctx.db.reader()` for reads or `let mut tx = ctx.db.begin().await?;` for `BEGIN IMMEDIATE` writes, followed by a Maud HTML, JSON, or Markdown response.
 5. A co-located `#[cfg(test)] mod tests` module using `crate::test_app().await`, which boots an isolated in-memory SQLite database and temporary storage directory per test.
 
 ## Background jobs and schedules
 
-Each background job lives in `jobs/<name>.rs` and exports `pub fn job() -> JobDef`. To run a job on a recurring cron schedule, add `pub fn schedule() -> ScheduleDef` to the same file. `slabs-build` registers both functions automatically.
+Each background job lives in `jobs/<name>.rs` and exports `pub fn job() -> JobDef`. To run a job on a fixed-interval schedule (`ScheduleDef::every`), add `pub fn schedule() -> ScheduleDef` to the same file. `slabs-build` registers both functions automatically.
 
-Slabs enqueue jobs inside the same database transaction as the domain write by calling `ctx.jobs.enqueue_in_tx(&mut tx, "job_name", &payload).await?`. If the transaction rolls back, the job is never queued.
+Slabs enqueue jobs inside the same database transaction as the domain write by calling `ctx.jobs.enqueue_in_tx(&mut tx, "job_name", payload).await?`. If the transaction rolls back, the job is never queued.
 
 ## Schema, migrations, and assets
 
@@ -174,10 +186,15 @@ slabs new migration add_products
 
 Running `slabs db migrate` applies pending files from `migrations/` and writes the domain-only schema snapshot to `schema.sql`, stripping SQLite FTS5 internal shadow tables and summarizing the twelve `slabs_*` system tables in a two-line footer. `slabs check` verifies that `schema.sql` matches `migrations/` and validates static SQL queries offline against the schema.
 
-Frontend styles live in `assets/input.css`. Running `slabs dev` or `slabs css` invokes standalone Tailwind CSS v4 to compile `assets/styles/app.css` without Node.js, and `ctx.assets` serves Basecoat UI, HTMX 2, Idiomorph, and Alpine.js 3 directly from the binary under `/_slabs/vendor/`.
+Frontend styles live in `assets/input.css`. Running `slabs dev` or `slabs css` invokes standalone Tailwind CSS v4 to compile `assets/styles/app.css` without Node.js. `slabs-http` serves embedded Basecoat UI, HTMX 2, Idiomorph, and Alpine.js 3 directly from the binary under `/_slabs/vendor/*`, while `ctx.assets` serves user static files under `/assets/{hash}/{*path}`.
 
-## Next steps
+## Build a complete application
 
-- Follow [Create a store](../tutorials/create-a-store.md) to build a working storefront across four progressive tutorials.
-- Read [Configuration](configuration.md) to configure `AppConfig` and environment variables.
-- Read [Directory structure](../architecture/directory-structure.md) and [Request lifecycle](../architecture/request-lifecycle.md) for the engineering rationale behind this layout.
+If you want to see these pieces work together in a full app before reading the rest of the guides, work through the four Store tutorials in order:
+
+- [Create a store](../tutorials/create-a-store.md) sets up the project, migrations, and product CRUD slabs.
+- [Sign up and settings](../tutorials/sign-up-and-settings.md) adds Argon2id passwords, cookie sessions, and account settings.
+- [User wishlists](../tutorials/user-wishlists.md) adds per-user saved products with live HTMX toggles.
+- [Product reviews](../tutorials/product-reviews.md) adds atomic transactions, background jobs, and moderation rules.
+
+To read the architectural rationale behind this layout, see [Directory structure](../architecture/directory-structure.md) and [Request lifecycle](../architecture/request-lifecycle.md).

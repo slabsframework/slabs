@@ -103,14 +103,32 @@ Set these environment variables in your host or secret manager:
 | `LITESTREAM_ACCESS_KEY_ID` | `...` | Bucket write access key ID. |
 | `LITESTREAM_SECRET_ACCESS_KEY` | `...` | Bucket write secret key. |
 
-`docker-entrypoint.sh` restores the latest snapshot on an empty volume and runs your binary under Litestream:
+`docker-entrypoint.sh` fixes ownership on fresh volumes before dropping privileges to `10001:10001`, sets `SLABS_BIND`, and runs your binary under Litestream when `LITESTREAM_BUCKET` is configured:
 
 ```sh
-#!/usr/bin/env sh
+#!/bin/sh
 set -eu
 
-litestream restore -if-db-not-exists -if-replica-exists -config /app/litestream.yml /data/myapp.db
-exec litestream replicate -config /app/litestream.yml -exec "/usr/local/bin/myapp"
+DATA_DIR="/data"
+STORAGE_DIR="${SLABS_STORAGE_DIR:-/data/storage}"
+
+# Fresh persistent volumes on Fly.io, Railway, and Docker hosts mount as root:root.
+# Fix ownership once at boot and immediately drop privileges to `slabs` (10001:10001).
+if [ "$(id -u)" = "0" ]; then
+  mkdir -p "$DATA_DIR" "$STORAGE_DIR"
+  chown -R 10001:10001 "$DATA_DIR" "$STORAGE_DIR"
+  exec setpriv --reuid=10001 --regid=10001 --clear-groups "$0" "$@"
+fi
+
+mkdir -p "$DATA_DIR" "$STORAGE_DIR"
+export SLABS_BIND="${SLABS_BIND:-0.0.0.0:${PORT:-3000}}"
+
+if [ -n "${LITESTREAM_BUCKET:-}" ]; then
+  litestream restore -if-db-not-exists -if-replica-exists -config /etc/litestream.yml "/data/myapp.db"
+  exec litestream replicate -config /etc/litestream.yml -exec "/usr/local/bin/myapp"
+fi
+
+exec /usr/local/bin/myapp
 ```
 
 ## Follow single-writer rollout rules for SQLite
@@ -153,10 +171,10 @@ Every new Slabs app ships two discovered PWA slabs and an SVG app icon:
 | File | Route | Purpose |
 | --- | --- | --- |
 | `slabs/pwa/manifest.rs` | `GET /manifest.webmanifest` | Serves the Web App Manifest (`application/manifest+json; charset=utf-8`) with `display: "standalone"`, theme colors, and the content-hashed `icon.svg` URL from `ctx.assets.url("icon.svg")`. |
-| `slabs/pwa/service_worker.rs` | `GET /service-worker.js` | Serves the service worker (`application/javascript; charset=utf-8`) with `Cache-Control: no-cache` and `Service-Worker-Allowed: /`. |
+| `slabs/pwa/service_worker.rs` | `GET /sw.js` | Serves the service worker (`application/javascript; charset=utf-8`) with `Cache-Control: no-cache` and `Service-Worker-Allowed: /`. |
 | `assets/icon.svg` | `/assets/<hash>/icon.svg` | Monochrome Rust Orange icon referenced by the manifest. Replacing the file busts browser caches through its content hash. |
 
-`html::document` wires `<link rel="manifest" href="/manifest.webmanifest">` in `<head>` and registers `/service-worker.js` on `window` `load`. The generated service worker enforces same-origin checks before caching responses or calling `clients.openWindow`, uses stale-while-revalidate for `/_slabs/vendor/`, uses cache-first for content-hashed `/assets/`, uses network-first with a `503` offline page for navigations, and wraps `event.data.json()` in `try/catch`.
+`html::document` wires `<link rel="manifest" href="/manifest.webmanifest">` in `<head>` and registers `/sw.js` on `window` `load`. The generated service worker enforces same-origin checks before caching responses or calling `clients.openWindow`, uses stale-while-revalidate for `/_slabs/vendor/`, uses cache-first for content-hashed `/assets/`, uses network-first with a `503` offline page for navigations, and wraps `event.data.json()` in `try/catch`.
 
 ## Seed databases idempotently with `slabs db seed`
 

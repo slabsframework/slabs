@@ -83,8 +83,8 @@ Validate and normalize inputs inside the slab before opening a database transact
 ```rust
 let mut v = Validate::new();
 let name = input.name.trim();
-v.required("name", name, "Name is required");
-v.max_len("name", name, 120, "Name must be 120 characters or fewer");
+v.required("name", name);
+v.max_len("name", name, 120);
 v.finish()?;
 ```
 

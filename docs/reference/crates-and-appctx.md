@@ -47,7 +47,7 @@ Every HTTP slab handler receives `State(ctx): State<AppCtx>`, and every backgrou
 | `ctx.realtime` | `slabs_realtime::Realtime` | In-process broadcast and presence hub (`sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, `track_presence`, `list_presence`). |
 | `ctx.webhooks` | `slabs_webhooks::Webhooks` | Outbound signed webhooks with DNS-level SSRF blocking and inbound verification (`register`, `dispatch_in_tx`, `deliver_http`, `mark_delivered`, `verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`). |
 | `ctx.assets` | `slabs_assets::Assets` | Content-hashed static assets (`url`, `get`, `stylesheet_urls`, `behavior_urls`). |
-| `ctx.rate_limit` | `slabs_http::RateLimiter` | Bounded fixed-window in-memory rate limiter (`check(key, max_requests, window_secs) -> SlabResult<u64>`). |
+| `ctx.rate_limit` | `slabs_http::RateLimiter` | Bounded fixed-window in-memory rate limiter (`check(key, max_requests, window_secs) -> SlabResult<u64>` and `check_pair(ip_key, ip_limit, account_key, account_limit, window_secs) -> SlabResult<()>`). |
 | `ctx.audit` | `slabs_db::AuditLog` | Transactional audit log backed by `slabs_audit_log` (`record_in_tx`, `list_for_target`, `list_recent`). |
 | `ctx.incidents` | `slabs_db::Incidents` | Active failures inbox backed by `slabs_incidents` (`open`, `resolved`, `reopened`) with deterministic fingerprinting, stale auto-close, and signed `slabs.incident.v1` webhooks. |
 
@@ -73,7 +73,7 @@ Import `use slabs::prelude::*;` at the top of slab and job files to bring these 
 | --- | --- | --- |
 | `slug::slugify` | `fn(&str) -> String` | Converts text into a lowercase, hyphen-separated ASCII slug. Collapses separator runs into one `-`, trims edge hyphens, and returns `"-"` if no ASCII alphanumeric characters remain. |
 | `position::between` | `fn(Option<f64>, Option<f64>) -> f64` | Computes an `f64` fractional sort score for O(1) single-row list reordering. |
-| `fingerprint` | `fn(&[&str]) -> String` | Computes a 64-character lowercase SHA-256 hex digest over NUL-separated string parts for content hashes, `If-Match` concurrency checks, and cache keys. |
+| `fingerprint` | `fn(&[&str]) -> String` | Computes a 64-character lowercase SHA-256 hex digest over 64-bit little-endian length-prefixed string parts for content hashes, `If-Match` concurrency checks, and cache keys. |
 | `html::render_markdown` | `fn(&str) -> Markup` | Renders untrusted CommonMark and GitHub-flavored Markdown with `pulldown-cmark`. Drops raw HTML blocks and inline tags, and rewrites unsafe URL schemes (`javascript:`, `vbscript:`, `data:`) to `"#"`. |
 | `json_script` | `fn<T: Serialize>(&str, &T) -> SlabResult<Markup>` | Embeds JSON inside `<script type="application/json" id="...">` with `<`, `>`, `&`, U+2028, and U+2029 escaped. |
 | `BlobMeta::into_safe_response` | `fn(&self, impl Into<Bytes>, bool) -> Response` | Serves buffered blob bytes with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and safe `Content-Disposition` (`attachment` for active types like SVG or HTML). |
