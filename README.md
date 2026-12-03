@@ -10,9 +10,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/crates/l/slabs-framework.svg" alt="License: MIT" /></a>
 </p>
 
-> One file per endpoint. Raw SQL, explicit transactions, server-rendered HTML, and compile-time discovery in Rust.
+## Welcome to Slabs
 
-## About Slabs
+> One file per endpoint. Raw SQL, explicit transactions, server-rendered HTML, and compile-time discovery in Rust.
 
 This repository holds the core crates and CLI for the Slabs web framework (`slabs-framework`, imported in Rust as `use slabs::prelude::*;`). Slabs pairs Axum, SQLx, and SQLite WAL with self-contained Transaction Scripts so parallel contributors and coding agents can merge changes without editing shared router or model files:
 
@@ -23,7 +23,7 @@ This repository holds the core crates and CLI for the Slabs web framework (`slab
 - [Background jobs, auto-discovered schedules, streaming blobs, SSE, and WebSockets](https://sogamoso.github.io/slabs-docs/database/transactions-and-jobs.html).
 - [Active incident tracking, per-route metrics, bundled agent skills, and offline version-matched docs](https://sogamoso.github.io/slabs-docs/operations/agent-skills.html).
 
-Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight engineering choices behind the framework.
+Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework.
 
 ## Getting started
 
@@ -37,7 +37,7 @@ slabs doctor
 slabs dev
 ```
 
-Follow [Build your first app](https://sogamoso.github.io/slabs-docs/getting-started/first-app.html) for a complete walkthrough.
+Follow [build your first app](https://sogamoso.github.io/slabs-docs/getting-started/first-app.html) for a complete walkthrough.
 
 ## Documentation and reference apps
 
