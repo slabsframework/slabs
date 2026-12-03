@@ -75,6 +75,53 @@ async fn handle(
 
 If any query fails before `tx.commit().await?`, SQLite rolls back both the `orders` insert and the `slabs_jobs` insert.
 
+## Guard shared edits with an Optimistic Offline Lock
+
+When two users open the same editable record (such as a card, document, or project setting) and submit updates from separate HTTP requests, a plain `UPDATE ... WHERE id = ?` silently overwrites the first save. Prevent lost updates with an opt-in SQL Optimistic Offline Lock.
+
+Add a `version` column to shared editable tables in your migration:
+
+```sql
+ALTER TABLE cards ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+```
+
+Include the client's `version` in the request payload, increment it atomically inside `WHERE id = ? AND version = ?`, and return `SlabError::conflict` (`409 Conflict`) when `rows_affected() == 0`:
+
+```rust
+let mut tx = ctx.db.begin().await?;
+
+let res = sqlx::query(
+    "UPDATE cards
+     SET title = ?, body = ?, updated_at = ?, version = version + 1
+     WHERE id = ? AND version = ?",
+)
+.bind(input.title.trim())
+.bind(&input.body)
+.bind(&now)
+.bind(&card_id)
+.bind(input.version)
+.execute(&mut *tx)
+.await?;
+
+if res.rows_affected() == 0 {
+    return Err(SlabError::conflict(
+        "Card was modified by another request. Reload and retry.",
+    ));
+}
+
+tx.commit().await?;
+```
+
+If you need to distinguish a deleted record (`404 Not Found`) from a stale version (`409 Conflict`), run a quick `SELECT 1 FROM cards WHERE id = ?` inside the same `rows_affected() == 0` branch before choosing between `SlabError::not_found` and `SlabError::conflict`.
+
+### When not to use an Optimistic Offline Lock
+
+Keep `version` checks opt-in and only on shared editable records. Skip them for:
+
+- **Append-only rows** such as chat messages, events, audit logs, and ledger entries that are inserted once and never edited in place.
+- **Hot counters** such as view counts, vote totals, or stock decrements, where an atomic `UPDATE ... SET count = count + 1 WHERE id = ?` avoids unnecessary conflict retries.
+- **CRDT real-time collaborative documents** where concurrent edits merge at the character or operation level instead of rejecting whole-row saves.
+
 ## Customize queue name, retries, or delay
 
 Use `enqueue_with_options_in_tx` when a job needs a named queue, a custom `max_attempts`, or a delay in seconds:

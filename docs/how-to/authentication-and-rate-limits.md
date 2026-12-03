@@ -19,7 +19,7 @@ When `cookie_secure` is `true` (the default in `staging` and `production`), Slab
 
 ## Hash and verify passwords asynchronously with Argon2id
 
-Your application owns its `users` table in `migrations/`. In `v0.3.0`, `ctx.auth.hash_password`, `ctx.auth.verify_password`, and `ctx.auth.verify_password_constant_time` are `async` functions. They offload Argon2id onto `tokio::task::spawn_blocking` with a concurrency semaphore and a 1024-byte password cap so slow hashes never block the async runtime.
+Your application owns its `users` table in `migrations/`. `ctx.auth.hash_password`, `ctx.auth.verify_password`, and `ctx.auth.verify_password_constant_time` are `async` functions. They offload Argon2id onto `tokio::task::spawn_blocking` with a concurrency semaphore and a 1024-byte password cap so slow hashes never block the async runtime.
 
 Create a user and session cookie atomically inside one transaction:
 
@@ -141,7 +141,7 @@ async fn handle(
 
 ## Rely on built-in CSRF, CORS, safe redirects, and safe blob responses
 
-Slabs `v0.3.0` ships defense-in-depth protections enabled by default in `slabs-http`, `slabs-html`, and `slabs-storage`:
+Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `slabs-html`, and `slabs-storage`:
 
 - Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. Requests authenticated with `Authorization: Bearer` and inbound webhook paths (`/webhooks*`, `/api/webhooks*`) are exempt.
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.

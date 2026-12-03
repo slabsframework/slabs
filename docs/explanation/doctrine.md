@@ -50,6 +50,16 @@ Slabs keeps database access direct:
 - Full-text search uses SQLite FTS5 sanitized through `slabs::db::fts5_query`.
 - Applications that outgrow single-node SQLite move to PostgreSQL through `slabs_db::PgDb` and the same `slabs db migrate` and `slabs db dump-schema` workflow.
 
+### Opt-in Optimistic Offline Lock for shared records
+
+When multiple users edit the same record concurrently across separate HTTP requests, Slabs uses an explicit, opt-in SQL Optimistic Offline Lock rather than ORM magic or hidden row-version hooks:
+
+- Add `version INTEGER NOT NULL DEFAULT 1` to shared editable tables in your migration.
+- Update with `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?`.
+- Check `rows_affected() == 0` and return `Err(SlabError::conflict("..."))` (`409 Conflict`) so the caller reloads the latest version instead of silently overwriting another user's edit.
+
+Keep this convention opt-in. Do not put version locks on append-only rows (messages, events, audit logs), hot counters (use atomic `SET count = count + 1`), or CRDT real-time collaborative documents where concurrent edits merge at the operation level.
+
 ## 4. Explicit code beats hidden callbacks and replay magic
 
 Hidden model callbacks (`before_save`, `after_commit`) trigger side effects far from the code that ran the write. Implicit durable-workflow replay engines go further. They demand deterministic replay across code versions, break in-flight executions when someone reorders a branch or updates a crate, trap ordinary clock or HTTP calls inside wrapper APIs, and bury live business state inside opaque event logs.
@@ -67,7 +77,7 @@ Security and correctness belong in automated checks, not in tribal memory.
 
 - Every crate and generated app sets `unsafe_code = "forbid"`. Core crates enforce `missing_docs`, `missing_debug_implementations`, `unreachable_pub`, `rust_2018_idioms`, and `clippy::pedantic`. Maud compiles HTML templates at build time and escapes interpolated strings automatically.
 - `AppEnv` (`Development`, `Test`, `Staging`, `Production`, set via `SLABS_ENV`) blocks unsafe settings before the server binds a socket. In `staging` and `production`, `SLABS_SECRET_KEY` must be at least 32 random bytes and cannot match the development placeholder. Cross-origin CORS (`SLABS_CORS_ORIGINS`) and proxy header trust (`SLABS_TRUST_PROXY`) stay off unless explicitly configured.
-- `slabs check` runs six steps in one command. It checks formatting across `src/`, `slabs/`, and `jobs/`, runs the `[security]` static scanner (flagging interpolated SQL in `sqlx::query*`, unannotated `PreEscaped(`, `unsafe` blocks or missing `unsafe_code = "forbid"`, hardcoded secrets, `.unwrap()` or `.expect(` in `slabs/` and `jobs/`, and slabs without co-located tests), runs Clippy with `-D warnings`, builds Rustdoc with `-D warnings`, runs doctests, and runs parallel tests.
+- `slabs check` runs six steps in one command. It checks formatting across `src/`, `slabs/`, and `jobs/`, runs the `[security]` static scanner (flagging interpolated SQL in `sqlx::query*`, unannotated `PreEscaped(`, `unsafe` blocks or missing `unsafe_code = "forbid"`, hardcoded secrets, `.unwrap()` or `.expect(` in `slabs/` and `jobs/`, and slabs without co-located tests), runs Clippy with `-D warnings`, builds Rustdoc with `-D warnings`, runs doctests, and runs parallel tests. Use `--changed` or `--slab <feature>/<action>` for targeted sub-second loops, `--explain` or `--strict-explain` to catch unintended SQLite full-table `SCAN`s, `slabs manifest --diff` to flag removed routes and `[SECURITY]` auth guard downgrades in PRs, and `slabs dev --ephemeral` for collision-free parallel verification.
 - `slabs doctor` checks the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, and the security scan summary before you deploy.
 
 ## 6. Every slab tests itself in isolation
@@ -96,7 +106,7 @@ Slabs renders HTML on the server and ships zero Node.js or npm tooling:
 A Slabs application compiles to one native binary. Static assets are content-hashed under `/assets/{hash}/{*path}`, and SQL migrations compile into the binary through `sqlx::migrate!("./migrations")`.
 
 - `slabs new app` generates a multi-stage `cargo-chef` `Dockerfile` (`cargo build --release --locked`), a `.dockerignore`, a non-root `slabs` user (UID `10001`), read-only `/app/assets`, `docker-entrypoint.sh`, and pinned Litestream `v0.3.13` continuous SQLite WAL replication to S3-compatible storage.
-- `GET /health/live` confirms the process is alive, `GET /health/ready` verifies database connectivity and returns `503` while draining, `GET /_slabs/metrics` exposes operational counters behind `SLABS_METRICS_TOKEN`, `SLABS_LOG_FORMAT=json` emits structured logs, and `SIGINT` and `SIGTERM` drain active HTTP requests and background workers cleanly.
-- `slabs deploy init --target kamal|fly|vps` writes ready-to-edit configs for Kamal 2, Fly.io, and bare Linux VPS hosts running Caddy and hardened `systemd` units.
+- `GET /health/live` confirms the process is alive, `GET /health/ready` verifies database connectivity and returns `503` while draining, `GET /_slabs/metrics` exposes operational counters behind `SLABS_METRICS_TOKEN`, `SLABS_LOG_FORMAT=json` emits structured logs, and `SIGINT` and `SIGTERM` drain active HTTP requests, stop background workers, and run `PRAGMA wal_checkpoint(TRUNCATE)` on SQLite cleanly.
+- `slabs deploy init --target kamal|fly|vps --db sqlite|postgres` writes ready-to-edit configs for Kamal 2, Fly.io, and bare Linux VPS hosts running Caddy and hardened `systemd` units.
 - PostgreSQL supports multi-replica rolling deploys. Single-volume SQLite runs one writer at a time (`boot.limit = 1` with `kamal-proxy` buffering on Kamal 2, or `strategy = "immediate"` on Fly.io) with a 20-second `SIGTERM` drain.
 - Pair expand-and-contract migrations with immutable git-SHA image tags so rolling back takes one command (`kamal rollback <sha>`, `fly releases rollback`, or flipping a `systemd` symlink) and finishes in seconds.

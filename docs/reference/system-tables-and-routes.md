@@ -1,10 +1,10 @@
 # System tables, built-in routes, middleware, and error codes
 
-This reference lists the eleven framework-owned database tables, the built-in routes mounted by `build_router`, the Tower middleware stack order, and the HTTP responses produced by `SlabError`.
+This reference lists the twelve framework-owned database tables, the built-in routes mounted by `build_router`, the Tower middleware stack order, and the HTTP responses produced by `SlabError`.
 
 ## System database tables
 
-`Db::init_system_tables()`, `Db::migrate()`, and `Db::migrate_dir()` create these eleven tables idempotently. `PgDb` creates PostgreSQL equivalents using `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN`. Applications define their own `users` table in `migrations/`.
+`Db::init_system_tables()`, `Db::migrate()`, and `Db::migrate_dir()` create these twelve tables idempotently. `PgDb` creates PostgreSQL equivalents using `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN`. Applications define their own `users` table in `migrations/`.
 
 | Table | Primary key and key columns | Indexes | Owned by |
 | --- | --- | --- | --- |
@@ -19,6 +19,7 @@ This reference lists the eleven framework-owned database tables, the built-in ro
 | `slabs_webhook_deliveries` | `id`, `webhook_id` (FK `ON DELETE CASCADE`), `action`, `payload_json`, `signature`, `status`, `response_status`, `last_error`, `created_at`, `delivered_at` | `(webhook_id, created_at DESC)` | `slabs-webhooks` |
 | `slabs_idempotency_keys` | `(scope, key)` (composite PRIMARY KEY), `response_json`, `created_at` | Primary key | `slabs-db` / `slabs-webhooks` |
 | `slabs_audit_log` | `id` (`aud_...`), `actor_id`, `action`, `target_type`, `target_id`, `metadata_json`, `created_at` | `(target_type, target_id, created_at DESC)` | `slabs-db` |
+| `slabs_incidents` | `id` (`inc_...`), `fingerprint` (UNIQUE), `kind`, `status` (`open`, `reopened`, `resolved`), `source_file`, `route_pattern`, `title`, `detail`, `context_json`, `repro_hint`, `recent_occurrences_json`, `occurrences`, `git_sha`, `resolved_in_sha`, `first_seen_at`, `last_seen_at`, `resolved_at` | `(status, last_seen_at DESC)` | `slabs-db` / `slabs-http` |
 
 ## Built-in routes
 
@@ -29,7 +30,11 @@ This reference lists the eleven framework-owned database tables, the built-in ro
 | `GET` | `/health` and `/_slabs/health` | Always | Runs `SELECT 1` via `ctx.db.ping()` and returns `{"status": "ok", "app": "<app_name>"}`. |
 | `GET` | `/health/live` | Always | Liveness probe returning `200 OK` JSON `{"status": "ok"}`. |
 | `GET` | `/health/ready` | Always | Readiness probe returning `503 Service Unavailable` when draining after `SIGTERM` or when `SELECT 1` fails, otherwise `200 OK`. |
-| `GET` | `/_slabs/metrics` | Always (token-gated in staging/prod) | Returns Prometheus text (or JSON when `Accept: application/json`) covering HTTP counts, average latency, job queue stats, and active realtime topics. In `staging` and `production`, returns `404` unless `SLABS_METRICS_TOKEN` is set, and requires `Authorization: Bearer <token>` verified in constant time. |
+| `GET` | `/_slabs/metrics` | Always (token-gated in staging/prod) | Returns Prometheus text (or JSON when `Accept: application/json`) covering per-route `p50`/`p95`/`p99` latency histograms mapped to `source_file`, HTTP counts, job queue stats, active incident count, and active realtime topics. In `staging` and `production`, returns `404` unless `SLABS_METRICS_TOKEN` is set, and requires `Authorization: Bearer <token>` verified in constant time. |
+| `GET` | `/_slabs/incidents` | Always (token-gated in staging/prod) | Lists incidents filtered by `status=active\|open\|reopened\|resolved\|all` (default `active`) and `limit`, ordered by `last_seen_at DESC`. Protected by `SLABS_METRICS_TOKEN`. |
+| `GET` | `/_slabs/incidents/{id}` | Always (token-gated in staging/prod) | Returns one incident record with `source_file`, `context_json`, `recent_occurrences_json`, attachment blob IDs, and a ready-to-paste `repro_test` Rust skeleton. Protected by `SLABS_METRICS_TOKEN`. |
+| `GET` | `/_slabs/incidents/{id}/attachments/{blob_id}` | Always (token-gated in staging/prod) | Streams a scoped attachment blob belonging to the incident using safe download headers. Protected by `SLABS_METRICS_TOKEN`. |
+| `POST` | `/_slabs/incidents/{id}/resolve` | Always (token-gated in staging/prod) | Transitions an incident to `resolved` with an optional `{"resolved_in_sha": "<sha>"}` body and dispatches an `incident.resolved` webhook when configured. Protected by `SLABS_METRICS_TOKEN`. |
 | `GET` | `/_slabs/manifest` | `development` and `test` only | Returns the JSON `AppManifest` containing `app_name`, registered `routes` (`RouteMeta`), and registered `jobs` (`JobMeta`). |
 | `GET` | `/_slabs/openapi.json` | `development` and `test` only | Returns the OpenAPI 3.1.0 JSON document produced by `AppManifest::to_openapi_3_1()`. |
 | `GET` | `/_slabs/mail` | `development` and `test` only | Returns up to 50 recent messages from `slabs_mail_outbox` as `{"emails": [...]}`. |
@@ -44,7 +49,7 @@ This reference lists the eleven framework-owned database tables, the built-in ro
 2. `SetRequestIdLayer` generates a time-sortable ULID `X-Request-Id` (`req_<ulid>`) when absent.
 3. `TraceLayer::new_for_http()` emits HTTP request and response tracing spans.
 4. `PropagateRequestIdLayer` copies `X-Request-Id` onto the HTTP response.
-5. `metrics_middleware` records total request count, 5xx count, and latency milliseconds for `/_slabs/metrics`.
+5. `metrics_middleware` records per-route request counts, 5xx counts, latency histograms, `slab_file`-tagged `tracing` logs, and `http_5xx`, `panic`, and `slow_request` incidents in `slabs_incidents`.
 6. Optional `CorsLayer` mounts only when `SLABS_CORS_ORIGINS` is non-empty. It restricts cross-origin access to that allowlist with `allow_credentials(true)`.
 7. Optional `Strict-Transport-Security: max-age=31536000; includeSubDomains` mounts when `cookie_secure` is `true`.
 8. `Permissions-Policy: camera=(), microphone=(), geolocation=()` is set if absent.

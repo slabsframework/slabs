@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.3.0`.
+This reference documents every `slabs` CLI subcommand, flag, and runtime environment variable read by Slabs `v0.5.0`.
 
 ## CLI global options
 
@@ -20,28 +20,35 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 
 | Command | Flags | Action |
 | --- | --- | --- |
-| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`slabs-framework = "0.3"`, `slabs-build = "0.3"`, `#[cfg(test)]` `test_app()`, starter and PWA slabs, `cargo-chef` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.claude/skills/`, `CLAUDE.md`, and least-privilege CI). |
+| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`slabs-framework = "0.5"`, `slabs-build = "0.5"`, `#[cfg(test)]` `test_app()`, starter and PWA slabs, `cargo-chef` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.claude/skills/`, `CLAUDE.md`, and least-privilege CI). |
 | `slabs new slab <feature> <name>` | `--method <verb>` (default `post`), `--path <route>` (default `/api/<feature>/<name>`) | Validate identifiers and route syntax, then create `slabs/<feature>/<name>.rs` with a starter guard and co-located test without editing any existing file. |
+| `slabs new bug-report` | None | Scaffold `slabs/support/report_bug.rs` with a zero-JS HTML/HTMX multipart form (up to 3 image, video, or file attachments stored via `ctx.storage.put_scoped("bug_report", ...)`), server-side `user_id`, sanitized `Referer` path, `User-Agent`, `ctx.incidents` recording, and co-located tests. |
 | `slabs new job <name>` | None | Create `jobs/<name>.rs` without editing any existing file. |
 | `slabs fmt` | `--check` | Run `cargo fmt` on the crate and `rustfmt --edition 2021` on every `.rs` file in `slabs/` and `jobs/`. With `--check`, exits non-zero if any file needs formatting. |
-| `slabs check` | `--workspace`, `--no-docs` | Run the 6-step CI suite (formatting, `[security]` static analyzer across `cargo metadata` workspace members, `cargo clippy --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, `cargo test --doc`, and `cargo nextest run` or `cargo test`). |
+| `slabs check` | `--workspace`, `--no-docs`, `--changed`, `--base <ref>`, `--slab <feature>/<action>`, `--explain`, `--strict-explain` | Run the 6-step CI suite (formatting, `[security]` static analyzer, Clippy `-D warnings`, Rustdoc `-D warnings`, doctests, and `cargo nextest` or `cargo test`). `--changed [--base <ref>]` and `--slab <feature>/<action>` run targeted formatting, security scanning, and `cargo-nextest` on only the selected slab(s). `--explain` and `--strict-explain` run SQLite `EXPLAIN QUERY PLAN` over static `SELECT`/`WITH` queries in `slabs/` and `jobs/` and flag unintended full-table `SCAN`s (`// slabs:allow-scan: <reason>` opts out). |
+| `slabs manifest` | `--json`, `--write <path>`, `--diff <snapshot_or_git_ref>` | Emit a deterministic route, auth guard, SQL table, job, and test contract summary for `--app-dir`. `--write <path>` saves a snapshot file. `--diff <snapshot_or_git_ref>` compares against a snapshot or git ref and flags removed routes and `[SECURITY]` auth guard downgrades. |
 | `slabs doctor` | None | Check the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV` and `SLABS_SECRET_KEY` rules, and the `[security]` static scan summary. |
-| `slabs deploy init` | `--target <kamal\|fly\|vps>` | Generate zero-downtime deployment templates (`config/deploy.yml` for Kamal 2, `fly.toml` for Fly.io, or `deploy/Caddyfile` plus a hardened `systemd` unit for a bare Linux VPS). |
+| `slabs deploy init` | `--target <kamal\|fly\|vps>`, `--db <sqlite\|postgres>` (default `sqlite`) | Generate deployment templates (`config/deploy.yml` for Kamal 2, `fly.toml` for Fly.io, or `deploy/Caddyfile` plus a hardened `systemd` unit for a bare Linux VPS) tuned for single-writer SQLite (`boot.limit: 1` with `kamal-proxy` buffering, or Fly `immediate`) or multi-replica PostgreSQL (`rolling`). |
 | `slabs list` | None | Print all compile-time discovered slabs and background jobs in `--app-dir`. |
 | `slabs css` | `--watch` | Compile `assets/input.css` to `assets/styles/app.css` with the standalone `tailwindcss` v4 binary (minified one-shot by default, or continuous with `--watch`). |
-| `slabs dev` | `--package <name>` / `-p`, `--bind <addr>` | Compile Tailwind CSS, run `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent). |
-| `slabs db migrate` | `--database-url <url>` (env: `DATABASE_URL`) | Create all 11 system tables and apply SQL migrations from `<app_dir>/migrations` to SQLite or PostgreSQL. |
+| `slabs dev` | `--package <name>` / `-p`, `--bind <addr>`, `--ephemeral` | Compile Tailwind CSS, run `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent). With `--ephemeral`, boots a throwaway SQLite database seeded from `seeds.sql` on `127.0.0.1:0`, prints `SLABS_EPHEMERAL_URL`, and cleans up temporary files on exit. |
+| `slabs db migrate` | `--database-url <url>` (env: `DATABASE_URL`) | Create all 12 system tables and apply SQL migrations from `<app_dir>/migrations` to SQLite or PostgreSQL. |
 | `slabs db seed` | `--database-url <url>` (env: `DATABASE_URL`), `--file <path>` (optional) | Run an idempotent SQL seed file (defaults to `<app_dir>/seeds.sql`) against SQLite or PostgreSQL. |
 | `slabs db dump-schema` | `--database-url <url>` (env: `DATABASE_URL`) | Write the live database schema snapshot to `<app_dir>/schema.sql` for SQLite or PostgreSQL. |
 | `slabs db prepare` | `--database-url <url>` (optional, env: `DATABASE_URL`), `--package <name>` / `-p` | Generate offline `.sqlx/` metadata for compile-time `sqlx::query!` checks. Defaults to a temporary SQLite database migrated from `<app_dir>/migrations`. |
-| `slabs incidents list` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--status <open\|in_progress\|resolved\|ignored\|all>`, `--limit <n>`, `--json` | List incidents from `GET /_slabs/incidents`, ordered by `last_seen_at DESC`. |
-| `slabs incidents show <id>` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Fetch one incident from `GET /_slabs/incidents/{id}`, including `source_file`, `repro_hint`, `recent_occurrences_json`, and external tracker link fields. |
-| `slabs incidents claim <id>` | `--assignee <name>`, `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Atomically claim an `open` incident via `POST /_slabs/incidents/{id}/claim`, transitioning it to `in_progress` and returning `409 Conflict` if another agent already claimed it. |
-| `slabs incidents link <id>` | `--key <key>`, `--issue-url <url>`, `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Store `external_issue_key` and `external_issue_url` on the incident via `POST /_slabs/incidents/{id}/link` so Linear, Jira, and GitHub Issues keep one ticket per fingerprint across re-opens. |
-| `slabs incidents ignore <id>` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Mark an incident `ignored` via `POST /_slabs/incidents/{id}/ignore` so future matching fingerprints stay silenced. |
+| `slabs incidents list` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--status <active\|open\|reopened\|resolved\|all>` (default `active`), `--limit <n>`, `--json` | List incidents from `GET /_slabs/incidents`, ordered by `last_seen_at DESC`. |
+| `slabs incidents show <id>` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Fetch one incident from `GET /_slabs/incidents/{id}`, including `source_file`, `repro_hint`, `recent_occurrences_json`, attachment IDs, and a ready-to-paste `repro_test` Rust skeleton. |
 | `slabs incidents resolve <id>` | `--sha <git_sha>`, `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Mark an incident `resolved` via `POST /_slabs/incidents/{id}/resolve` with an optional deployed commit SHA. |
-| `slabs incidents perf` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Print per-route `p50`/`p95`/`p99` latency percentiles, job queue stats, and open incident count from `GET /_slabs/metrics`. |
-| `slabs mcp` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Start a zero-dependency stdio MCP server exposing `list_incidents`, `get_incident`, `claim_incident`, `resolve_incident`, and `list_slow_routes` for Claude Code, Cursor, Codex, and T3 Code. |
+| `slabs incidents perf` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Print per-route `p50`/`p95`/`p99` latency percentiles, job queue stats, and active incident count from `GET /_slabs/metrics`. |
+
+## Harness engineering CLI contracts
+
+The four zero-dependency Harness Engineering tools added in `v0.5.0` operate directly on the local repository without external services:
+
+- `slabs check --changed [--base <ref>]` and `slabs check --slab <feature>/<action>` limit formatting, `[security]` scanning, and `cargo-nextest` execution to modified or named slab files.
+- `slabs check --explain` (warning mode) and `slabs check --strict-explain` (non-zero exit on violation) boot an in-memory SQLite database from `migrations/` or `schema.sql`, run `EXPLAIN QUERY PLAN` on static `SELECT` and `WITH` queries extracted from `slabs/` and `jobs/`, and flag unintended full-table `SCAN`s. Add `// slabs:allow-scan: <reason>` immediately above an intentional scan to suppress the finding.
+- `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]` extracts a deterministic route, auth guard, table, job, and test manifest. `--diff` flags removed routes and marks auth guard downgrades with `[SECURITY]`.
+- `slabs dev --ephemeral` binds `127.0.0.1:0` against a throwaway SQLite database seeded from `seeds.sql`, prints `SLABS_EPHEMERAL_URL=http://127.0.0.1:<port>` to stdout, and removes temporary files on exit.
 
 ## Runtime environment variables
 
@@ -61,7 +68,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `SLABS_CSRF_ENFORCE` | `true` | Enables Fetch Metadata (`Sec-Fetch-Site`) and `Origin` CSRF checks on cookie-authenticated mutations. |
 | `SLABS_CORS_ORIGINS` | Unset (no CORS headers) | Comma-separated allowlist of browser origins permitted for cross-origin requests and WebSockets. |
 | `SLABS_TRUST_PROXY` | `false` | Allows `client_ip` to read `CF-Connecting-IP`, `Fly-Client-IP`, and the rightmost valid IP in `X-Forwarded-For`. Enable only behind a trusted reverse proxy. |
-| `SLABS_METRICS_TOKEN` | Unset | Bearer token protecting `GET /_slabs/metrics` and `/_slabs/incidents*`, and read by `slabs incidents` and `slabs mcp`. In `staging` and `production`, `/_slabs/metrics` returns `404` when unset. |
+| `SLABS_METRICS_TOKEN` | Unset | Bearer token protecting `GET /_slabs/metrics` and the four `/_slabs/incidents*` endpoints, and read by `slabs incidents`. In `staging` and `production`, these endpoints return `404` when unset. |
 | `SLABS_MAX_BODY_BYTES` | `4194304` (4 MiB) | Maximum HTTP request body size enforced by `RequestBodyLimitLayer`. |
 | `SLABS_MAX_BLOB_BYTES` | `10485760` (10 MiB) | Maximum blob upload size accepted by `slabs-storage`. |
 | `SLABS_WEBHOOKS_LIVE` | `false` | Sends live HTTP requests for outbound webhooks when `"1"` or `"true"`. When `false`, marks deliveries `200` in the outbox without network I/O. |
@@ -69,18 +76,17 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `RUST_LOG` | `info,tower_http=info,sqlx=warn` | Tracing filter read by `slabs::init_tracing()`. |
 | `SLABS_LOG_FORMAT` | Plain text | Set to `json` (case-insensitive) to emit newline-delimited JSON logs. |
 
-### Incidents, bug reporter, and MCP
+### Incidents and performance
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SLABS_URL` | `http://127.0.0.1:3000` | Base URL read by `slabs incidents` subcommands and `slabs mcp`. |
+| `SLABS_URL` | `http://127.0.0.1:3000` | Base URL read by `slabs incidents` subcommands. |
 | `SLABS_GIT_SHA` | Unset | Deployment commit SHA attached to recorded incidents and each `recent_occurrences_json` ring-buffer entry (`seen_at`, `git_sha`, `request_id`, `latency_ms`). |
 | `SLABS_SLOW_REQUEST_MS` | `500` | HTTP latency threshold in milliseconds for recording `slow_request` incidents. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Background job latency threshold in milliseconds for recording `slow_job` incidents. |
-| `SLABS_INCIDENT_WEBHOOK_URL` | Unset | Outbound webhook URL notified on `incident.opened`, `incident.reopened`, `incident.assigned`, and `incident.resolved` (`slabs.incident.v1`). |
+| `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days. Set to `0` to disable stale auto-close. |
+| `SLABS_INCIDENT_WEBHOOK_URL` | Unset | Outbound webhook URL notified on `incident.opened`, `incident.reopened`, and `incident.resolved` (`slabs.incident.v1`). |
 | `SLABS_INCIDENT_WEBHOOK_SECRET` | Unset | HMAC-SHA256 signing secret used to emit `X-Slabs-Signature: sha256=<hex>` on incident webhooks. |
-| `SLABS_BUG_REPORTER` | `true` in `development`/`staging`; `false` in `production`/`test` | Enables `POST /_slabs/bug-reports` and sets `ctx.config.bug_reporter_enabled`. |
-| `SLABS_BUG_REPORTER_ANONYMOUS` | `false` | Allows unauthenticated submissions to `POST /_slabs/bug-reports` when `"1"` or `"true"`. |
 
 ### Mail transport (`slabs-mail::MailTransport::from_env`)
 

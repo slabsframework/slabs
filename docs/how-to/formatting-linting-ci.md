@@ -4,7 +4,7 @@ Run formatting, static security scanning, Clippy, Rustdoc, and parallel tests lo
 
 ## Run the 6-step `slabs check` gate
 
-In `v0.3.0`, `slabs check` runs the complete verification pipeline in one command:
+In `v0.5.0`, `slabs check` runs the complete verification pipeline in one command:
 
 ```bash
 slabs check
@@ -31,6 +31,73 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 - Hardcoded secrets or default keys in source files.
 - `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` (outside `#[cfg(test)]`).
 - Slab files under `slabs/` that have no co-located `#[cfg(test)]` module.
+
+## Run targeted checks on changed or single slabs
+
+During active development, you do not need to wait for the full workspace suite after every edit. Target only the slabs you touched with `--changed` or `--slab`:
+
+```bash
+# Check only slabs modified since HEAD (or against a specific git ref)
+slabs check --changed
+slabs check --changed --base origin/main
+
+# Check a single slab by <feature>/<action>
+slabs check --slab rooms/create_room
+```
+
+Targeted mode runs formatting, the `[security]` static scanner, and `cargo-nextest` (or `cargo test`) scoped exclusively to the selected slab(s). That gives humans and parallel AI agents a sub-second feedback loop while iterating. Run the full `slabs check` gate before merging.
+
+## Catch full-table scans with `slabs check --explain`
+
+Missing indexes hide inside passing unit tests because test tables hold only a few rows. Audit every static query plan before merge with `--explain` or `--strict-explain`:
+
+```bash
+# Warn on unintended full-table SCANs
+slabs check --explain
+
+# Fail CI if any unannotated full-table SCAN is found
+slabs check --strict-explain
+```
+
+`slabs check --explain` boots an in-memory SQLite database from `migrations/` (or `schema.sql`), extracts static `SELECT` and `WITH` queries from `slabs/` and `jobs/`, runs `EXPLAIN QUERY PLAN` on each query, and reports any unintended full-table `SCAN`.
+
+When a full-table scan is deliberate (such as reading a ten-row settings table or running a bounded admin export), document the reason directly above the query with an inline opt-out comment:
+
+```rust
+// slabs:allow-scan: lookup table holds fewer than 20 static plan tiers
+let tiers: Vec<PlanRow> = sqlx::query_as("SELECT id, name FROM plan_tiers ORDER BY sort_order")
+    .fetch_all(ctx.db.reader())
+    .await?;
+```
+
+## Audit PR route and auth contracts with `slabs manifest`
+
+Generate a deterministic summary of every discovered route, HTTP method, authentication guard, referenced SQL table, background job, and co-located test without compiling or booting the server:
+
+```bash
+# Print a human-readable contract summary
+slabs manifest
+
+# Emit JSON or write a checked-in snapshot
+slabs manifest --json
+slabs manifest --write slabs-manifest.json
+
+# Diff the current app contract against a saved snapshot or git ref
+slabs manifest --diff slabs-manifest.json
+slabs manifest --diff origin/main
+```
+
+In pull requests and CI, `slabs manifest --diff <snapshot_or_git_ref>` flags removed routes and marks authentication guard downgrades (for example changing `require_admin` to `require_session`, or dropping a guard altogether) with `[SECURITY]` so reviewers catch breaking API changes and auth regressions before merge.
+
+## Verify full-stack flows in parallel with `slabs dev --ephemeral`
+
+When multiple AI agents or browser scripts test the same repo at once, sharing port `3000` and one local `.db` file causes collisions. Boot an isolated throwaway instance instead:
+
+```bash
+slabs dev --ephemeral
+```
+
+`slabs dev --ephemeral` creates a temporary SQLite database, applies migrations, seeds it from `seeds.sql`, binds an ephemeral loopback port (`127.0.0.1:0`), prints `SLABS_EPHEMERAL_URL=http://127.0.0.1:<port>` once ready, and deletes the temporary database and storage directory on exit. Agents can run parallel browser checks or `curl` smoke tests against their own `SLABS_EPHEMERAL_URL` without touching the shared development database.
 
 ## Run `slabs doctor` for environment checks
 

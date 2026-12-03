@@ -1,7 +1,7 @@
 <div class="slabs-hero">
   <img src="assets/slabs-logo.svg" alt="Slabs" height="54" class="slabs-hero-wordmark" />
   <div class="slabs-badges">
-    <span class="slabs-badge slabs-badge-accent">v0.3.0</span>
+    <span class="slabs-badge slabs-badge-accent">v0.5.0</span>
     <span class="slabs-badge slabs-badge-blue">slabs-framework</span>
     <span class="slabs-badge">MIT License</span>
     <span class="slabs-badge">Rust 1.85+</span>
@@ -28,7 +28,7 @@ slabs doctor
 slabs dev
 ```
 
-`slabs new app` creates a working project with `slabs-framework` `0.3`, compile-time slab discovery, Tailwind CSS v4, a `cargo-chef` and Litestream `Dockerfile`, bundled `.claude/skills/`, and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
+`slabs new app` creates a working project with `slabs-framework` `0.5`, compile-time slab discovery, Tailwind CSS v4, a `cargo-chef` and Litestream `Dockerfile`, bundled `.claude/skills/`, and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
 
 ## Follow a tutorial
 
@@ -55,7 +55,7 @@ Jump straight to a task when you know what you need to build, lock down, or depl
   <a class="slabs-card" href="how-to/atomic-transactions-and-jobs.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Atomic transactions and background jobs</div>
-    <div class="slabs-card-desc">Commit domain writes, queued jobs, audit entries, and signed webhooks together inside BEGIN IMMEDIATE.</div>
+    <div class="slabs-card-desc">Commit domain writes, queued jobs, audit entries, and signed webhooks together inside BEGIN IMMEDIATE, and guard shared edits with Optimistic Offline Lock.</div>
   </a>
   <a class="slabs-card" href="how-to/authentication-and-rate-limits.html">
     <div class="slabs-card-kicker">How-to</div>
@@ -70,12 +70,12 @@ Jump straight to a task when you know what you need to build, lock down, or depl
   <a class="slabs-card" href="how-to/pwa-and-production-deploy.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Deploy to production and roll back fast</div>
-    <div class="slabs-card-desc">Configure SLABS_ENV, run slabs doctor, generate Kamal, Fly.io, or VPS configs, replicate SQLite with Litestream, and monitor /health/ready.</div>
+    <div class="slabs-card-desc">Configure SLABS_ENV, run slabs doctor, generate Kamal, Fly.io, or VPS configs for SQLite or PostgreSQL, replicate with Litestream, and monitor /health/ready.</div>
   </a>
   <a class="slabs-card" href="how-to/formatting-linting-ci.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Format, scan, lint, and test in CI</div>
-    <div class="slabs-card-desc">Run the 6-step slabs check suite with static security scanning, Clippy, Rustdoc, and parallel cargo-nextest runs.</div>
+    <div class="slabs-card-desc">Run slabs check --changed and --explain query-plan audits, diff PR route and auth contracts with slabs manifest --diff, and verify flows in slabs dev --ephemeral.</div>
   </a>
   <a class="slabs-card" href="how-to/agent-skills.html">
     <div class="slabs-card-kicker">How-to</div>
@@ -85,7 +85,7 @@ Jump straight to a task when you know what you need to build, lock down, or depl
   <a class="slabs-card" href="how-to/incidents-and-performance.html">
     <div class="slabs-card-kicker">How-to</div>
     <div class="slabs-card-title">Track incidents, bug reports, and performance</div>
-    <div class="slabs-card-desc">Collect errors, slow routes, and user bug reports in slabs_incidents, inspect /_slabs/metrics, and fix issues with the CLI and webhooks.</div>
+    <div class="slabs-card-desc">Capture crashes, slow routes, and user bug reports in slabs_incidents, inspect /_slabs/metrics, and fix issues with the CLI and signed webhooks.</div>
   </a>
 </div>
 
@@ -124,7 +124,7 @@ Understand why Slabs rejects MVC layers, hidden callbacks, and Node build chains
   <a class="slabs-card" href="reference/crates-and-appctx.html">
     <div class="slabs-card-kicker slabs-card-kicker-blue">Reference</div>
     <div class="slabs-card-title">Crates, AppCtx, CLI, and system tables</div>
-    <div class="slabs-card-desc">Exact signatures for all 16 crates, CLI subcommands, environment variables, built-in routes, middleware, and error codes.</div>
+    <div class="slabs-card-desc">Exact signatures for all 16 crates, Harness Engineering CLI tools (--changed, --explain, manifest --diff, dev --ephemeral), environment variables, built-in routes, and error codes.</div>
   </a>
 </div>
 

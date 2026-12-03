@@ -1,27 +1,37 @@
 # Track incidents, bug reports, and performance
 
-Slabs captures runtime errors, slow routes, slow jobs, and user bug reports into one SQLite or PostgreSQL table (`slabs_incidents`) with zero external services. Every record points to a single file (`slabs/<feature>/<action>.rs` or `jobs/<name>.rs`) so humans and coding agents can inspect and fix the owning Transaction Script directly.
+Slabs captures runtime crashes, dead-letter jobs, slow routes, slow jobs, and user bug reports into one SQLite or PostgreSQL table (`slabs_incidents`) with zero external services. Every record maps 1-to-1 to a single `source_file` (`slabs/<feature>/<action>.rs` or `jobs/<name>.rs`), and every matching `tracing` log event includes a structured `slab_file` field so humans and coding agents jump straight to the owning Transaction Script.
 
-## One unified incident inbox (`slabs_incidents` / `slabs.incident.v1`)
+## Active failures inbox (`slabs_incidents` / `slabs.incident.v1`)
 
 Every runtime signal writes to `slabs_incidents` using the `slabs.incident.v1` schema:
 
 | Category | `kind` values | Trigger |
 | --- | --- | --- |
-| Runtime crashes | `http_5xx`, `panic`, `job_dead`, `client_error` | Unhandled 5xx response, caught handler panic, dead-lettered background job, or browser error posted to `/_slabs/client-errors`. |
+| Runtime crashes | `http_5xx`, `panic`, `job_dead` | Unhandled 5xx response, caught handler panic, or dead-lettered background job (including jobs dead-lettered after invalid JSON payloads). |
 | Performance bottlenecks | `slow_request`, `slow_job` | HTTP request or background job exceeding its millisecond latency threshold. |
-| User bug reports | `user_bug_report` | Multipart report submitted from the built-in widget to `POST /_slabs/bug-reports`. |
+| User bug reports | `user_bug_report` | Submitted by your application's own `slabs/support/report_bug.rs` slab generated with `slabs new bug-report`. |
 
-Each incident hashes its `kind`, `source_file`, route, and normalized error into a deterministic `fingerprint` and moves through four lifecycle states (`open`, `in_progress`, `resolved`, and `ignored`):
+Each incident hashes its `kind`, `source_file`, route, and normalized error into a deterministic `fingerprint` and moves through three lifecycle states (`open`, `resolved`, and `reopened`):
 
-- Repeating an `open` or `in_progress` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without creating duplicate rows or overwriting the active assignee.
-- Repeating a `resolved` incident re-opens it to `open`, clears `resolved_in_sha` and `assignee`, and keeps any linked external tracker ticket on the row.
-- Repeating an `ignored` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without re-opening it or sending webhook alerts.
-- Every row carries `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, `repro_hint`, `recent_occurrences_json`, and optional `assignee`, `external_issue_key`, and `external_issue_url` fields pointing directly to the owning `slabs/<feature>/<action>.rs` or `jobs/<name>.rs` file.
+| Status | Meaning | Next transitions |
+| --- | --- | --- |
+| `open` | New active failure awaiting a fix. | `resolved` (manual resolve or stale auto-close) |
+| `resolved` | Fixed and optionally tagged with `resolved_in_sha`, or closed after the stale inactivity window. | `reopened` (if the same fingerprint fires again) |
+| `reopened` | Previously resolved failure that recurred on a later request or job run. | `resolved` (manual resolve or stale auto-close) |
+
+Deduplication and auto-close rules keep the inbox focused on live failures:
+
+- Repeating an `open` or `reopened` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without creating duplicate rows or sending repeat webhooks.
+- Repeating a `resolved` incident transitions it to `reopened`, clears `resolved_in_sha`, increments `occurrences`, updates `last_seen_at`, and emits an `incident.reopened` webhook.
+- Querying with `status=active` (the default) returns both `open` and `reopened` rows ordered by `last_seen_at DESC`.
+- Stale auto-close transitions any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`.
+- Every row stores `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, `repro_hint`, and `recent_occurrences_json`.
+- Structured `tracing` logs tag HTTP failures, panics, slow routes, and job errors with `slab_file = "<source_file>"` so log aggregation and `slabs_incidents` share the same file key.
 
 ### Pinpoint regressions with recent occurrence history
 
-Each incident stores a capped 10-entry JSON ring buffer in `recent_occurrences_json`. Every time a matching fingerprint fires, Slabs appends an entry with four fields and drops the oldest entry once the list exceeds 10 items:
+Each incident stores a capped 10-entry JSON ring buffer in `recent_occurrences_json`. Whenever a matching fingerprint fires, Slabs appends an entry with four fields and drops the oldest entry once the list exceeds 10 items:
 
 ```json
 [
@@ -34,47 +44,23 @@ Each incident stores a capped 10-entry JSON ring buffer in `recent_occurrences_j
 ]
 ```
 
-Inspecting `recent_occurrences_json` shows the exact deploy `git_sha` where a crash or latency regression first appeared, along with the `request_id` and `latency_ms` of the last 10 hits.
+Reading `recent_occurrences_json` shows the exact deploy `git_sha` where a crash or latency regression started, along with the `request_id` and `latency_ms` of the last 10 hits.
 
-## Enable the per-slab user bug reporter
+## Scaffold a user-owned bug report slab
 
-The user bug reporter is gated by environment configuration and opted in per view so you control exactly which pages show it.
+Slabs does not ship a framework widget or client JavaScript bundle for bug reporting. Instead, generate a self-contained, user-owned slab inside your own repository:
 
-### 1. Configure environment variables
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `SLABS_BUG_REPORTER` | `true` in `development` and `staging`; `false` in `production` and `test` | Enables `POST /_slabs/bug-reports` and sets `ctx.config.bug_reporter_enabled`. |
-| `SLABS_BUG_REPORTER_ANONYMOUS` | `false` | Requires an authenticated session by default. Set to `true` to allow unauthenticated submissions. |
-
-### 2. Mount the widget in a slab view
-
-Add one explicit line inside any Maud template:
-
-```rust
-use slabs::prelude::*;
-
-pub fn render_page(ctx: &AppCtx, session: &Session) -> Markup {
-    let csrf = html::csrf_token(&ctx.auth, &session.id);
-
-    html! {
-        main {
-            h1 { "Billing settings" }
-            // Page content...
-        }
-        (html::bug_report_widget(ctx.config.bug_reporter_enabled, file!(), Some(&csrf)))
-    }
-}
+```bash
+slabs new bug-report
 ```
 
-When `ctx.config.bug_reporter_enabled` is `false`, `html::bug_report_widget` returns empty markup with zero HTML or JavaScript. Use `html::bug_report_widget_with_label` to change the button text.
+This command creates `slabs/support/report_bug.rs` without editing any existing file. Because the file lives in your `slabs/` directory, `slabs-build` discovers it at compile time and you control its route, authentication guard, styling, and tests:
 
-When enabled, the widget loads `/_slabs/vendor/slabs-bug-report.js` with zero inline scripts and opens a native `<dialog>` form that submits to `POST /_slabs/bug-reports` (rate-limited at 10 requests per 300 seconds):
-
-- Captures a description (up to 4,000 characters) and up to 3 file attachments.
-- Includes a default-checked page screenshot that omits the bug reporter dialog itself.
-- Attaches viewport size, current path, recent client error buffer, `source_file` from `file!()`, and the server-side user ID from the active session.
-- Stores screenshots and attachments safely in `ctx.storage` and links their blob IDs on the resulting `user_bug_report` incident.
+- Renders a zero-JS HTML/HTMX multipart form accepting a bug description and up to 3 image, video, or file attachments.
+- Stores uploaded attachments safely with `ctx.storage.put_scoped("bug_report", ...)` so each blob is scoped to bug reports and served with sandboxed headers.
+- Captures the authenticated `user_id` on the server, a sanitized `Referer` path, and the `User-Agent` header without trusting client-supplied identity fields.
+- Records a `user_bug_report` incident directly into `ctx.incidents` with the stored attachment blob IDs attached to the incident payload.
+- Includes co-located `#[cfg(test)] mod tests` verifying form validation, attachment uploads, and incident persistence.
 
 ## Measure per-route performance and catch query scans
 
@@ -88,12 +74,13 @@ curl -H "Authorization: Bearer $SLABS_METRICS_TOKEN" \
      https://app.example.com/_slabs/metrics
 ```
 
-Tune slow-operation thresholds with environment variables:
+Tune slow-operation and stale-incident thresholds with environment variables:
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `SLABS_SLOW_REQUEST_MS` | `500` | Records a `slow_request` incident when a non-streaming HTTP request meets or exceeds this duration in milliseconds. Excludes `/_slabs/*`, SSE, and WebSocket upgrades. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Records a `slow_job` incident when a background job meets or exceeds this duration in milliseconds. |
+| `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no occurrences for this many days. Set to `0` to disable stale auto-close. |
 
 ### 2. Assert indexed query plans in co-located tests
 
@@ -126,146 +113,72 @@ mod tests {
 }
 ```
 
-## Share incidents with humans, trackers, and AI agents
+## Consume incidents over HTTP, webhooks, and the CLI
 
-### 1. Admin dashboard (`GET /_slabs/incidents/ui`)
+### 1. Four-endpoint Bearer-protected HTTP API
 
-Browse `open`, `in_progress`, `resolved`, and `ignored` incidents, inspect `recent_occurrences_json` history and linked external tickets, download bug report screenshots and attachments (`GET /_slabs/incidents/{id}/attachments/{blob_id}`), and run lifecycle actions from the built-in HTML dashboard at `GET /_slabs/incidents/ui`.
+Slabs exposes four JSON and blob endpoints under `/_slabs/incidents`, protected by a constant-time `Authorization: Bearer $SLABS_METRICS_TOKEN` check (in `staging` and `production`, these routes return `404` when `SLABS_METRICS_TOKEN` is unset):
 
-Access is allowed in three ways:
-
-- An authenticated admin session cookie.
-- A constant-time `Authorization: Bearer $SLABS_METRICS_TOKEN` header.
-- Local requests in `development` or `test` mode.
-
-### 2. Claim incidents atomically across parallel agents
-
-When multiple coding agents poll the same incident inbox, each agent claims an incident before opening a branch or pull request:
-
-```bash
-# Claim via CLI
-slabs incidents claim inc_01JXYZ... --assignee codex-worker-2
-
-# Or claim directly over HTTP
-curl -X POST \
-     -H "Authorization: Bearer $SLABS_METRICS_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"assignee":"codex-worker-2"}' \
-     https://app.example.com/_slabs/incidents/inc_01JXYZ.../claim
-```
-
-`POST /_slabs/incidents/{id}/claim` atomically updates an `open` row (`WHERE id = ? AND status = 'open'`) to `in_progress` and stores `assignee`. If another agent already claimed the incident (or its status is no longer `open`), Slabs rejects the second claim with `409 Conflict`, preventing duplicate parallel agent pull requests for the same bug.
-
-| Status | Meaning | Next transitions |
+| Method | Path | Behavior |
 | --- | --- | --- |
-| `open` | Unassigned incident waiting for triage or an agent claim. | `in_progress` (claim), `resolved`, `ignored` |
-| `in_progress` | Claimed by a human or coding agent working on a fix. | `resolved`, `ignored` |
-| `resolved` | Fixed and optionally tagged with `resolved_in_sha`. Re-opens to `open` if the same fingerprint recurs. | `open` (on recurrence) |
-| `ignored` | Silenced noise that stays `ignored` even if the same fingerprint fires again. | `resolved` or manual re-open |
-
-### 3. Link external trackers and ignore noise
-
-Attach an external Linear, Jira, or GitHub Issues ticket to an incident row with `POST /_slabs/incidents/{id}/link` or `slabs incidents link`:
+| `GET` | `/_slabs/incidents?status=active\|open\|reopened\|resolved\|all&limit=50` | Lists incidents ordered by `last_seen_at DESC`. Defaults to `status=active` (`open` plus `reopened`). |
+| `GET` | `/_slabs/incidents/{id}` | Returns one incident's full metadata, `source_file`, `context_json`, `recent_occurrences_json`, attachment IDs, and a ready-to-paste `repro_test` Rust test skeleton. |
+| `GET` | `/_slabs/incidents/{id}/attachments/{blob_id}` | Streams a scoped bug-report attachment blob stored for that incident with safe download headers. |
+| `POST` | `/_slabs/incidents/{id}/resolve` | Transitions the incident to `resolved` with an optional JSON body `{"resolved_in_sha": "<git_sha>"}`. |
 
 ```bash
-# Link via CLI
-slabs incidents link inc_01JXYZ... \
-  --key ENG-142 \
-  --issue-url https://linear.app/acme/issue/ENG-142
+# List active (open and reopened) incidents
+curl -H "Authorization: Bearer $SLABS_METRICS_TOKEN" \
+     "https://app.example.com/_slabs/incidents?status=active"
 
-# Or link directly over HTTP
+# Fetch one incident plus its ready-to-paste repro_test skeleton
+curl -H "Authorization: Bearer $SLABS_METRICS_TOKEN" \
+     https://app.example.com/_slabs/incidents/inc_01JXYZ...
+
+# Resolve after deploying the fix
 curl -X POST \
      -H "Authorization: Bearer $SLABS_METRICS_TOKEN" \
      -H "Content-Type: application/json" \
-     -d '{"external_issue_key":"ENG-142","external_issue_url":"https://linear.app/acme/issue/ENG-142"}' \
-     https://app.example.com/_slabs/incidents/inc_01JXYZ.../link
+     -d '{"resolved_in_sha":"8a4f2c1"}' \
+     https://app.example.com/_slabs/incidents/inc_01JXYZ.../resolve
 ```
 
-Slabs validates that `external_issue_url` uses `http://` or `https://` and persists `external_issue_key` and `external_issue_url` on the fingerprinted row across re-opens. When a resolved incident recurs, webhook consumers and sync scripts read those two fields and update the original ticket instead of filing a second issue for the same fingerprint.
+### 2. Signed `slabs.incident.v1` webhooks
 
-To silence expected noise (for example scanner probes or known upstream timeouts) without deleting audit history, mark the incident `ignored`:
-
-```bash
-# Ignore via CLI
-slabs incidents ignore inc_01JXYZ...
-
-# Or ignore directly over HTTP
-curl -X POST \
-     -H "Authorization: Bearer $SLABS_METRICS_TOKEN" \
-     https://app.example.com/_slabs/incidents/inc_01JXYZ.../ignore
-```
-
-### 4. Signed `slabs.incident.v1` webhooks
-
-Forward incident lifecycle events to Linear, Jira, GitHub Issues, or an automated agent runner by setting two environment variables:
+Forward incident lifecycle transitions to Linear, Jira, GitHub Issues, or an automated agent trigger by setting two environment variables:
 
 ```bash
 export SLABS_INCIDENT_WEBHOOK_URL="https://hooks.example.com/slabs-incidents"
 export SLABS_INCIDENT_WEBHOOK_SECRET="replace-with-a-random-32-byte-secret"
 ```
 
-Slabs sends an SSRF-validated `POST` request on `incident.opened`, `incident.reopened`, `incident.assigned`, and `incident.resolved` (skipping noisy occurrence increments on already-open or `ignored` incidents) with these headers:
+Slabs sends an SSRF-validated `POST` request only on state transitions (`incident.opened`, `incident.reopened`, and `incident.resolved`), skipping noisy occurrence increments on already-active incidents:
 
 - `X-Slabs-Protocol: slabs.incident.v1`
-- `X-Slabs-Event: incident.opened | incident.reopened | incident.assigned | incident.resolved`
+- `X-Slabs-Event: incident.opened | incident.reopened | incident.resolved`
 - `X-Slabs-Signature: sha256=<hmac-sha256-hex>` (sent when `SLABS_INCIDENT_WEBHOOK_SECRET` is set)
 
-When `external_issue_key` and `external_issue_url` are linked on the incident, both fields travel in the webhook payload so downstream trackers update the existing ticket on re-open and resolution.
+Downstream receivers can key external issues by the deterministic `fingerprint` field so Linear, Jira, or GitHub Issues update the same ticket when an incident reopens or resolves.
 
-### 5. Built-in `slabs mcp` stdio server for AI coding agents
+### 3. CLI commands and `skills/fix-incident/SKILL.md`
 
-The `slabs` CLI ships a zero-dependency stdio MCP server (`slabs mcp`) that speaks JSON-RPC over stdin and stdout and proxies directly to your app's `/_slabs/incidents` and `/_slabs/metrics` endpoints. Point Claude Code, Cursor, Codex, or T3 Code at `slabs mcp` with `SLABS_URL` and `SLABS_METRICS_TOKEN`:
-
-```json
-{
-  "mcpServers": {
-    "slabs": {
-      "command": "slabs",
-      "args": ["mcp"],
-      "env": {
-        "SLABS_URL": "https://app.example.com",
-        "SLABS_METRICS_TOKEN": "replace-with-metrics-token"
-      }
-    }
-  }
-}
-```
-
-`slabs mcp` exposes five tools with zero extra binaries or sidecars:
-
-| Tool | Action |
-| --- | --- |
-| `list_incidents` | List incidents filtered by lifecycle status (`open`, `in_progress`, `resolved`, `ignored`, `all`) and limit. |
-| `get_incident` | Read one incident's full record, including `source_file`, `repro_hint`, `recent_occurrences_json`, and external issue link fields. |
-| `claim_incident` | Atomically claim an `open` incident for an assignee before editing code so parallel agents do not collide. |
-| `resolve_incident` | Mark an incident `resolved` with an optional `resolved_in_sha` after deploying the fix. |
-| `list_slow_routes` | Return per-route `p50`, `p95`, and `p99` latency metrics mapped to `source_file` from `/_slabs/metrics`. |
-
-### 6. CLI and `fix-incident` agent skill
-
-Engineers and scripts can run the same incident lifecycle directly from the terminal using `SLABS_URL` and `SLABS_METRICS_TOKEN` (or `--url` and `--token`):
+Engineers, CI scripts, and coding agents can inspect and resolve incidents from the terminal using `SLABS_URL` and `SLABS_METRICS_TOKEN` (or `--url` and `--token`):
 
 ```bash
-# List open incidents (add --json for scripts and agents)
+# List active (open and reopened) incidents
 slabs incidents list --json
 
-# Inspect per-route p50/p95/p99 latency, job queue stats, and open incident count
+# Filter by a specific status (active, open, reopened, resolved, or all)
+slabs incidents list --status reopened --limit 20
+
+# Inspect per-route p50/p95/p99 latency, job queue stats, and active incident count
 slabs incidents perf --json
 
-# Read full metadata, source_file, context_json, detail, repro_hint, and recent_occurrences_json
+# Read full metadata, source_file, recent_occurrences_json, and the repro_test skeleton
 slabs incidents show inc_01JXYZ...
-
-# Atomically claim an incident before starting a fix
-slabs incidents claim inc_01JXYZ... --assignee agent-1
-
-# Link a Linear, Jira, or GitHub Issues ticket to preserve one ticket per fingerprint
-slabs incidents link inc_01JXYZ... --key ENG-142 --issue-url https://linear.app/acme/issue/ENG-142
-
-# Silence a noisy incident without deleting its row
-slabs incidents ignore inc_01JXYZ...
 
 # Mark an incident resolved after deploying the fix
 slabs incidents resolve inc_01JXYZ... --sha 8a4f2c1
 ```
 
-Pair these commands or `slabs mcp` with [`skills/fix-incident/SKILL.md`](agent-skills.md) so a coding agent claims the open incident, inspects `recent_occurrences_json`, opens only `source_file` and `schema.sql`, writes a failing co-located regression test, implements the fix, runs `slabs check`, and resolves the incident with the deployed commit SHA.
+Pair these commands with [`skills/fix-incident/SKILL.md`](agent-skills.md) so a coding agent pulls the active inbox with `slabs incidents list --json`, inspects `slabs incidents show <id>`, opens only `source_file` and `schema.sql`, pastes and completes the `repro_test` regression test, implements the fix, runs `slabs check`, and calls `slabs incidents resolve <id> --sha <sha>`.

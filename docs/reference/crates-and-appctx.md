@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.3.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.5.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
 
 ## Workspace crates
 
@@ -9,9 +9,9 @@ This reference lists all 16 crates in the Slabs `v0.3.0` workspace, every field 
 | `slabs-framework` (imported as `slabs`) | Top-level facade re-exporting all sub-crates, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::with_schedules`, `SlabsApp::serve`, and `init_tracing()`. |
 | `slabs-build` | Build-script scanner (`slabs_build::discover()`) that scans `slabs/<feature>/*.rs` and `jobs/*.rs` and writes `$OUT_DIR/discovered_slabs.rs`. |
 | `slabs-core` | Prefixed ULIDs (`id::new`), URL slugs (`slug::slugify`), fractional list positions (`position::between`), SHA-256 digests (`fingerprint`), multi-field validator (`Validate`), `#[non_exhaustive]` `SlabError` and `SlabResult`, `AppEnv`, fail-closed `AppConfig::validate()`, and OpenAPI types (`AppManifest`, `AppManifest::to_openapi_3_1`, `RouteMeta`, `JobMeta`). |
-| `slabs-db` | Split SQLite WAL pools (`Db`), standalone PostgreSQL pool (`PgDb`), `DbEngine`, 11-table system schemas, `QueryBuilder`, `fts5_query`, cursor pagination (`Pagination`, `CursorPage`), transactional audit logging (`AuditLog`, `AuditEntry`), `execute_sql_file`, and `dump_schema_sql`. |
+| `slabs-db` | Split SQLite WAL pools (`Db`), standalone PostgreSQL pool (`PgDb`), `DbEngine`, 12-table system schemas (including `slabs_incidents`), `Incidents` store, `Db::explain_query_plan`, `QueryBuilder`, `fts5_query`, cursor pagination (`Pagination`, `CursorPage`), transactional audit logging (`AuditLog`, `AuditEntry`), `execute_sql_file`, and `dump_schema_sql`. |
 | `slabs-auth` | Async Argon2id password hashing (`hash_password`, `verify_password`, `verify_password_constant_time`), `__Host-slabs_session` and `slabs_session` cookies, email/purpose-bound 6-character magic links with lockout, SHA-256 `slb_` Bearer access tokens, expiring signed tokens (`sign_token`, `verify_token`), `Auth::for_signing`, and secret-redacting `Debug`. |
-| `slabs-http` | Axum 0.8 router builder (`build_router`), `AppCtx`, `SlabDef` (with `input_schema` and `output_schema`), `JobDef`, `ScheduleDef`, `JobRegistry`, `RateLimiter`, `client_ip`, Fetch Metadata and Origin CSRF middleware, `/health/live`, `/health/ready`, `/_slabs/metrics`, dev-only `/_slabs/manifest`, `/_slabs/openapi.json`, and `/_slabs/mail`, vendored UI assets, and Tower middleware stack. |
+| `slabs-http` | Axum 0.8 router builder (`build_router`), `AppCtx`, `SlabDef` (with `input_schema` and `output_schema`), `JobDef`, `ScheduleDef`, `JobRegistry`, `RateLimiter`, `client_ip`, Fetch Metadata and Origin CSRF middleware, `/health/live`, `/health/ready`, `/_slabs/metrics`, the four Bearer-protected `/_slabs/incidents*` endpoints, dev-only `/_slabs/manifest`, `/_slabs/openapi.json`, and `/_slabs/mail`, vendored UI assets, and Tower middleware stack. |
 | `slabs-html` | Maud `html!` macro re-export, `document(...)` HTML5 shell with PWA metadata and service-worker registration, safe `render_markdown`, safe `json_script`, `htmx` helpers (with relative-path guard on `htmx::redirect` and `htmx::flash_redirect`), `redirect_external`, signed flash cookies (`Flash`, `FlashKind`, `flash_banner`), `escape`, and HMAC CSRF helpers (`csrf_token`, `verify_csrf`). |
 | `slabs-assets` | Content-hashed in-memory static asset store (`/assets/{hash}/{*path}`) with `stylesheet_urls()` and `behavior_urls()`. |
 | `slabs-jobs` | SQLite-backed durable job queue (`Jobs`) with `enqueue_in_tx`, `enqueue_with_options_in_tx`, atomic `claim_next`, exponential backoff, and dead-lettering. |
@@ -21,7 +21,7 @@ This reference lists all 16 crates in the Slabs `v0.3.0` workspace, every field 
 | `slabs-realtime` | In-process `tokio::sync::broadcast` topic hub (`Realtime`) with `sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, online presence (`track_presence`, `list_presence`, `PresenceGuard`, `PresenceEntry`), and `validate_ws_origin`. |
 | `slabs-webhooks` | Outbound HMAC-SHA256 signed webhooks (`Webhooks`) with `register`, `dispatch_in_tx`, `deliver_http` (with SSRF-safe DNS resolver blocking non-global IPv4/IPv6 addresses at connect time), and inbound verification (`verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`). |
 | `slabs-test` | Isolated parallel test runner (`TestApp::boot`) with in-memory SQLite, temporary storage directory, cookie helpers (handling both `slabs_session` and `__Host-slabs_session`), `drain_jobs`, `run_job_now`, and `sent_emails`. |
-| `slabs-cli` | Command-line tool (`slabs`) for app/slab/job creation, `slabs doctor`, `slabs deploy init`, 6-step `slabs check` with `[security]` static analysis, `slabs fmt`, Tailwind builds, database tasks, route listing, and live dev. |
+| `slabs-cli` | Command-line tool (`slabs`) for app/slab/bug-report/job creation, `slabs doctor`, `slabs deploy init --db sqlite\|postgres`, `slabs incidents`, `slabs check` (including `--changed`, `--slab`, `--explain`, and `--strict-explain`), `slabs manifest --diff`, `slabs dev --ephemeral`, `slabs fmt`, Tailwind builds, database tasks, and route listing. |
 
 ## `AppCtx` fields
 
@@ -34,13 +34,14 @@ Every HTTP slab handler receives `State(ctx): State<AppCtx>`, and every backgrou
 | `ctx.auth` | `slabs_auth::Auth` | Async Argon2id (`hash_password`, `verify_password`, `verify_password_constant_time`), sessions (`require_session`, `require_admin`), magic links (`issue_magic_link`, `consume_magic_link`), Bearer tokens (`issue_access_token`, `require_auth`, `require_write_auth`), expiring tokens (`sign_token`, `verify_token`), and HMAC signing. |
 | `ctx.jobs` | `slabs_jobs::Jobs` | Durable SQLite job queue (`enqueue_in_tx`, `enqueue_with_options_in_tx`, `enqueue`, `claim_next`, `mark_done`, `mark_failed`). |
 | `ctx.mail` | `slabs_mail::Mailer` | Email delivery via Resend, SMTP, or SQLite outbox (`send`, `list_sent`). |
-| `ctx.storage` | `slabs_storage::Storage` | Blob storage on local disk or S3-compatible store (`put`, `get`, `delete`, plus `put_resized_image` when `features = ["images"]` is enabled). |
+| `ctx.storage` | `slabs_storage::Storage` | Blob storage on local disk or S3-compatible store (`put`, `put_scoped`, `get`, `delete`, plus `put_resized_image` when `features = ["images"]` is enabled). |
 | `ctx.cache` | `slabs_cache::Cache` | SQLite TTL cache (`set`, `get`, `set_json`, `get_json`, `delete`, `purge_expired`). |
 | `ctx.realtime` | `slabs_realtime::Realtime` | In-process broadcast and presence hub (`sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, `track_presence`, `list_presence`). |
 | `ctx.webhooks` | `slabs_webhooks::Webhooks` | Outbound signed webhooks with DNS-level SSRF blocking and inbound verification (`register`, `dispatch_in_tx`, `deliver_http`, `mark_delivered`, `verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`). |
 | `ctx.assets` | `slabs_assets::Assets` | Content-hashed static assets (`url`, `get`, `stylesheet_urls`, `behavior_urls`). |
 | `ctx.rate_limit` | `slabs_http::RateLimiter` | Bounded fixed-window in-memory rate limiter (`check(key, max_requests, window_secs) -> SlabResult<u64>`). |
 | `ctx.audit` | `slabs_db::AuditLog` | Transactional audit log backed by `slabs_audit_log` (`record_in_tx`, `list_for_target`, `list_recent`). |
+| `ctx.incidents` | `slabs_db::Incidents` | Active failures inbox backed by `slabs_incidents` (`open`, `resolved`, `reopened`) with deterministic fingerprinting, stale auto-close, and signed `slabs.incident.v1` webhooks. |
 
 ## `slabs::prelude::*` exports
 
@@ -80,7 +81,7 @@ Enable image decoding and thumbnail resizing by turning on the `images` feature 
 
 ```toml
 [dependencies]
-slabs = { package = "slabs-framework", version = "0.3", features = ["images"] }
+slabs = { package = "slabs-framework", version = "0.5", features = ["images"] }
 ```
 
 With `images` enabled, `ctx.storage.put_resized_image(filename, data, max_width, max_height)` decodes uploaded bytes on a blocking worker thread, scales the image to fit within `max_width` by `max_height` while keeping aspect ratio, re-encodes as PNG, normalizes the filename extension to `.png`, and saves it through `Storage::put`.

@@ -24,13 +24,13 @@ Look at the files `slabs new app` created:
 
 | File | Role |
 | --- | --- |
-| `Cargo.toml` | Declares `slabs-framework = "0.3"` (imported in Rust as `slabs`), `slabs-build = "0.3"`, `axum`, `maud`, `sqlx`, and safety lints including `unsafe_code = "forbid"`. |
+| `Cargo.toml` | Declares `slabs-framework = "0.5"` (imported in Rust as `slabs`), `slabs-build = "0.5"`, `axum`, `maud`, `sqlx`, and safety lints including `unsafe_code = "forbid"`. |
 | `build.rs` | Calls `slabs_build::discover();` so Cargo registers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time. |
 | `src/lib.rs` | Invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, and exports `boot` plus a `#[cfg(test)]` `test_app` helper. |
 | `src/main.rs` | Calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and binds the HTTP server. |
 | `assets/input.css` | Imports Tailwind CSS v4 and scans `../slabs` for utility classes. |
 | `Dockerfile` and `litestream.yml` | Multi-stage `cargo-chef` container build with pinned Litestream `v0.3.13` replication and `docker-entrypoint.sh`. |
-| `.claude/skills/` | Four bundled agent skills for authoring slabs, migrations, reviews, and deploys. |
+| `.claude/skills/` | Five bundled agent skills for authoring slabs, migrations, reviews, deploys, and incident fixes. |
 
 There is no `routes.rs`, `models/`, or `controllers/` folder anywhere in the tree.
 
@@ -56,7 +56,7 @@ DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db migrate
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db dump-schema
 ```
 
-Open `schema.sql`. It contains your `notes` table and the eleven system tables owned by Slabs (`slabs_sessions`, `slabs_jobs`, `slabs_audit_log`, and eight others). Read `schema.sql` before writing any new SQL query.
+Open `schema.sql`. It contains your `notes` table and the twelve system tables owned by Slabs (`slabs_sessions`, `slabs_jobs`, `slabs_incidents`, `slabs_audit_log`, and eight others). Read `schema.sql` before writing any new SQL query.
 
 ## Write a slab to list notes
 

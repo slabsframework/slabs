@@ -31,24 +31,30 @@ Slabs mounts three operational endpoints automatically:
 | `GET /health/ready` | Readiness probe for load balancers | Runs `SELECT 1` on `ctx.db.reader()`. Returns `503 Service Unavailable` while draining after `SIGTERM` or when the database check fails. |
 | `GET /_slabs/metrics` | Operational metrics | Returns Prometheus text (or JSON with `Accept: application/json`) covering HTTP counts, average latency, job queue stats, and active realtime topics. Protected by `SLABS_METRICS_TOKEN` in staging and production. |
 
-When a container receives `SIGINT` or `SIGTERM`, `SlabsApp::serve` marks the readiness flag as draining (so `/health/ready` immediately returns `503`), finishes in-flight HTTP requests, and stops background job workers and schedules cleanly.
+When a container receives `SIGINT` or `SIGTERM`, `SlabsApp::serve` marks the readiness flag as draining (so `/health/ready` immediately returns `503`), finishes in-flight HTTP requests, stops background job workers and schedules, and runs `PRAGMA wal_checkpoint(TRUNCATE)` on file-backed SQLite databases before exit. Running a truncating WAL checkpoint at the end of the drain flushes every committed frame back into the main `.db` file cleanly before the next container mounts the volume.
 
 ## Generate deployment configs with `slabs deploy init`
 
-Generate starter configuration for your target platform with one command:
+Generate starter configuration for your target platform and database engine (`--db sqlite` default, or `--db postgres`):
 
 ```bash
 # Kamal 2 (writes config/deploy.yml)
-slabs deploy init --target kamal
+slabs deploy init --target kamal --db sqlite
+slabs deploy init --target kamal --db postgres
 
 # Fly.io (writes fly.toml)
-slabs deploy init --target fly
+slabs deploy init --target fly --db sqlite
+slabs deploy init --target fly --db postgres
 
 # Bare Linux VPS (writes deploy/Caddyfile and a hardened systemd unit)
-slabs deploy init --target vps
+slabs deploy init --target vps --db sqlite
+slabs deploy init --target vps --db postgres
 ```
 
-Each template configures `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/health/ready` health checks, and a 20-second `SIGTERM` drain window.
+Each template configures `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/health/ready` health checks, and a 20-second `SIGTERM` drain window, while matching the rollout concurrency to `--db`:
+
+- With `--db sqlite` on Kamal 2, the generated `config/deploy.yml` sets `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests briefly while the old container drains in-flight traffic, checkpoints SQLite with `PRAGMA wal_checkpoint(TRUNCATE)`, and exits before the new container mounts the volume and passes `/health/ready`. That keeps single-writer SQLite deploys free of dropped requests and lock contention.
+- With `--db postgres`, multiple app containers can share the database concurrently, so the generated Kamal 2 and Fly.io configs use multi-replica `rolling` deploys where new instances pass `/health/ready` before old instances drain.
 
 ## Build the `cargo-chef` and Litestream `Dockerfile`
 
@@ -105,9 +111,9 @@ exec litestream replicate -config /app/litestream.yml -exec "/usr/local/bin/myap
 
 ## Choose the right rollout strategy for SQLite vs PostgreSQL
 
-- PostgreSQL supports multi-replica rolling or blue-green deploys. New replicas boot, pass `GET /health/ready`, receive traffic, and old replicas drain for 20 seconds on `SIGTERM`.
-- Single-volume SQLite with Litestream allows only one writer process to mount `/data/<app>.db` at a time. Never run two active containers against the same SQLite volume:
-  - On Kamal 2, keep `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests briefly while the old container drains on `SIGTERM` and the new container passes `/health/ready`.
+- PostgreSQL (`--db postgres`) supports multi-replica `rolling` or blue-green deploys. New replicas boot, pass `GET /health/ready`, receive traffic, and old replicas drain for 20 seconds on `SIGTERM`.
+- Single-volume SQLite with Litestream (`--db sqlite`) allows only one writer process to mount `/data/<app>.db` at a time. Never run two active containers against the same SQLite volume:
+  - On Kamal 2, keep `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests while the old container drains on `SIGTERM` and runs `PRAGMA wal_checkpoint(TRUNCATE)`, then hands traffic to the new container as soon as it passes `/health/ready` with zero dropped requests.
   - On Fly.io, keep `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"`, `kill_timeout = "20s"`, and the `/health/ready` check.
   - On a bare VPS with Caddy and `systemd`, place each release at `/opt/<app>/releases/<sha>/<app>`, swap `/opt/<app>/current` with `ln -sfn`, and run `systemctl restart <app>` with `TimeoutStopSec=20s` and `health_uri /health/ready`.
 
@@ -146,7 +152,7 @@ Every new Slabs app ships two discovered PWA slabs and an SVG app icon:
 | `slabs/pwa/service_worker.rs` | `GET /service-worker.js` | Serves the service worker (`application/javascript; charset=utf-8`) with `Cache-Control: no-cache` and `Service-Worker-Allowed: /`. |
 | `assets/icon.svg` | `/assets/<hash>/icon.svg` | Monochrome Rust Orange icon referenced by the manifest. Replacing the file busts browser caches through its content hash. |
 
-`html::document` wires `<link rel="manifest" href="/manifest.webmanifest">` in `<head>` and registers `/service-worker.js` on `window` `load`. In `v0.3.0`, the generated service worker enforces same-origin checks before caching responses or calling `clients.openWindow`, uses stale-while-revalidate for `/_slabs/vendor/`, uses cache-first for content-hashed `/assets/`, uses network-first with a `503` offline page for navigations, and wraps `event.data.json()` in `try/catch`.
+`html::document` wires `<link rel="manifest" href="/manifest.webmanifest">` in `<head>` and registers `/service-worker.js` on `window` `load`. In `v0.5.0`, the generated service worker enforces same-origin checks before caching responses or calling `clients.openWindow`, uses stale-while-revalidate for `/_slabs/vendor/`, uses cache-first for content-hashed `/assets/`, uses network-first with a `503` offline page for navigations, and wraps `event.data.json()` in `try/catch`.
 
 ## Seed databases idempotently with `slabs db seed`
 

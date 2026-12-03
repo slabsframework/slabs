@@ -150,7 +150,7 @@ div id="board-columns"
 
 ## Step 5. Track online presence and guard WebSockets
 
-In Slabs `v0.3.0`, `ctx.realtime` includes in-memory presence tracking for rooms, boards, and collaborative documents. Hold the returned `PresenceGuard` for the lifetime of the connection so the participant is removed automatically on disconnect.
+`ctx.realtime` includes in-memory presence tracking for rooms, boards, and collaborative documents. Hold the returned `PresenceGuard` for the lifetime of the connection so the participant is removed automatically on disconnect.
 
 ```rust
 use serde_json::json;
