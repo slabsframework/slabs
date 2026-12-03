@@ -1,22 +1,24 @@
-<p align="left">
+<p align="center">
   <a href="https://sogamoso.github.io/slabs-website/">
     <img src="assets/slabs-logo.svg" alt="Slabs" height="52" />
   </a>
 </p>
 
-[![CI](https://github.com/sogamoso/slabs/actions/workflows/ci.yml/badge.svg)](https://github.com/sogamoso/slabs/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/slabs-framework.svg)](https://crates.io/crates/slabs-framework)
-[![License: MIT](https://img.shields.io/crates/l/slabs-framework.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/sogamoso/slabs/actions/workflows/ci.yml"><img src="https://github.com/sogamoso/slabs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://crates.io/crates/slabs-framework"><img src="https://img.shields.io/crates/v/slabs-framework.svg" alt="crates.io" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/crates/l/slabs-framework.svg" alt="License: MIT" /></a>
+</p>
 
 > One file per endpoint. Raw SQL, explicit transactions, server-rendered HTML, and compile-time discovery in Rust.
 
 ## About Slabs
 
-This repository holds the core crates and CLI for the Slabs web framework (`slabs-framework`, imported in Rust as `use slabs::prelude::*;`). Slabs pairs Axum 0.8, SQLx 0.8, and SQLite WAL with self-contained Transaction Scripts so parallel contributors and coding agents can merge changes without editing shared router or model files:
+This repository holds the core crates and CLI for the Slabs web framework (`slabs-framework`, imported in Rust as `use slabs::prelude::*;`). Slabs pairs Axum, SQLx, and SQLite WAL with self-contained Transaction Scripts so parallel contributors and coding agents can merge changes without editing shared router or model files:
 
 - [Self-contained slabs with compile-time discovery](https://sogamoso.github.io/slabs-docs/getting-started/directory-structure.html) under `slabs/<feature>/<action>.rs` and `jobs/<name>.rs`.
 - [Split SQLite WAL pools and explicit `BEGIN IMMEDIATE` transactions](https://sogamoso.github.io/slabs-docs/database/sqlite-wal.html) with offline SQL and query-plan checks.
-- [Server-rendered HTML with Maud, Tailwind CSS v4, Basecoat, HTMX, Idiomorph, and Alpine](https://sogamoso.github.io/slabs-docs/basics/html-and-frontend.html) with zero Node.js.
+- [Server-rendered HTML with Maud, Tailwind CSS, Basecoat, HTMX, Idiomorph, and Alpine](https://sogamoso.github.io/slabs-docs/basics/html-and-frontend.html) with zero Node.js.
 - [Authentication, key rotation, Fetch Metadata CSRF, and rate limiting](https://sogamoso.github.io/slabs-docs/security/authentication.html) wired into `AppCtx`.
 - [Background jobs, auto-discovered schedules, streaming blobs, SSE, and WebSockets](https://sogamoso.github.io/slabs-docs/database/transactions-and-jobs.html).
 - [Active incident tracking, per-route metrics, bundled agent skills, and offline version-matched docs](https://sogamoso.github.io/slabs-docs/operations/agent-skills.html).
