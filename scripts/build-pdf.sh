@@ -47,12 +47,19 @@ version_label = sys.argv[3]
 
 html = src_path.read_text(encoding="utf-8")
 
-# Force pure light theme on <html>
+# Force pure light theme on <html> and set PDF document title metadata
 html = re.sub(
     r'<html([^>]*)>',
     '<html lang="en" class="light" data-theme="light">',
     html,
     count=1,
+)
+html = re.sub(
+    r'<title>.*?</title>',
+    '<title>Slabs - Docs &amp; Guides</title>',
+    html,
+    count=1,
+    flags=re.DOTALL | re.IGNORECASE,
 )
 
 # Remove scripts that trigger window.print(), dark theme overrides, or interactive widgets
