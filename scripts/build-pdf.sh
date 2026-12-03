@@ -58,6 +58,14 @@ html = re.sub(
 # Remove scripts that trigger window.print(), dark theme overrides, or interactive widgets
 html = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
 
+# Strip mdBook's inline chapter page-break divs so we never double-break before <h1>
+html = re.sub(
+    r'<div\s+style="[^"]*page-break-before[^"]*"[^>]*>\s*</div>',
+    '',
+    html,
+    flags=re.IGNORECASE,
+)
+
 # Disable dark highlight stylesheets if any remain
 html = html.replace('id="mdbook-tomorrow-night-css"', 'id="mdbook-tomorrow-night-css" media="not all"')
 html = html.replace('id="mdbook-ayu-highlight-css"', 'id="mdbook-ayu-highlight-css" media="not all"')
@@ -131,13 +139,11 @@ print_css = """
     display: flex;
     flex-direction: column;
     justify-content: center;
-    min-height: 8.6in;
+    min-height: 8.4in;
     padding: 0.4in 0.2in;
     box-sizing: border-box;
     border-top: 4px solid #D34516;
     border-bottom: 1px solid #DCE0E8;
-    break-after: page;
-    page-break-after: always;
   }
 
   .slabs-pdf-cover-logo {
@@ -202,12 +208,6 @@ print_css = """
     page-break-before: always;
     break-after: avoid;
     page-break-after: avoid;
-  }
-
-  .content main .slabs-pdf-cover + h1,
-  .content main .slabs-pdf-cover + div > h1:first-child {
-    break-before: auto !important;
-    page-break-before: auto !important;
   }
 
   .content main h2 {
@@ -284,7 +284,7 @@ print_css = """
     word-break: break-word !important;
   }
 
-  /* Fenced code blocks: light tint, zero horizontal clipping */
+  /* Fenced code blocks: light tint, zero horizontal clipping, allow clean flow for long slabs */
   pre {
     background: #F7F8FB !important;
     border: 1px solid #DCE0E8 !important;
@@ -293,8 +293,6 @@ print_css = """
     margin: 10pt 0 12pt 0 !important;
     padding: 0 !important;
     overflow: visible !important;
-    break-inside: avoid;
-    page-break-inside: avoid;
   }
 
   pre > code {
