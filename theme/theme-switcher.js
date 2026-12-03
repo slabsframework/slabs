@@ -346,16 +346,15 @@
         { text: "Crates.io", href: CRATE_URL },
         { text: "View this page's llms.txt", href: pageLlmsHref },
         { text: "View llms-full.txt", href: fullLlmsHref },
-        { text: "Download PDF version", href: pdfHref, download: "slabs-docs.pdf" },
+        { text: "Download PDF version", href: pdfHref },
       ];
 
       items.forEach(function (item) {
         var a = document.createElement("a");
         a.href = item.href;
         a.textContent = item.text;
-        if (item.download) {
-          a.setAttribute("download", item.download);
-        }
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
         linksRow.appendChild(a);
       });
 
@@ -366,6 +365,8 @@
       var mdbookLink = document.createElement("a");
       mdbookLink.href = "https://rust-lang.github.io/mdBook/";
       mdbookLink.textContent = "mdBook";
+      mdbookLink.target = "_blank";
+      mdbookLink.rel = "noopener noreferrer";
       metaRow.appendChild(mdbookLink);
 
       metaRow.appendChild(document.createTextNode(" (" + MDBOOK_VERSION + ")"));
