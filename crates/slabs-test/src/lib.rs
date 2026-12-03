@@ -7,8 +7,8 @@
 //! # HTTP requests and session cookies
 //!
 //! Issue in-process requests with [`TestApp::get`], [`TestApp::post_json`],
-//! [`TestApp::post_form_with_cookie`], [`TestApp::patch_json_with_cookie`],
-//! [`TestApp::delete_with_cookie`], and [`TestApp::request`].
+//! [`TestApp::post_form`], [`TestApp::post_form_with_cookie`],
+//! [`TestApp::patch_json_with_cookie`], [`TestApp::delete_with_cookie`], and [`TestApp::request`].
 //! Extract the `slabs_session=...` cookie from a sign-in response with
 //! [`TestResponse::session_cookie`] and pass it into subsequent `*_with_cookie` calls to persist
 //! an authenticated session across requests.
@@ -256,6 +256,11 @@ impl TestApp {
             .body(Body::empty())
             .unwrap();
         self.request(req).await
+    }
+
+    /// Send an unauthenticated HTMX `POST` request (`HX-Request: true`) with a URL-encoded form body.
+    pub async fn post_form(&self, uri: &str, form_body: &str) -> TestResponse {
+        self.post_form_with_cookie(uri, "", form_body).await
     }
 
     /// Send an HTMX `POST` request (`HX-Request: true`) with a URL-encoded form body and a `Cookie` header.
@@ -522,5 +527,38 @@ mod tests {
             .await
             .assert_ok()
             .assert_contains("usr_bob:member");
+    }
+
+    #[derive(serde::Deserialize)]
+    struct EchoForm {
+        name: String,
+    }
+
+    async fn echo_form(
+        headers: HeaderMap,
+        axum::Form(form): axum::Form<EchoForm>,
+    ) -> SlabResult<String> {
+        let hx = headers
+            .get("hx-request")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("missing");
+        Ok(format!("{hx}:{}", form.name))
+    }
+
+    #[tokio::test]
+    async fn post_form_sends_urlencoded_htmx_request() {
+        let migrator = empty_migrator();
+        let app = TestApp::boot(
+            "test-post-form",
+            &migrator,
+            vec![SlabDef::post("/echo", echo_form).name("test.echo").public()],
+            vec![],
+        )
+        .await;
+
+        app.post_form("/echo", "name=slabs")
+            .await
+            .assert_ok()
+            .assert_contains("true:slabs");
     }
 }

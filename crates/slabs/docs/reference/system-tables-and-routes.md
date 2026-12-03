@@ -42,13 +42,13 @@ Individual sweep failures are logged via `tracing::error!` without aborting the 
 
 | Method | Path | Availability | Behavior |
 | --- | --- | --- | --- |
-| `GET` | `/health` and `/_slabs/health` | Always | Runs `SELECT 1` via `ctx.db.ping()` and returns `{"status": "ok", "app": "<app_name>"}`. |
-| `GET` | `/health/live` | Always | Liveness probe returning `200 OK` JSON `{"status": "ok"}`. |
-| `GET` | `/health/ready` | Always | Readiness probe returning `503 Service Unavailable` when draining after `SIGTERM` or when `SELECT 1` fails, otherwise `200 OK`. |
+| `GET` | `/health` and `/_slabs/health` | Always (`/health` skipped if overridden by a slab) | Runs `SELECT 1` via `ctx.db.ping()` and returns `{"status": "ok", "app": "<app_name>"}`. `/_slabs/health` is always mounted even if an app defines its own `/health` slab. |
+| `GET` | `/health/live` | Always (skipped if overridden by a slab) | Liveness probe returning `200 OK` JSON `{"status": "ok"}`. |
+| `GET` | `/health/ready` | Always (skipped if overridden by a slab) | Readiness probe returning `503 Service Unavailable` when draining after `SIGTERM` or when `SELECT 1` fails, otherwise `200 OK`. |
 | `GET` | `/_slabs/metrics` | Always (token-gated in staging/prod) | Returns Prometheus text (or JSON when `Accept: application/json`) covering per-route `p50`/`p95`/`p99` latency histograms mapped to `source_file`, HTTP counts, job queue stats, active incident count, and active realtime topics. In `staging` and `production`, returns `404` unless `SLABS_METRICS_TOKEN` is set, and requires `Authorization: Bearer <token>` verified in constant time. |
 | `GET` | `/_slabs/incidents` | Always (token-gated in staging/prod) | Lists incidents filtered by `status=active\|open\|reopened\|resolved\|all` (default `active`) and `limit`, ordered by `last_seen_at DESC`. Protected by `SLABS_METRICS_TOKEN`. |
-| `GET` | `/_slabs/incidents/{id}` | Always (token-gated in staging/prod) | Returns one incident record with `source_file`, `context_json`, `recent_occurrences_json`, attachment blob IDs, and a ready-to-paste `repro_test` Rust skeleton. Protected by `SLABS_METRICS_TOKEN`. |
-| `GET` | `/_slabs/incidents/{id}/attachments/{blob_id}` | Always (token-gated in staging/prod) | Streams a scoped attachment blob belonging to the incident using safe download headers. Protected by `SLABS_METRICS_TOKEN`. |
+| `GET` | `/_slabs/incidents/{id}` | Always (token-gated in staging/prod) | Returns one incident record with `source_file`, `context_json`, `recent_occurrences_json`, attachment blob IDs, and dynamically computed `repro_hint` and `repro_test` fields. Protected by `SLABS_METRICS_TOKEN`. |
+| `GET` | `/_slabs/incidents/{id}/attachments/{blob_id}` | Always (token-gated in staging/prod) | Reads a scoped attachment blob belonging to the incident via `ctx.storage.get_scoped` and returns the buffered bytes using `BlobMeta::into_safe_response`. Protected by `SLABS_METRICS_TOKEN`. |
 | `POST` | `/_slabs/incidents/{id}/resolve` | Always (token-gated in staging/prod) | Transitions an incident to `resolved` with an optional `{"resolved_in_sha": "<sha>"}` body and dispatches an `incident.resolved` webhook when configured. Protected by `SLABS_METRICS_TOKEN`. |
 | `GET` | `/_slabs/manifest` | `development` and `test` only | Returns the JSON `AppManifest` containing `app_name`, registered `routes` (`RouteMeta`), and registered `jobs` (`JobMeta`). |
 | `GET` | `/_slabs/openapi.json` | `development` and `test` only | Returns the OpenAPI 3.1.0 JSON document produced by `AppManifest::to_openapi_3_1()`. |
@@ -64,16 +64,16 @@ Individual sweep failures are logged via `tracing::error!` without aborting the 
 2. `SetRequestIdLayer` generates a time-sortable ULID `X-Request-Id` (`req_<ulid>`) when absent.
 3. `TraceLayer::new_for_http()` emits HTTP request and response tracing spans.
 4. `PropagateRequestIdLayer` copies `X-Request-Id` onto the HTTP response.
-5. `metrics_middleware` records per-route request counts, 5xx counts, latency histograms, `slab_file`-tagged `tracing` logs, and `http_5xx`, `panic`, and `slow_request` incidents in `slabs_incidents`.
-6. Optional `CorsLayer` mounts only when `SLABS_CORS_ORIGINS` is non-empty. It restricts cross-origin access to that allowlist with `allow_credentials(true)`.
-7. Optional `Strict-Transport-Security: max-age=31536000; includeSubDomains` mounts when `cookie_secure` is `true`.
-8. `Permissions-Policy: camera=(), microphone=(), geolocation=()` is set if absent.
-9. `Referrer-Policy: strict-origin-when-cross-origin` is set if absent.
-10. `X-Frame-Options: SAMEORIGIN` is set if absent.
-11. `X-Content-Type-Options: nosniff` is set if absent.
-12. `csrf_middleware` enforces Fetch Metadata (`Sec-Fetch-Site: cross-site`) and `Origin` checks on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `SLABS_CSRF_ENFORCE=true`. Requests with `Authorization: Bearer` headers and `/webhooks*` or `/api/webhooks*` routes bypass this check.
-13. Per-slab `DefaultBodyLimit` and `RequestBodyLimitLayer` enforce each slab's `SlabDef::max_body_bytes(limit)` override when set, falling back to `SLABS_MAX_BODY_BYTES` (default 4 MiB) on slabs without an override and on built-in routes.
-14. `CompressionLayer` compresses responses with gzip and brotli (`br`).
+5. Optional `CorsLayer` mounts only when `SLABS_CORS_ORIGINS` is non-empty. It restricts cross-origin access to that allowlist with `allow_credentials(true)`.
+6. Optional `Strict-Transport-Security: max-age=31536000; includeSubDomains` mounts when `cookie_secure` is `true`.
+7. `Permissions-Policy: camera=(), microphone=(), geolocation=()` is set if absent.
+8. `Referrer-Policy: strict-origin-when-cross-origin` is set if absent.
+9. `X-Frame-Options: SAMEORIGIN` is set if absent.
+10. `X-Content-Type-Options: nosniff` is set if absent.
+11. `CompressionLayer` compresses responses with gzip and brotli (`br`).
+12. `csrf_middleware` (`route_layer`) enforces Fetch Metadata (`Sec-Fetch-Site: cross-site`) and `Origin` checks on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `SLABS_CSRF_ENFORCE=true`. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
+13. `metrics_middleware` (`route_layer`) records per-route request counts, 5xx counts, latency histograms, `slab_file`-tagged `tracing` logs, and `http_5xx`, `panic`, and `slow_request` incidents in `slabs_incidents`.
+14. Per-slab `RequestBodyLimitLayer` and `DefaultBodyLimit` enforce each slab's `SlabDef::max_body_bytes(limit)` override when set, falling back to `SLABS_MAX_BODY_BYTES` (default 4 MiB) on slabs without an override and on built-in routes.
 
 ## `SlabError` HTTP mapping
 

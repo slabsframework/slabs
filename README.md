@@ -29,7 +29,7 @@ Slabs pairs Axum, SQLx, and SQLite WAL with built-in tools for common web applic
 
 ## Learning Slabs
 
-Visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/), read the [documentation](https://sogamoso.github.io/slabs-docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/) to get started. Follow [build your first app](https://sogamoso.github.io/slabs-docs/getting-started/first-app.html) to create a working application in ten minutes.
+Visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/), read the [documentation](https://sogamoso.github.io/slabs-docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/) to get started. Read [anatomy of a Slabs app](https://sogamoso.github.io/slabs-docs/getting-started/anatomy.html) for the project layout, or follow the [create a store tutorial](https://sogamoso.github.io/slabs-docs/tutorials/create-a-store.html) to build a working application end to end.
 
 Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework. Browse complete applications, including Campfire, Fizzy, and Writebook, in the [reference applications repository](https://github.com/sogamoso/slabs-reference-apps). Track version history and upgrade notes on [GitHub Releases](https://github.com/sogamoso/slabs/releases).
 

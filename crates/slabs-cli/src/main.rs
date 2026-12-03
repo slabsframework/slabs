@@ -21,9 +21,11 @@
 //!   validation, optional `SQLite` `EXPLAIN QUERY PLAN` check, Clippy with `-D warnings`, Rustdoc
 //!   with `-D warnings`, doctests, and `cargo nextest` or `cargo test`), or run sub-second
 //!   selective verification on a single slab or git-modified slabs.
-//! - `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]`: deterministically
-//!   parse discovered slabs and jobs into a route, auth, table, and job contract table or JSON
-//!   snapshot, and diff against a saved snapshot or git ref with `[SECURITY]` auth-weakening flags.
+//! - `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>] [--fail-on-auth-downgrade]`:
+//!   deterministically parse discovered slabs and jobs into a route, auth, table, and job contract
+//!   table or JSON snapshot, and diff against a saved snapshot or git ref with `[SECURITY]`
+//!   auth-weakening flags (exiting non-zero with `--fail-on-auth-downgrade` if auth weakens or
+//!   `skip_csrf` is newly enabled).
 //! - `slabs doctor`: check the local Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`,
 //!   `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and run the static security scan summary.
 //! - `slabs deploy init --target <kamal|fly|vps>`: generate zero-downtime `SQLite` + `Litestream`
@@ -53,6 +55,12 @@
 //! - `slabs incidents perf [--url <base_url>] [--token <token>] [--json]`:
 //!   query `GET /_slabs/metrics` (`Accept: application/json`) and print per-route latency percentiles
 //!   ranked slowest first alongside job queue stats and active incident count.
+//! - `slabs docs path`: print the directory containing offline version-matched Markdown
+//!   documentation for the `slabs-framework` version in `Cargo.lock`.
+//! - `slabs docs list`: list all bundled Markdown documentation topics for the installed
+//!   `slabs-framework` version.
+//! - `slabs docs read [topic]`: print `INDEX.md` (when `topic` is omitted) or the matching bundled
+//!   Markdown guide to stdout.
 //!
 //! # Why `slabs fmt` exists
 //!
@@ -496,7 +504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     DbEngine::Postgres => {
                         return Err(
-                            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+                            "PostgreSQL adapter is not enabled in this Slabs release; configure a sqlite:// DATABASE_URL"
                                 .into(),
                         );
                     }
@@ -531,7 +539,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     DbEngine::Postgres => {
                         return Err(
-                            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+                            "PostgreSQL adapter is not enabled in this Slabs release; configure a sqlite:// DATABASE_URL"
                                 .into(),
                         );
                     }
@@ -954,11 +962,11 @@ const MAX_ATTACHMENTS: usize = 3;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
-// Set `SLABS_MAX_BODY_BYTES=20971520` in your environment if you want to accept full 20 MiB uploads.
 pub fn slab() -> SlabDef {{
     SlabDef::post("{route_path}", handle)
         .name("{feature}.{name}")
         .summary("Submit a user bug report with optional attachments")
+        .max_body_bytes(21 * 1024 * 1024)
 }}
 
 #[derive(Debug, Serialize)]
@@ -1738,7 +1746,7 @@ mod tests {{
 use slabs::prelude::*;
 
 pub fn slab() -> SlabDef {{
-    SlabDef::get("/service-worker.js", handle)
+    SlabDef::get("/sw.js", handle)
         .name("pwa.service_worker")
         .summary("Serve the Progressive Web App service worker")
         .public()
@@ -1868,7 +1876,7 @@ mod tests {{
     #[tokio::test]
     async fn serves_service_worker() {{
         let app = crate::test_app().await;
-        let res = app.get("/service-worker.js").await;
+        let res = app.get("/sw.js").await;
         assert_eq!(res.status, StatusCode::OK);
         assert!(res.text().contains("url.origin !== self.location.origin"));
     }}
@@ -4194,7 +4202,7 @@ async fn dump_schema_from_url(database_url: &str) -> Result<String, Box<dyn std:
             Ok(db.dump_schema_sql().await?)
         }
         DbEngine::Postgres => Err(
-            "PostgreSQL adapter is not enabled in Slabs 0.6; configure a sqlite:// DATABASE_URL"
+            "PostgreSQL adapter is not enabled in this Slabs release; configure a sqlite:// DATABASE_URL"
                 .into(),
         ),
     }
@@ -8171,7 +8179,7 @@ description: End-to-end procedure for creating a new self-contained HTTP Transac
 
 # Add a slab
 
-Follow every step in order. Do not create `models/`, `controllers/`, `repositories/`, `services/`, or a central `routes.rs`, and do not edit `src/lib.rs` to wire up routes, jobs, or schedules. See `PRINCIPLES.md` for the design rules behind this layout.
+Follow every step in order. Do not create `models/`, `controllers/`, `repositories/`, `services/`, or a central `routes.rs`, and do not edit `src/lib.rs` to wire up routes, jobs, or schedules. Run `slabs docs read principles` for the design rules behind this layout.
 
 ## 1. Inspect the schema and version-matched docs
 
@@ -8203,7 +8211,7 @@ Structure the file from top to bottom:
    - Use parameterized `sqlx::query` / `sqlx::query_as` only, matching every `?` placeholder 1:1 with `.bind(...)` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts automatically). Never build SQL strings with `format!(` or `+`. Escape FTS5 search terms with `slabs::db::fts5_query`.
    - Enqueue background jobs inside the transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`. Never rely on `ctx.mail.send(...)` being atomic with `tx`; enqueue a job instead.
    - For recurring background jobs in `jobs/<name>.rs`, export `pub fn schedule() -> ScheduleDef`; `slabs-build` auto-discovers it into `collect_schedules()` without editing `src/lib.rs`.
-   - For large uploads and downloads, use streaming blob APIs (`ctx.storage.put_stream(...)` / `put_stream_scoped(...)` and `ctx.storage.get_stream(...)`) paired with `.max_body_bytes(...)` instead of buffering entire files in memory.
+   - For large uploads and downloads, use streaming blob APIs (`ctx.storage.put_stream(...)` / `put_scoped_stream(...)` and `ctx.storage.get_stream(...)`) paired with `.max_body_bytes(...)` instead of buffering entire files in memory.
    - For shared form edits where stale saves could overwrite concurrent changes, use the opt-in **Optimistic Offline Lock** pattern: add `version INTEGER NOT NULL DEFAULT 1` to the table, run `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?`, and return `SlabError::conflict("record was modified by another user")` (`409 Conflict`) when `res.rows_affected() == 0`. Skip this pattern for append-only rows, hot counters, or CRDT collaborative documents.
    - Commit with `tx.commit().await?;`.
    - For HTML responses, render with `maud!`, `html::document(title, &ctx.assets.stylesheet_urls(), &ctx.assets.behavior_urls(), body)`, and `html::render_markdown(&untrusted_md)` for user-authored Markdown. Avoid `PreEscaped(`; if a trusted static snippet requires it, document why on the same or preceding line with `// slabs:allow-raw-html: <reason>`.
@@ -8240,7 +8248,7 @@ description: Procedure for adding SQLite database schema migrations in a Slabs a
 
 # Add a database migration
 
-Follow every step in order so `migrations/`, `schema.sql`, and any `.sqlx/` cache stay consistent and rollbacks remain safe. See `PRINCIPLES.md` for why raw SQL and `schema.sql` are the source of truth.
+Follow every step in order so `migrations/`, `schema.sql`, and any `.sqlx/` cache stay consistent and rollbacks remain safe. Run `slabs docs read principles` for why raw SQL and `schema.sql` are the source of truth.
 
 ## 1. Check existing migrations
 
@@ -8305,13 +8313,13 @@ description: Audit a Slabs application or pull request for common agent and Rust
 
 # Review a slab
 
-Inspect every added or modified file in `slabs/` and `jobs/` against this checklist and `PRINCIPLES.md`. Run `slabs docs read authentication` and `slabs docs read sqlite-wal` when checking version-matched security or indexing rules. Report concrete `file:line` references for every defect found.
+Inspect every added or modified file in `slabs/` and `jobs/` against this checklist. Run `slabs docs read principles` for the architectural rules, and `slabs docs read authentication` or `slabs docs read sqlite-wal` when checking version-matched security or indexing rules. Report concrete `file:line` references for every defect found.
 
 ## Architecture and discovery
 
 - No `models/`, `controllers/`, `repositories/`, `services/`, or central `routes.rs` directories were added.
 - `src/lib.rs` was not edited to register routes, jobs, or recurring schedules (`pub fn schedule() -> ScheduleDef` in `jobs/*.rs` is auto-discovered), and `test_app()` is gated behind `#[cfg(test)]`.
-- Helper files inside `slabs/` or `jobs/` start with `_` (so `slabs-build` skips them) rather than breaking discovery.
+- Helper files inside `slabs/<feature>/` or `jobs/` start with `_` (so `slabs-build` does not require `slab()` or `job()` and excludes them from route/job registration; feature-local `slabs/<feature>/_helpers.rs` is declared as `pub mod _helpers;` for sibling slabs).
 - **Duplication boundary:** duplicate small read queries and DTOs freely across slabs, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
 - Every route path uses Axum 0.8 `{param}` and `{*wildcard}` syntax, never `:param` or `*wildcard`.
 
@@ -8353,7 +8361,7 @@ description: Production deployment, zero-downtime single-writer SQLite rollout, 
 
 # Deploy a Slabs application
 
-Follow this checklist before every production release and keep the rollback steps ready before running the deploy command. See `PRINCIPLES.md` for why Slabs ships as a single static binary backed by SQLite and boring infrastructure.
+Follow this checklist before every production release and keep the rollback steps ready before running the deploy command. Run `slabs docs read principles` for why Slabs ships as a single static binary backed by SQLite and boring infrastructure.
 
 ## 1. Pre-flight verification
 
@@ -8476,7 +8484,7 @@ description: Closed-loop procedure for triaging, reproducing, and fixing product
 
 # Fix an incident
 
-Follow every step in order to turn a production error or slow route into a verified pull request with a co-located regression test. Do not guess across the whole codebase; use the incident metadata to jump straight to the owning slab or job file. See `PRINCIPLES.md` for why each endpoint is a self-contained Transaction Script.
+Follow every step in order to turn a production error or slow route into a verified pull request with a co-located regression test. Do not guess across the whole codebase; use the incident metadata to jump straight to the owning slab or job file. Run `slabs docs read principles` for why each endpoint is a self-contained Transaction Script.
 
 ## 1. Pull active incidents and slowest routes
 
@@ -9145,6 +9153,7 @@ ENV SLABS_ENV=development
 
         let bug_slab = fs::read_to_string(app_dir.join("slabs/support/report_bug.rs")).unwrap();
         assert!(bug_slab.contains("SlabDef::post(\"/support/report_bug\", handle)"));
+        assert!(bug_slab.contains(".max_body_bytes(21 * 1024 * 1024)"));
         assert!(bug_slab.contains("ctx.auth.require_session(&jar).await?"));
         assert!(bug_slab.contains("ctx.rate_limit.check_pair("));
         assert!(bug_slab.contains(".storage"));
@@ -9153,6 +9162,10 @@ ENV SLABS_ENV=development
         assert!(bug_slab.contains("user_bug_report"));
         assert!(bug_slab.contains("pub fn bug_report_form(source_file: &str) -> Markup"));
         assert!(bug_slab.contains("#[cfg(test)]"));
+
+        let sw_slab = fs::read_to_string(app_dir.join("slabs/pwa/service_worker.rs")).unwrap();
+        assert!(sw_slab.contains("SlabDef::get(\"/sw.js\", handle)"));
+        assert!(sw_slab.contains("app.get(\"/sw.js\").await"));
 
         let lib_rs = fs::read_to_string(app_dir.join("src/lib.rs")).unwrap();
         assert!(lib_rs.contains("#[cfg(test)]\npub async fn test_app()"));

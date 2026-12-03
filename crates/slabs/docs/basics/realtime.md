@@ -23,6 +23,7 @@ pub fn slab() -> SlabDef {
     SlabDef::get("/notes/stream", handle)
         .name("realtime.notes_sse")
         .summary("Stream live note HTML fragments over SSE")
+        .public()
 }
 
 async fn handle(State(ctx): State<AppCtx>) -> impl IntoResponse {
@@ -47,18 +48,19 @@ mod tests {
 
 Publish to `ctx.realtime` only after `tx.commit().await?` succeeds. Browsers will never receive an event for a transaction that rolled back.
 
-Update `slabs/notes/create_note.rs`:
+Create `slabs/notes/create_note.rs` to insert a note and broadcast an HTML fragment after commit:
 
 ```rust
 use axum::{extract::State, http::StatusCode, Form};
-use chrono::Utc;
 use serde::Deserialize;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/notes", handle)
         .name("notes.create_note")
         .summary("Insert a note and broadcast it to SSE subscribers")
+        .public()
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,7 +107,7 @@ Returning `StatusCode::NO_CONTENT` from the form post lets the SSE stream insert
 
 ## Step 3. Connect HTMX SSE in your page slab
 
-In `slabs/notes/list_notes.rs`, add `hx-ext="sse"`, `sse-connect="/notes/stream"`, and `sse-swap="note_created"` to the list container:
+In a page slab such as `slabs/notes/list_notes.rs`, add `hx-ext="sse"`, `sse-connect="/notes/stream"`, and `sse-swap="note_created"` to the list container:
 
 ```rust
 section id="notes-list"
@@ -191,7 +193,7 @@ async fn create_note_broadcasts_html_fragment() {
     let mut rx = app.ctx.realtime.subscribe("notes:global");
 
     let res = app
-        .post_form("/notes", &[("body", "Broadcast test")])
+        .post_form_with_cookie("/notes", "", "body=Broadcast+test")
         .await;
     assert_eq!(res.status, axum::http::StatusCode::NO_CONTENT);
 
@@ -205,4 +207,4 @@ Run `mise exec -- cargo nextest run` to verify the test passes, then open two br
 
 ## Using an AI coding agent?
 
-When adding new live endpoints or auditing HTMX and SSE handlers in your own app, point your agent at the bundled `add-slab` and `review-slab` skills in `.agents/skills/`. See [Use Slabs agent skills in your workflow](../operations/agent-skills.md) for details.
+When adding new live endpoints or auditing HTMX and SSE handlers in your own app, point your agent at the bundled `add-slab` and `review-slab` skills in `.agents/skills/`. See [Use Slabs agent skills in your workflow](../getting-started/agent-skills.md) for details.

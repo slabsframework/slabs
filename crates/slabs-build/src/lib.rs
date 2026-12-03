@@ -5,9 +5,9 @@
 //! - [`discover`]: a single-call `build.rs` entry point that scans `slabs/<feature>/*.rs` and
 //!   `jobs/*.rs` under `CARGO_MANIFEST_DIR` and writes `$OUT_DIR/discovered_slabs.rs`.
 //! - Generated items in `$OUT_DIR/discovered_slabs.rs` (included via `slabs::discover_slabs!()`):
-//!   - `pub mod discovered_slabs`: one submodule per feature directory containing `#[path = "..."] pub mod <stem>;` for each discovered slab.
+//!   - `pub mod discovered_slabs`: one submodule per feature directory containing `#[path = "..."] pub mod <stem>;` for each discovered slab and any `_`-prefixed feature-local helper module (such as `_helpers.rs`).
 //!   - `pub mod discovered_jobs`: `#[path = "..."] pub mod <stem>;` for each discovered job.
-//!   - `pub fn collect_slabs() -> Vec<::slabs::SlabDef>`: calls `slab()` on every discovered slab in sorted order.
+//!   - `pub fn collect_slabs() -> Vec<::slabs::SlabDef>`: calls `slab()` on every discovered slab in sorted order (excluding `_`-prefixed helper modules).
 //!   - `pub fn collect_jobs() -> Vec<::slabs::JobDef>`: calls `job()` on every discovered job in sorted order.
 //!   - `pub fn collect_schedules() -> Vec<::slabs::ScheduleDef>`: calls `schedule()` on every discovered job file exporting a top-level `pub fn schedule() -> ScheduleDef` in sorted order.
 //!
@@ -17,11 +17,13 @@
 //! - Every file at `slabs/<feature>/<action>.rs` must expose `pub fn slab() -> SlabDef`.
 //! - Every file at `jobs/<name>.rs` must expose `pub fn job() -> JobDef`, and may optionally expose
 //!   `pub fn schedule() -> ScheduleDef` to auto-register a recurring schedule via `collect_schedules()`.
-//! - Feature names and file stems must match `^[a-z][a-z0-9_]*$` and must not be Rust strict or
+//! - Feature names and slab/job file stems must match `^[a-z][a-z0-9_]*$` and must not be Rust strict or
 //!   reserved keywords.
-//! - [`discover`] skips feature directories whose names start with `.` or `_`, skips `.rs`
-//!   files named `mod.rs` or starting with `_`, and skips symlinks. Use a leading `_` (such as
-//!   `_helpers.rs`) for private files that do not export `slab()` or `job()`.
+//! - `_`-prefixed `.rs` files inside `slabs/<feature>/` (such as `slabs/<feature>/_helpers.rs`) are
+//!   declared as `pub mod _helpers;` inside `discovered_slabs::<feature>` so sibling slabs can import
+//!   them via `super::_helpers::...`, without calling `slab()` or registering them in `collect_slabs()`.
+//! - [`discover`] skips feature directories whose names start with `.` or `_`, skips `mod.rs`,
+//!   skips `_`-prefixed files in `jobs/`, and skips symlinks.
 //! - [`discover`] emits `cargo:rerun-if-changed` directives for `slabs/`, `jobs/`, each feature
 //!   directory, and every discovered `.rs` file (rejecting paths with CR/LF characters).
 //! - `cargo fmt` does not traverse files included from `OUT_DIR` via `include!`, so run `slabs fmt`
@@ -62,12 +64,19 @@ struct DiscoverOutput {
     code: String,
 }
 
+#[derive(Debug, Default)]
+struct DiscoveredFeature {
+    helpers: Vec<(String, PathBuf)>,
+    scripts: Vec<(String, PathBuf)>,
+}
+
 /// Scan `slabs/<feature>/*.rs` and `jobs/*.rs` under `CARGO_MANIFEST_DIR` and write `$OUT_DIR/discovered_slabs.rs`.
 ///
-/// Skips directories starting with `.` or `_`, skips `.rs` files named `mod.rs` or starting
-/// with `_`, and skips symlinks. Validates identifiers against `^[a-z][a-z0-9_]*$` (rejecting
-/// Rust keywords), ensures canonicalized paths stay inside `CARGO_MANIFEST_DIR`, and rejects
-/// paths containing CR or LF before emitting `cargo:rerun-if-changed` directives.
+/// Skips directories starting with `.` or `_`, skips `mod.rs`, skips `_`-prefixed files in
+/// `jobs/`, and skips symlinks. Declares `_`-prefixed `.rs` files in `slabs/<feature>/` as
+/// feature-local modules without registering them in `collect_slabs()`. Validates identifiers,
+/// ensures canonicalized paths stay inside `CARGO_MANIFEST_DIR`, and rejects paths containing
+/// CR or LF before emitting `cargo:rerun-if-changed` directives.
 pub fn discover() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"));
@@ -100,7 +109,7 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
     out.rerun_paths.push(validate_cargo_path(&slabs_root)?);
     out.rerun_paths.push(validate_cargo_path(&jobs_root)?);
 
-    let mut features: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+    let mut features: BTreeMap<String, DiscoveredFeature> = BTreeMap::new();
     if let Some(slabs_dir) = check_non_symlink_dir(&slabs_root, &canonical_manifest, &mut out)? {
         let mut entries: Vec<PathBuf> = fs::read_dir(&slabs_dir)
             .map_err(|e| format!("failed to read `{}`: {e}", slabs_dir.display()))?
@@ -129,6 +138,7 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
                 .collect();
             dir_entries.sort();
 
+            let mut helpers = Vec::new();
             let mut scripts = Vec::new();
             for entry in dir_entries {
                 let Ok(meta) = fs::symlink_metadata(&entry) else {
@@ -163,7 +173,14 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
                 let Some(stem) = entry.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if stem == "mod" || stem.starts_with('_') {
+                if stem == "mod" {
+                    continue;
+                }
+                if stem.starts_with('_') {
+                    validate_helper_ident(stem, &entry)?;
+                    ensure_within_manifest(&entry, &canonical_manifest)?;
+                    out.rerun_paths.push(validate_cargo_path(&entry)?);
+                    helpers.push((stem.to_string(), entry));
                     continue;
                 }
                 validate_ident("slab file", stem, &entry)?;
@@ -172,8 +189,11 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
                 scripts.push((stem.to_string(), entry));
             }
 
-            if !scripts.is_empty() {
-                features.insert(feature_name.to_string(), scripts);
+            if !scripts.is_empty() || !helpers.is_empty() {
+                features.insert(
+                    feature_name.to_string(),
+                    DiscoveredFeature { helpers, scripts },
+                );
             }
         }
     }
@@ -230,13 +250,21 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
         "/// Auto-discovered HTTP Transaction Script modules (`slabs/<feature>/*.rs`).\n",
     );
     code.push_str("pub mod discovered_slabs {\n");
-    for (feature, scripts) in &features {
+    for (feature, discovered) in &features {
         let _ = writeln!(
             code,
             "    /// Transaction scripts for the `{feature}` feature."
         );
         let _ = writeln!(code, "    pub mod {feature} {{");
-        for (stem, path) in scripts {
+        for (stem, path) in &discovered.helpers {
+            let _ = writeln!(
+                code,
+                "        /// Feature-local helper module `{feature}.{stem}`."
+            );
+            let _ = writeln!(code, "        #[path = {:?}]", normalize_path(path));
+            let _ = writeln!(code, "        pub mod {stem};");
+        }
+        for (stem, path) in &discovered.scripts {
             let _ = writeln!(
                 code,
                 "        /// Auto-discovered transaction script `{feature}.{stem}`."
@@ -261,8 +289,8 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
     code.push_str("#[must_use]\n");
     code.push_str("pub fn collect_slabs() -> Vec<::slabs::SlabDef> {\n");
     code.push_str("    vec![\n");
-    for (feature, scripts) in &features {
-        for (stem, _) in scripts {
+    for (feature, discovered) in &features {
+        for (stem, _) in &discovered.scripts {
             let _ = writeln!(code, "        discovered_slabs::{feature}::{stem}::slab(),");
         }
     }
@@ -356,6 +384,30 @@ fn validate_ident(kind: &str, name: &str, path: &Path) -> Result<(), String> {
     } else {
         Err(format!(
             "invalid {kind} name `{name}` at `{}`: must match ^[a-z][a-z0-9_]*$ and not be a Rust keyword",
+            path.display()
+        ))
+    }
+}
+
+fn is_valid_helper_ident(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('_') else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .any(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn validate_helper_ident(name: &str, path: &Path) -> Result<(), String> {
+    if is_valid_helper_ident(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid helper module name `{name}` at `{}`: must start with `_` followed by lowercase ASCII letters, digits, or `_`",
             path.display()
         ))
     }
@@ -838,5 +890,50 @@ pub fn schedule() {}
         assert!(!file_exports_schedule(
             "#[cfg(test)]\n#[allow(dead_code)]\npub fn schedule() {}"
         ));
+    }
+
+    #[test]
+    fn declares_underscore_helper_modules_without_registering_in_collect_slabs() {
+        let root = make_temp_dir("helpers");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(root.join("slabs/rooms")).unwrap();
+
+        fs::write(
+            root.join("slabs/rooms/_helpers.rs"),
+            "pub fn normalize_name(s: &str) -> String { s.trim().to_string() }",
+        )
+        .unwrap();
+        fs::write(root.join("slabs/rooms/create_room.rs"), "pub fn slab() {}").unwrap();
+
+        let res = discover_in(&root, &out).unwrap();
+        assert!(res.code.contains("pub mod rooms {"));
+        assert!(res.code.contains("pub mod _helpers;"));
+        assert!(res.code.contains("pub mod create_room;"));
+        assert!(res
+            .code
+            .contains("discovered_slabs::rooms::create_room::slab(),"));
+        assert!(!res.code.contains("_helpers::slab()"));
+        assert!(res
+            .rerun_paths
+            .iter()
+            .any(|path| path.ends_with("slabs/rooms/_helpers.rs")
+                || path.ends_with("slabs\\rooms\\_helpers.rs")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_invalid_helper_module_name() {
+        let root = make_temp_dir("bad_helper");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(root.join("slabs/rooms")).unwrap();
+        fs::write(root.join("slabs/rooms/_.rs"), "pub fn x() {}").unwrap();
+
+        let err = discover_in(&root, &out).unwrap_err();
+        assert!(err.contains("invalid helper module name"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

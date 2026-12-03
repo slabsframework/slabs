@@ -4,6 +4,63 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-03
+
+### Added
+
+- **Explicit public route enforcement (`SlabDef::public()` and `missing-auth-guard`):** Added `SlabDef::public()` and `RouteMeta::public` in `slabs-http` and `slabs-core`. `slabs check` now fails with `missing-auth-guard` on any slab that neither calls an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) nor declares `.public()`.
+- **CI auth-downgrade gate (`slabs manifest --fail-on-auth-downgrade`):** Exits non-zero when `slabs manifest --diff` detects a weakened auth guard or newly enabled `skip_csrf`.
+- **Typed `AppConfig` builder methods (`slabs-core`):** Added fluent `with_*` setters (`with_bind_addr`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`).
+- **Fail-closed unknown `SLABS_*` environment variable detection (`slabs-core`):** Added `AppConfig::unknown_slabs_env_vars` and `unknown_slabs_env_vars_from`. `AppConfig::validate` rejects unrecognized `SLABS_*` variables in `staging` and `production` and warns in development.
+- **Offline docs discovery in `slabs-framework`:** Documented `slabs docs path`, `slabs docs list`, and `slabs docs read <topic>` in crate rustdocs and bundled skills.
+
+## [0.8.0] - 2026-12-03
+
+### Added
+
+- **Offline version-matched documentation (`slabs docs`):** Bundled framework Markdown guides inside `slabs-framework` (`docs/INDEX.md` and topic guides) and added `slabs docs path`, `slabs docs list`, and `slabs docs read [topic]` to read guides matching `Cargo.lock` offline.
+- **Zero-downtime signing key rotation (`SLABS_PREVIOUS_SECRET_KEYS`):** Added `previous_secret_keys` to `AppConfig` and `Auth` so existing session cookies and signed tokens verify against prior keys while new values sign with `SLABS_SECRET_KEY`.
+- **`slabs-test` auth and assertion helpers:** Added `TestApp::acting_as`, `TestApp::acting_as_bearer`, and chainable `TestResponse` assertions (`assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_redirect`, `assert_contains`, `assert_header`).
+- **Lean dev profile in `slabs new app`:** Generated `Cargo.toml` sets `[profile.dev.package."*"] debug = false` to cut debug build disk usage and link times.
+
+## [0.7.2] - 2026-12-03
+
+### Changed
+
+- **Cross-harness agent skills:** `slabs new app` writes canonical skills to `.agents/skills/` and symlinks `.claude/skills` so Claude Code, Codex, Cursor, and GitHub Copilot share one set of skills, with a byte-for-byte parity test against `skills/*/SKILL.md`.
+- **Renamed `DOCTRINE.md` to `PRINCIPLES.md`** and aligned skill references and rustdoc comments.
+
+## [0.7.1] - 2026-12-03
+
+### Added
+
+- **Automatic `schema.sql` sync and drift check:** `slabs db migrate` refreshes domain-only `schema.sql` automatically in local development (skip with `--no-dump` or `SLABS_ENV=staging|production`), `slabs db dump-schema` generates `schema.sql` deterministically offline from `migrations/`, and `slabs check` catches `schema.sql` drift (`[SCHEMA]`).
+
+## [0.7.0] - 2026-12-03
+
+### Added
+
+- **UTC-timestamped migrations (`slabs new migration <name>`):** Generates `migrations/<YYYYMMDDHHMMSS>_<slug>.sql` so parallel agents do not collide on migration numbers.
+- **Compile-time schedule discovery (`collect_schedules()`):** `slabs-build` scans `jobs/*.rs` for top-level `pub fn schedule() -> ScheduleDef` outside comments, strings, and `#[cfg(test)]` blocks and generates `collect_schedules()`.
+- **Domain-only `schema.sql`:** `Db::dump_schema_sql` excludes framework `slabs_*` system tables so `schema.sql` reflects application tables only.
+- **Static SQL bind checks and IDOR heuristics (`slabs-cli`):** `[sql]` verifies `?` placeholder counts match `.bind(...)` calls 1:1, `[security]` warns on unguarded parameterized domain queries (`possible-idor`, suppressible with `// slabs:allow-unscoped: <reason>`), and `slabs check --changed` / `--slab` fail when a targeted slab has zero tests (`--no-tests=fail`).
+
+## [0.6.0] - 2026-12-03
+
+### Added
+
+- **Explicit `DbAdapter` / `SqliteAdapter` boundary (`slabs-db`):** Separated the SQLite WAL adapter behind `DbAdapter` and failed closed on `postgres://` URLs with `SlabError::BadRequest` instead of opening a stray SQLite file.
+- **Automatic background housekeeping (`slabs-jobs`, `slabs-http`):** Added `SLABS_JOB_RETENTION_DAYS` (default `7`, `0` disables) and background housekeeping that prunes expired sessions, magic links, cache rows, completed jobs, and stale incidents.
+- **Streaming blob storage (`slabs-storage`):** Added `Storage::put_stream`, `Storage::put_scoped_stream`, `Storage::get_stream`, `Storage::get_scoped_stream`, and `BlobMeta::into_safe_stream_response`, enforcing `SLABS_MAX_BLOB_BYTES` while streaming.
+- **Per-slab body size limits (`slabs-http`):** Added `SlabDef::max_body_bytes(usize)` so individual upload or webhook slabs can override `SLABS_MAX_BODY_BYTES`.
+- **Full offline SQL validation (`slabs check`):** Added `Db::validate_sql_statement` and automatic `[sql]` syntax, table, and column verification for `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `WITH` literals in `slabs/` and `jobs/`.
+
+## [0.5.1] - 2026-12-03
+
+### Added
+
+- **PaaS ergonomics (`slabs-core`, `slabs-http`, `slabs-cli`):** Honored `PORT` when `SLABS_BIND` is unset, added `SLABS_MAIL_FROM` support, detected PaaS git SHA environment variables (`RAILWAY_GIT_COMMIT_SHA`, `RENDER_GIT_COMMIT`, `FLY_IMAGE_REF`), and updated the generated `Dockerfile` entrypoint to drop privileges via `setpriv`.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

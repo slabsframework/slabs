@@ -5,35 +5,48 @@ Read any topic directly with `slabs docs read <topic>` or open the files below.
 
 ## Introduction
 
-- `introduction.md`: Slabs documentation
+- `introduction.md`: Introduction
 
 ## Getting Started
 
-- `getting-started/first-app.md`: Build your first Slabs app in 10 minutes
-- `getting-started/principles.md`: Architectural principles
-- `getting-started/directory-structure.md`: Directory structure and Transaction Scripts
+- `getting-started/anatomy.md`: Anatomy of a Slabs application
+- `getting-started/configuration.md`: Configuration
+- `getting-started/agent-skills.md`: Use Slabs agent skills in your workflow
 - `getting-started/development.md`: Development, checks, and CI
 - `getting-started/deployment.md`: Deployment and PWA
 
+## Architectural Principles
+
+- `architecture/principles.md`: Architectural principles
+- `architecture/directory-structure.md`: Directory structure and Transaction Scripts
+- `architecture/request-lifecycle.md`: Request lifecycle
+
 ## The Basics
 
+- `basics/routing-and-slabs.md`: Routing and slabs
 - `basics/html-and-frontend.md`: HTML over the wire with Maud, Tailwind v4, Basecoat, HTMX, and Alpine
 - `basics/realtime.md`: Add live updates with SSE, HTMX, and Idiomorph
 
 ## Database
 
+- `database/sql-and-migrations.md`: Raw SQL, migrations, and schema
 - `database/sqlite-wal.md`: SQLite WAL split pools and `BEGIN IMMEDIATE`
-- `database/sql-and-migrations.md`: Verify raw SQL offline, at compile time, and with SQLite
-- `database/transactions-and-jobs.md`: Write an atomic transaction with a background job
+
+## Digging Deeper
+
+- `digging-deeper/transactions-and-jobs.md`: Write an atomic transaction with a background job
+- `digging-deeper/incidents-and-performance.md`: Track incidents, bug reports, and performance
 
 ## Security
 
 - `security/authentication.md`: Authenticate with sessions, magic links, and Bearer tokens
 
-## Operations and AI Agents
+## Tutorials
 
-- `operations/incidents-and-performance.md`: Track incidents, bug reports, and performance
-- `operations/agent-skills.md`: Use Slabs agent skills in your workflow
+- `tutorials/create-a-store.md`: Create a store
+- `tutorials/sign-up-and-settings.md`: Sign up and settings
+- `tutorials/user-wishlists.md`: User wishlists
+- `tutorials/product-reviews.md`: Product reviews
 
 ## Reference
 

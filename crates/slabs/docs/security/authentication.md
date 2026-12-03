@@ -49,9 +49,9 @@ Create a user and session cookie atomically inside one transaction:
 ```rust
 use axum::{extract::State, http::StatusCode, Json};
 use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use serde::Deserialize;
 use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
 
 #[derive(Debug, Deserialize)]
 pub struct SignUpInput {
@@ -166,7 +166,7 @@ async fn handle(
 
 Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `slabs-html`, and `slabs-storage`:
 
-- Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. Requests authenticated with `Authorization: Bearer` and inbound webhook paths (`/webhooks*`, `/api/webhooks*`) are exempt.
+- Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
 - For explicit double-submit form tokens, call `html::csrf_token(&ctx.auth, &session.id)` when rendering and `html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?` on submission.
 - `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. For deliberate external URLs, call `redirect_external(url)` explicitly.
@@ -286,16 +286,27 @@ async fn handle(
 
 ## Enforce rate limits with proxy-aware client IPs
 
-Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler. When a key exceeds `max_requests` within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
+Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler, or call `ctx.rate_limit.check_pair(ip_key, ip_limit, account_key, account_limit, window_secs)?` to enforce both per-IP and per-account budgets in one step. When a key exceeds its limit within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
 
-For unauthenticated endpoints such as login or password reset, extract the caller IP with `client_ip(&headers, peer, ctx.config.trust_proxy)`:
+For unauthenticated endpoints such as login or password reset, extract the caller IP with the `ClientIp` extractor (which delegates to `client_ip(&headers, peer, ctx.config.trust_proxy)`):
 
 ```rust
-use axum::extract::ConnectInfo;
-use std::net::SocketAddr;
-
-let ip = client_ip(&headers, Some(peer), ctx.config.trust_proxy);
-ctx.rate_limit.check(&format!("auth:signin:{ip}"), 10, 300)?;
+async fn handle(
+    State(ctx): State<AppCtx>,
+    ClientIp(ip): ClientIp,
+    Json(input): Json<SignInInput>,
+) -> SlabResult<StatusCode> {
+    let email = input.email.trim().to_lowercase();
+    ctx.rate_limit.check_pair(
+        &format!("auth:signin:ip:{ip}"),
+        20,
+        &format!("auth:signin:email:{email}"),
+        5,
+        300,
+    )?;
+    // Verify credentials and create a session...
+    Ok(StatusCode::OK)
+}
 ```
 
 When `SLABS_TRUST_PROXY=false` (the default), `client_ip` ignores forwarding headers and uses the socket peer address so callers cannot spoof `X-Forwarded-For`. When `SLABS_TRUST_PROXY=true` behind a trusted reverse proxy (such as `kamal-proxy`, Fly Proxy, or Caddy), `client_ip` reads `CF-Connecting-IP`, `Fly-Client-IP`, or the rightmost valid IP in `X-Forwarded-For`.
