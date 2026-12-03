@@ -9,11 +9,9 @@
 //!   - `GET /health/live`: liveness probe returning `200 OK` JSON `{"status": "ok"}`.
 //!   - `GET /health/ready`: readiness probe returning `503 Service Unavailable` when draining or when `SELECT 1` on the read pool fails, otherwise `200 OK`.
 //!   - `GET /_slabs/metrics`: Prometheus text (or JSON when `Accept: application/json`) metrics covering HTTP counts, per-route latency histograms (`p50`/`p95`/`p99`), open incident count, job queue stats, and active realtime topics. In staging/production, returns `404` unless `metrics_token` is set, and requires `Authorization: Bearer <token>` in constant time.
-//!   - `GET /_slabs/incidents`, `GET /_slabs/incidents/ui`, `GET /_slabs/incidents/{id}`, `GET /_slabs/incidents/{id}/attachments/{blob_id}`, `POST /_slabs/incidents/{id}/claim`, `POST /_slabs/incidents/{id}/link`, `POST /_slabs/incidents/{id}/ignore`, and `POST /_slabs/incidents/{id}/resolve`: operator dashboard, attachment download, and agent-oriented runtime incident endpoints guarded by dev/test mode, constant-time `SLABS_METRICS_TOKEN`, or an authenticated admin session.
-//!   - `POST /_slabs/client-errors`: rate-limited (20 req/60s per IP, 4 KiB cap) browser/HTMX error beacon recording `client_error` incidents with query strings stripped.
-//!   - `POST /_slabs/bug-reports`: feature-gated (`SLABS_BUG_REPORTER`), rate-limited (10 req/300s) multipart user bug reporter storing optional screenshots and attachments in `ctx.storage` and recording `user_bug_report` incidents.
+//!   - `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, `GET /_slabs/incidents/{id}/attachments/{blob_id}`, and `POST /_slabs/incidents/{id}/resolve`: agent-oriented runtime incident inbox guarded by dev/test mode or constant-time `SLABS_METRICS_TOKEN` (`Authorization: Bearer <token>`).
 //!   - Dev/test only (`env.is_dev_or_test()`): `GET /_slabs/manifest`, `GET /_slabs/openapi.json`, and `GET /_slabs/mail`.
-//!   - `GET /_slabs/vendor/{*path}`: serves embedded `basecoat.min.css` (with `@view-transition { navigation: auto; }`), `basecoat.min.js`, `htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`, `alpine.min.js`, `sw-register.js`, `slabs-telemetry.js`, and `slabs-bug-report.js` with `ETag` and `Cache-Control: public, max-age=86400`.
+//!   - `GET /_slabs/vendor/{*path}`: serves embedded `basecoat.min.css` (with `@view-transition { navigation: auto; }`), `basecoat.min.js`, `htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`, `alpine.min.js`, and `sw-register.js` with `ETag` and `Cache-Control: public, max-age=86400`.
 //!   - `GET /assets/{hash}/{*path}`: serves content-hashed static files from `ctx.assets` with `Cache-Control: public, max-age=31536000, immutable` and a sandbox CSP on SVG/HTML/XHTML assets.
 //!
 //! # Agent invariants
@@ -53,10 +51,7 @@
 
 use axum::{
     body::Bytes,
-    extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Multipart, Path, Query,
-        Request, State,
-    },
+    extract::{ConnectInfo, FromRequestParts, MatchedPath, Path, Query, Request, State},
     handler::Handler,
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
@@ -64,7 +59,6 @@ use axum::{
     routing::{delete, get, patch, post, put, MethodRouter},
     Json, Router,
 };
-use axum_extra::extract::CookieJar;
 use chrono::{SecondsFormat, Utc};
 use futures_util::{future::BoxFuture, FutureExt as _};
 use hmac::{Hmac, Mac as _};
@@ -104,14 +98,6 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MAX_RATE_LIMIT_ENTRIES: usize = 50_000;
 const RATE_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_CLIENT_ERROR_BYTES: usize = 4 * 1024;
-const MIN_BUG_DESCRIPTION_CHARS: usize = 3;
-const MAX_BUG_DESCRIPTION_CHARS: usize = 4_000;
-const MAX_BUG_SOURCE_FILE_CHARS: usize = 200;
-const MAX_BUG_METADATA_BYTES: usize = 16 * 1024;
-const MAX_BUG_SCREENSHOT_BYTES: usize = 5 * 1024 * 1024;
-const MAX_BUG_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
-const MAX_BUG_ATTACHMENTS: usize = 3;
 const INCIDENT_PROTOCOL_VERSION: &str = "slabs.incident.v1";
 const MAX_TRACKED_ROUTES: usize = 2048;
 const LATENCY_BUCKETS_MS: [u64; 8] = [10, 25, 50, 100, 250, 500, 1000, 2500];
@@ -119,38 +105,6 @@ const BASECOAT_CSS: &str = concat!(
     "@view-transition { navigation: auto; }\n",
     include_str!("../assets/vendor/basecoat.min.css")
 );
-const SLABS_TELEMETRY_JS: &str = r#"(function () {
-  if (typeof window === "undefined" || window.__slabsTelemetryInstalled) return;
-  window.__slabsTelemetryInstalled = true;
-  function report(kind, message, detail) {
-    try {
-      var body = JSON.stringify({
-        kind: kind,
-        message: String(message || "client error").slice(0, 512),
-        path: window.location ? window.location.pathname : "/",
-        detail: detail ? String(detail).slice(0, 1024) : null
-      });
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon("/_slabs/client-errors", new Blob([body], { type: "application/json" }));
-      }
-    } catch (_) {}
-  }
-  window.addEventListener("error", function (e) {
-    var loc = e.filename ? e.filename + ":" + e.lineno + ":" + e.colno : null;
-    report("onerror", e.message || "Script error", loc);
-  });
-  window.addEventListener("unhandledrejection", function (e) {
-    var r = e.reason;
-    report("unhandledrejection", (r && r.message) || String(r || "Unhandled promise rejection"), r && r.stack);
-  });
-  ["htmx:targetError", "htmx:swapError"].forEach(function (ev) {
-    document.addEventListener(ev, function (e) {
-      var d = e.detail || {};
-      report(ev, d.error || ev, d.target ? String(d.target) : null);
-    });
-  });
-})();
-"#;
 
 /// Generates time-sortable prefixed ULID `X-Request-Id` headers (`req_01j...`).
 #[derive(Clone, Default)]
@@ -911,7 +865,8 @@ impl JobRegistry {
     /// Dispatch a claimed [`JobRecord`] to its registered handler.
     ///
     /// If the stored JSON payload cannot be parsed (a poison pill), immediately dead-letters the
-    /// job via [`Jobs::mark_dead`] before returning an error so it cannot stall the queue.
+    /// job via [`Jobs::mark_dead`], records a `job_dead` incident (firing the incident webhook on
+    /// `Opened` or `Reopened`), and returns an error so it cannot stall the queue.
     pub async fn dispatch(&self, ctx: &AppCtx, job: &JobRecord) -> SlabResult<()> {
         let Some(def) = self.handlers.get(&job.job_name) else {
             return Err(SlabError::not_found(format!(
@@ -925,6 +880,7 @@ impl JobRegistry {
             Err(e) => {
                 let msg = format!("invalid job payload: {e}");
                 let _ = ctx.jobs.mark_dead(&job.id, &msg).await;
+                record_poison_pill_job_incident(ctx, job, &msg).await;
                 return Err(SlabError::bad_request(msg));
             }
         };
@@ -949,6 +905,7 @@ impl JobRegistry {
             Err(e) => {
                 let msg = format!("invalid job payload: {e}");
                 let _ = ctx.jobs.mark_dead(&record.id, &msg).await;
+                record_poison_pill_job_incident(ctx, &record, &msg).await;
                 return Err(SlabError::bad_request(msg));
             }
         };
@@ -1008,6 +965,7 @@ impl JobRegistry {
             Some(ctx.incidents.clone()),
             ctx.config.slow_job_ms,
             ctx.config.git_sha.clone(),
+            ctx.config.incident_stale_days,
         )
     }
 
@@ -1090,7 +1048,6 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
 
     let mut grouped: BTreeMap<String, MethodRouter<AppCtx>> = BTreeMap::new();
     let mut skip_csrf_routes: HashSet<(String, String)> = HashSet::new();
-    skip_csrf_routes.insert(("POST".to_owned(), "/_slabs/client-errors".to_owned()));
     for slab in slabs {
         if slab.skip_csrf {
             skip_csrf_routes.insert((slab.method.to_ascii_uppercase(), slab.path.clone()));
@@ -1132,26 +1089,14 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         .route("/_slabs/health", get(health_handler))
         .route("/_slabs/metrics", get(metrics_handler))
         .route("/_slabs/incidents", get(list_incidents_handler))
-        .route("/_slabs/incidents/ui", get(incidents_ui_handler))
         .route("/_slabs/incidents/{id}", get(get_incident_handler))
-        .route("/_slabs/incidents/{id}/claim", post(claim_incident_handler))
-        .route("/_slabs/incidents/{id}/link", post(link_incident_handler))
-        .route(
-            "/_slabs/incidents/{id}/ignore",
-            post(ignore_incident_handler),
-        )
-        .route(
-            "/_slabs/incidents/{id}/resolve",
-            post(resolve_incident_handler),
-        )
         .route(
             "/_slabs/incidents/{id}/attachments/{blob_id}",
             get(incident_attachment_handler),
         )
-        .route("/_slabs/client-errors", post(client_errors_handler))
         .route(
-            "/_slabs/bug-reports",
-            post(bug_reports_handler).layer(DefaultBodyLimit::disable()),
+            "/_slabs/incidents/{id}/resolve",
+            post(resolve_incident_handler),
         )
         .route("/_slabs/vendor/basecoat.min.css", get(vendor_basecoat_css))
         .route("/_slabs/vendor/basecoat.min.js", get(vendor_basecoat_js))
@@ -1163,14 +1108,6 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         )
         .route("/_slabs/vendor/alpine.min.js", get(vendor_alpine_js))
         .route("/_slabs/vendor/sw-register.js", get(vendor_sw_register_js))
-        .route(
-            "/_slabs/vendor/slabs-telemetry.js",
-            get(vendor_slabs_telemetry_js),
-        )
-        .route(
-            "/_slabs/vendor/slabs-bug-report.js",
-            get(vendor_slabs_bug_report_js),
-        )
         .route("/assets/{hash}/{*path}", get(serve_asset_handler));
 
     if ctx.config.env.is_dev_or_test() {
@@ -1394,6 +1331,31 @@ async fn record_and_notify_incident(ctx: &AppCtx, input: IncidentInput) -> Optio
     Some(record)
 }
 
+async fn record_poison_pill_job_incident(ctx: &AppCtx, job: &JobRecord, msg: &str) {
+    let input = IncidentInput {
+        kind: "job_dead".into(),
+        source_file: format!("jobs/{}.rs", job.job_name),
+        route_pattern: Some(job.job_name.clone()),
+        status_code: None,
+        error_message: msg.to_owned(),
+        detail: Some(format!(
+            "job {} ({}) dead-lettered due to invalid JSON payload: {msg}",
+            job.id, job.job_name
+        )),
+        context_json: json!({
+            "job_id": job.id,
+            "job_type": job.job_name,
+            "attempts": job.attempts,
+            "max_attempts": job.max_attempts,
+            "env": ctx.config.env.as_str(),
+            "git_sha": ctx.config.git_sha,
+        }),
+        git_sha: ctx.config.git_sha.clone(),
+        custom_fingerprint: None,
+    };
+    let _ = record_and_notify_incident(ctx, input).await;
+}
+
 async fn metrics_middleware(State(ctx): State<AppCtx>, request: Request, next: Next) -> Response {
     let method = request.method().as_str().to_owned();
     let raw_path = request.uri().path().to_owned();
@@ -1440,6 +1402,16 @@ async fn metrics_middleware(State(ctx): State<AppCtx>, request: Request, next: N
             );
 
             if is_5xx {
+                tracing::error!(
+                    slab_file = %source_file,
+                    method = %method,
+                    route = %route_pattern,
+                    status = status.as_u16(),
+                    latency_ms = elapsed_ms,
+                    request_id = %request_id,
+                    git_sha = ctx.config.git_sha.as_deref().unwrap_or(""),
+                    "HTTP 5xx response"
+                );
                 let input = IncidentInput {
                     kind: "http_5xx".into(),
                     source_file: source_file.clone(),
@@ -1470,6 +1442,16 @@ async fn metrics_middleware(State(ctx): State<AppCtx>, request: Request, next: N
             }
 
             if is_slow {
+                tracing::warn!(
+                    slab_file = %source_file,
+                    method = %method,
+                    route = %route_pattern,
+                    status = status.as_u16(),
+                    latency_ms = elapsed_ms,
+                    request_id = %request_id,
+                    git_sha = ctx.config.git_sha.as_deref().unwrap_or(""),
+                    "slow HTTP request"
+                );
                 let input = IncidentInput {
                     kind: "slow_request".into(),
                     source_file,
@@ -1508,10 +1490,13 @@ async fn metrics_middleware(State(ctx): State<AppCtx>, request: Request, next: N
                 !raw_path.starts_with("/_slabs/") && elapsed_ms >= ctx.config.slow_request_ms;
 
             tracing::error!(
+                slab_file = %source_file,
                 method = %method,
                 route = %route_pattern,
-                source_file = %source_file,
+                status = StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                latency_ms = elapsed_ms,
                 request_id = %request_id,
+                git_sha = ctx.config.git_sha.as_deref().unwrap_or(""),
                 panic = %panic_msg,
                 "HTTP handler panicked"
             );
@@ -1591,10 +1576,9 @@ async fn csrf_middleware(State(state): State<CsrfState>, request: Request, next:
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| request.uri().path(), MatchedPath::as_str);
-    if matched_path == "/_slabs/client-errors"
-        || state
-            .skip_routes
-            .contains(&(method, matched_path.to_owned()))
+    if state
+        .skip_routes
+        .contains(&(method, matched_path.to_owned()))
     {
         return next.run(request).await;
     }
@@ -1720,20 +1704,20 @@ async fn health_ready_handler(State(ctx): State<AppCtx>) -> Response {
     }
 }
 
-fn check_observability_auth(ctx: &AppCtx, headers: &HeaderMap) -> Option<Response> {
+fn is_metrics_authorized(ctx: &AppCtx, headers: &HeaderMap) -> Result<(), StatusCode> {
     if let Some(expected) = &ctx.config.metrics_token {
         let provided = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         match provided {
-            Some(token) if constant_time_eq_sha256(token.as_bytes(), expected.as_bytes()) => None,
-            _ => Some(StatusCode::UNAUTHORIZED.into_response()),
+            Some(token) if constant_time_eq_sha256(token.as_bytes(), expected.as_bytes()) => Ok(()),
+            _ => Err(StatusCode::UNAUTHORIZED),
         }
     } else if ctx.config.env.is_prod_like() {
-        Some(StatusCode::NOT_FOUND.into_response())
+        Err(StatusCode::NOT_FOUND)
     } else {
-        None
+        Ok(())
     }
 }
 
@@ -1751,8 +1735,8 @@ fn escape_prom_label(raw: &str) -> String {
 }
 
 async fn metrics_handler(State(ctx): State<AppCtx>, headers: HeaderMap) -> Response {
-    if let Some(resp) = check_observability_auth(&ctx, &headers) {
-        return resp;
+    if let Err(status) = is_metrics_authorized(&ctx, &headers) {
+        return status.into_response();
     }
 
     let requests_total = ctx.metrics.requests.load(Ordering::Relaxed);
@@ -1941,38 +1925,17 @@ struct ResolveIncidentBody {
     resolved_in_sha: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ClaimIncidentBody {
-    assignee: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct LinkIncidentBody {
-    external_issue_key: String,
-    external_issue_url: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
-struct RecentOccurrenceEntry {
-    #[serde(default)]
-    seen_at: Option<String>,
-    #[serde(default)]
-    git_sha: Option<String>,
-    #[serde(default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    latency_ms: Option<u64>,
+struct IncidentAttachmentRef {
+    blob_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ClientErrorPayload {
-    #[serde(default)]
-    kind: Option<String>,
-    message: String,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    detail: Option<String>,
+fn parse_incident_attachments(context_json: &str) -> Vec<IncidentAttachmentRef> {
+    serde_json::from_str::<Value>(context_json)
+        .ok()
+        .and_then(|v| v.get("attachments").cloned())
+        .and_then(|arr| serde_json::from_value::<Vec<IncidentAttachmentRef>>(arr).ok())
+        .unwrap_or_default()
 }
 
 fn repro_hint_for(inc: &IncidentRecord) -> String {
@@ -1991,6 +1954,69 @@ fn repro_hint_for(inc: &IncidentRecord) -> String {
     }
 }
 
+fn repro_test_for(inc: &IncidentRecord) -> String {
+    let fn_suffix: String = inc
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let fn_name = if fn_suffix.is_empty() {
+        "repro_incident".to_owned()
+    } else {
+        format!("repro_{fn_suffix}")
+    };
+
+    if matches!(inc.kind.as_str(), "job_dead" | "slow_job") || inc.source_file.starts_with("jobs/")
+    {
+        let job_name = inc.route_pattern.as_deref().unwrap_or("job_name");
+        return format!(
+            "// Paste into `#[cfg(test)] mod tests` in `{}`\n\
+             #[tokio::test]\n\
+             async fn {fn_name}() {{\n\
+                 let app = crate::test_app().await;\n\
+                 app.run_job_now({job_name:?}, serde_json::json!({{}})).await;\n\
+             }}",
+            inc.source_file
+        );
+    }
+
+    let route = inc.route_pattern.as_deref().unwrap_or("/");
+    let method = serde_json::from_str::<Value>(&inc.context_json)
+        .ok()
+        .and_then(|v| {
+            v.get("method")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_uppercase)
+        })
+        .unwrap_or_else(|| "GET".to_owned());
+
+    let request_lines = match method.as_str() {
+        "GET" => format!("    let resp = app.get({route:?}).await;"),
+        "POST" => {
+            format!("    let resp = app.post_json({route:?}, &serde_json::json!({{}})).await;")
+        }
+        other => format!(
+            "    let req = axum::http::Request::builder()\n\
+                 .method({other:?})\n\
+                 .uri({route:?})\n\
+                 .body(axum::body::Body::empty())\n\
+                 .unwrap();\n\
+             let resp = app.request(req).await;"
+        ),
+    };
+
+    format!(
+        "// Paste into `#[cfg(test)] mod tests` in `{}`\n\
+         #[tokio::test]\n\
+         async fn {fn_name}() {{\n\
+             let app = crate::test_app().await;\n\
+         {request_lines}\n\
+             assert!(resp.status.is_success(), \"unexpected status: {{}}\", resp.status);\n\
+         }}",
+        inc.source_file
+    )
+}
+
 fn enrich_incident_json(inc: &IncidentRecord) -> Value {
     let mut value = serde_json::to_value(inc).unwrap_or_else(|_| json!({}));
     if let Some(obj) = value.as_object_mut() {
@@ -1999,200 +2025,18 @@ fn enrich_incident_json(inc: &IncidentRecord) -> Value {
     value
 }
 
-async fn authorize_diagnostics(
-    ctx: &AppCtx,
-    headers: &HeaderMap,
-    jar: &CookieJar,
-) -> Option<Response> {
-    if ctx.config.env.is_dev_or_test() {
-        return None;
+fn enrich_incident_detail_json(inc: &IncidentRecord) -> Value {
+    let mut value = enrich_incident_json(inc);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("repro_test".into(), Value::String(repro_test_for(inc)));
     }
-
-    if let Some(expected) = &ctx.config.metrics_token {
-        let provided = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        if let Some(token) = provided {
-            if constant_time_eq_sha256(token.as_bytes(), expected.as_bytes()) {
-                return None;
-            }
-        }
-    }
-
-    let session = ctx.auth.optional_session(jar).await.ok().flatten();
-    if let Some(ref s) = session {
-        if s.role == "admin" {
-            return None;
-        }
-    }
-
-    if ctx.config.metrics_token.is_some() {
-        Some(StatusCode::UNAUTHORIZED.into_response())
-    } else if session.is_some() {
-        Some(StatusCode::FORBIDDEN.into_response())
-    } else {
-        Some(StatusCode::NOT_FOUND.into_response())
-    }
+    value
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct IncidentAttachmentRef {
-    blob_id: String,
-    filename: String,
-    content_type: String,
-    #[serde(default)]
-    byte_size: Option<i64>,
-    #[serde(default)]
-    is_screenshot: bool,
-}
-
-fn parse_incident_attachments(context_json: &str) -> Vec<IncidentAttachmentRef> {
-    serde_json::from_str::<Value>(context_json)
-        .ok()
-        .and_then(|v| v.get("attachments").cloned())
-        .and_then(|arr| serde_json::from_value::<Vec<IncidentAttachmentRef>>(arr).ok())
-        .unwrap_or_default()
-}
-
-fn is_passive_image_content_type(content_type: &str) -> bool {
-    let essence = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        essence.as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-    )
-}
-
-fn parse_recent_occurrences(raw_json: &str) -> Vec<RecentOccurrenceEntry> {
-    serde_json::from_str::<Vec<RecentOccurrenceEntry>>(raw_json).unwrap_or_default()
-}
-
-fn is_safe_http_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        && trimmed.len() > "http://".len()
-        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-fn decode_form_component(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hex_pair = &raw[i + 1..i + 3];
-                if let Ok(byte) = u8::from_str_radix(hex_pair, 16) {
-                    out.push(byte);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn accepts_html(headers: &HeaderMap) -> bool {
-    !slabs_html::htmx::wants_json(headers)
-        && headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("text/html"))
-}
-
-fn redirect_to_incidents_ui() -> Response {
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::LOCATION,
-        HeaderValue::from_static("/_slabs/incidents/ui"),
-    );
-    (StatusCode::SEE_OTHER, resp_headers).into_response()
-}
-
-fn parse_claim_assignee(headers: &HeaderMap, body: &Bytes) -> SlabResult<String> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Err(SlabError::validation("assignee", "cannot be empty"));
-    }
-    let is_form = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.to_ascii_lowercase()
-                .starts_with("application/x-www-form-urlencoded")
-        });
-    if is_form {
-        let raw = std::str::from_utf8(body)
-            .map_err(|_| SlabError::bad_request("invalid UTF-8 form body"))?;
-        for pair in raw.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "assignee" {
-                    let decoded = decode_form_component(v);
-                    let trimmed = decoded.trim();
-                    if !trimmed.is_empty() {
-                        return Ok(trimmed.chars().take(128).collect());
-                    }
-                }
-            }
-        }
-        return Err(SlabError::validation("assignee", "cannot be empty"));
-    }
-
-    match serde_json::from_slice::<ClaimIncidentBody>(body) {
-        Ok(parsed) => {
-            let trimmed = parsed.assignee.trim();
-            if trimmed.is_empty() {
-                Err(SlabError::validation("assignee", "cannot be empty"))
-            } else {
-                Ok(trimmed.chars().take(128).collect())
-            }
-        }
-        Err(err) => Err(SlabError::bad_request(format!("invalid JSON body: {err}"))),
-    }
-}
-
-fn parse_resolve_sha(headers: &HeaderMap, body: &Bytes) -> SlabResult<Option<String>> {
+fn parse_resolve_sha(body: &Bytes) -> SlabResult<Option<String>> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    let is_form = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.to_ascii_lowercase()
-                .starts_with("application/x-www-form-urlencoded")
-        });
-    if is_form {
-        let raw = std::str::from_utf8(body)
-            .map_err(|_| SlabError::bad_request("invalid UTF-8 form body"))?;
-        for pair in raw.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "resolved_in_sha" {
-                    let trimmed = v.trim();
-                    if !trimmed.is_empty() {
-                        return Ok(Some(trimmed.chars().take(128).collect()));
-                    }
-                }
-            }
-        }
-        return Ok(None);
-    }
-
     match serde_json::from_slice::<ResolveIncidentBody>(body) {
         Ok(parsed) => Ok(parsed
             .resolved_in_sha
@@ -2205,14 +2049,13 @@ fn parse_resolve_sha(headers: &HeaderMap, body: &Bytes) -> SlabResult<Option<Str
 async fn list_incidents_handler(
     State(ctx): State<AppCtx>,
     headers: HeaderMap,
-    jar: CookieJar,
     Query(query): Query<ListIncidentsQuery>,
 ) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
+    if let Err(status) = is_metrics_authorized(&ctx, &headers) {
+        return status.into_response();
     }
 
-    let status = query.status.as_deref().unwrap_or("open");
+    let status = query.status.as_deref().unwrap_or("active");
     let limit = query.limit.unwrap_or(50);
     match ctx.incidents.list(Some(status), limit).await {
         Ok(rows) => {
@@ -2226,131 +2069,15 @@ async fn list_incidents_handler(
 async fn get_incident_handler(
     State(ctx): State<AppCtx>,
     headers: HeaderMap,
-    jar: CookieJar,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
+    if let Err(status) = is_metrics_authorized(&ctx, &headers) {
+        return status.into_response();
     }
 
     match ctx.incidents.get(&id).await {
-        Ok(Some(inc)) => (StatusCode::OK, Json(enrich_incident_json(&inc))).into_response(),
+        Ok(Some(inc)) => (StatusCode::OK, Json(enrich_incident_detail_json(&inc))).into_response(),
         Ok(None) => SlabError::not_found("incident not found").into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn claim_incident_handler(
-    State(ctx): State<AppCtx>,
-    headers: HeaderMap,
-    jar: CookieJar,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
-    }
-
-    let assignee = match parse_claim_assignee(&headers, &body) {
-        Ok(val) => val,
-        Err(err) => return err.into_response(),
-    };
-
-    match ctx.incidents.claim(&id, &assignee).await {
-        Ok(true) => {
-            if let Ok(Some(record)) = ctx.incidents.get(&id).await {
-                spawn_incident_webhook(&ctx, "incident.assigned", &record);
-            }
-            if accepts_html(&headers) {
-                return redirect_to_incidents_ui();
-            }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "id": id,
-                    "status": "in_progress",
-                    "assignee": assignee,
-                })),
-            )
-                .into_response()
-        }
-        Ok(false) => match ctx.incidents.get(&id).await {
-            Ok(Some(_)) => {
-                SlabError::conflict("incident is already claimed or not open").into_response()
-            }
-            Ok(None) => SlabError::not_found("incident not found").into_response(),
-            Err(err) => err.into_response(),
-        },
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn link_incident_handler(
-    State(ctx): State<AppCtx>,
-    headers: HeaderMap,
-    jar: CookieJar,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
-    }
-
-    let payload: LinkIncidentBody = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return SlabError::bad_request(format!("invalid JSON body: {err}")).into_response();
-        }
-    };
-
-    match ctx
-        .incidents
-        .link_external(
-            &id,
-            &payload.external_issue_key,
-            &payload.external_issue_url,
-        )
-        .await
-    {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(json!({
-                "id": id,
-                "external_issue_key": payload.external_issue_key.trim(),
-                "external_issue_url": payload.external_issue_url.trim(),
-            })),
-        )
-            .into_response(),
-        Ok(false) => SlabError::not_found("incident not found").into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn ignore_incident_handler(
-    State(ctx): State<AppCtx>,
-    headers: HeaderMap,
-    jar: CookieJar,
-    Path(id): Path<String>,
-) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
-    }
-
-    match ctx.incidents.ignore(&id).await {
-        Ok(true) => {
-            if accepts_html(&headers) {
-                return redirect_to_incidents_ui();
-            }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "id": id,
-                    "status": "ignored",
-                })),
-            )
-                .into_response()
-        }
-        Ok(false) => SlabError::not_found("incident not found").into_response(),
         Err(err) => err.into_response(),
     }
 }
@@ -2358,15 +2085,14 @@ async fn ignore_incident_handler(
 async fn resolve_incident_handler(
     State(ctx): State<AppCtx>,
     headers: HeaderMap,
-    jar: CookieJar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
+    if let Err(status) = is_metrics_authorized(&ctx, &headers) {
+        return status.into_response();
     }
 
-    let resolved_in_sha = match parse_resolve_sha(&headers, &body) {
+    let resolved_in_sha = match parse_resolve_sha(&body) {
         Ok(sha) => sha,
         Err(err) => return err.into_response(),
     };
@@ -2375,9 +2101,6 @@ async fn resolve_incident_handler(
         Ok(true) => {
             if let Ok(Some(record)) = ctx.incidents.get(&id).await {
                 spawn_incident_webhook(&ctx, "incident.resolved", &record);
-            }
-            if accepts_html(&headers) {
-                return redirect_to_incidents_ui();
             }
             (
                 StatusCode::OK,
@@ -2394,247 +2117,13 @@ async fn resolve_incident_handler(
     }
 }
 
-async fn incidents_ui_handler(
-    State(ctx): State<AppCtx>,
-    headers: HeaderMap,
-    jar: CookieJar,
-    Query(query): Query<ListIncidentsQuery>,
-) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
-    }
-
-    let active_status = match query.status.as_deref().map(str::trim) {
-        Some("in_progress") => "in_progress",
-        Some("resolved") => "resolved",
-        Some("ignored") => "ignored",
-        Some("all") => "all",
-        _ => "open",
-    };
-    let limit = query.limit.unwrap_or(100);
-    let incidents = match ctx.incidents.list(Some(active_status), limit).await {
-        Ok(rows) => rows,
-        Err(err) => return err.into_response(),
-    };
-    let open_count = ctx.incidents.count_open().await.unwrap_or(0);
-
-    let body = slabs_html::html! {
-        main class="mx-auto max-w-5xl p-6 grid gap-6" {
-            header class="flex flex-wrap items-center justify-between gap-4 border-b pb-4" {
-                div {
-                    h1 class="text-2xl font-bold" { "Incidents — " (ctx.config.app_name) }
-                    p class="text-sm text-muted-foreground" {
-                        "Environment: " (ctx.config.env.as_str()) " · Open incidents: " (open_count)
-                    }
-                }
-                nav aria-label="Incident status filter" class="flex flex-wrap items-center gap-2" {
-                    a
-                        href="/_slabs/incidents/ui?status=open"
-                        class=(if active_status == "open" { "btn" } else { "btn-outline" })
-                    {
-                        "Open (" (open_count) ")"
-                    }
-                    a
-                        href="/_slabs/incidents/ui?status=in_progress"
-                        class=(if active_status == "in_progress" { "btn" } else { "btn-outline" })
-                    {
-                        "In Progress"
-                    }
-                    a
-                        href="/_slabs/incidents/ui?status=resolved"
-                        class=(if active_status == "resolved" { "btn" } else { "btn-outline" })
-                    {
-                        "Resolved"
-                    }
-                    a
-                        href="/_slabs/incidents/ui?status=ignored"
-                        class=(if active_status == "ignored" { "btn" } else { "btn-outline" })
-                    {
-                        "Ignored"
-                    }
-                    a
-                        href="/_slabs/incidents/ui?status=all"
-                        class=(if active_status == "all" { "btn" } else { "btn-outline" })
-                    {
-                        "All"
-                    }
-                }
-            }
-
-            @if incidents.is_empty() {
-                section class="card p-8 text-center text-muted-foreground" {
-                    p { "No " (active_status) " incidents recorded." }
-                }
-            } @else {
-                div class="grid gap-4" {
-                    @for inc in &incidents {
-                        @let attachments = parse_incident_attachments(&inc.context_json);
-                        @let recent_occurrences = parse_recent_occurrences(&inc.recent_occurrences_json);
-                        @let hint = repro_hint_for(inc);
-                        @let pretty_ctx = serde_json::from_str::<Value>(&inc.context_json)
-                            .ok()
-                            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                            .unwrap_or_else(|| inc.context_json.clone());
-                        article class="card p-5 grid gap-3" data-incident-id=(inc.id) data-incident-kind=(inc.kind) {
-                            div class="flex flex-wrap items-start justify-between gap-3" {
-                                div class="flex flex-wrap items-center gap-2" {
-                                    span class="badge" { (inc.kind) }
-                                    span class="badge-outline" { (inc.status) }
-                                    span class="badge-secondary" { "×" (inc.occurrences) }
-                                    @if let Some(code) = inc.status_code {
-                                        span class="badge-outline" { "HTTP " (code) }
-                                    }
-                                    @if let Some(ref assignee) = inc.assignee {
-                                        span class="badge-secondary" { "Assignee: " (assignee) }
-                                    }
-                                    @if let (Some(ref ext_key), Some(ref ext_url)) = (&inc.external_issue_key, &inc.external_issue_url) {
-                                        @if is_safe_http_url(ext_url) {
-                                            a
-                                                href=(ext_url)
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                class="badge-outline underline"
-                                            {
-                                                (ext_key)
-                                            }
-                                        }
-                                    }
-                                    code class="text-xs text-muted-foreground" { (inc.id) }
-                                }
-                                div class="flex flex-wrap items-center gap-2" {
-                                    @if inc.status == "open" {
-                                        form
-                                            method="post"
-                                            action=(format!("/_slabs/incidents/{}/claim", inc.id))
-                                            class="flex items-center gap-1"
-                                        {
-                                            input
-                                                type="text"
-                                                name="assignee"
-                                                placeholder="Assignee"
-                                                required
-                                                class="input w-32 text-xs"
-                                            ;
-                                            button type="submit" class="btn-outline" { "Claim" }
-                                        }
-                                    }
-                                    @if inc.status == "open" || inc.status == "in_progress" {
-                                        form method="post" action=(format!("/_slabs/incidents/{}/ignore", inc.id)) {
-                                            button type="submit" class="btn-outline" { "Ignore" }
-                                        }
-                                        form method="post" action=(format!("/_slabs/incidents/{}/resolve", inc.id)) {
-                                            button type="submit" class="btn-outline" { "Resolve" }
-                                        }
-                                    }
-                                }
-                            }
-
-                            div class="grid gap-1" {
-                                h2 class="text-base font-semibold break-words" { (inc.error_message) }
-                                p class="text-sm text-muted-foreground" {
-                                    "Source: " code { (inc.source_file) }
-                                    @if let Some(ref route) = inc.route_pattern {
-                                        " · Route: " code { (route) }
-                                    }
-                                    @if let Some(ref sha) = inc.git_sha {
-                                        " · Git: " code { (sha) }
-                                    }
-                                }
-                                p class="text-xs text-muted-foreground" {
-                                    "First seen: " (inc.first_seen_at) " · Last seen: " (inc.last_seen_at)
-                                    @if let Some(ref rsha) = inc.resolved_in_sha {
-                                        " · Resolved in: " code { (rsha) }
-                                    }
-                                }
-                            }
-
-                            @if let Some(ref detail) = inc.detail {
-                                @if detail != &inc.error_message {
-                                    pre class="rounded bg-muted p-3 text-xs overflow-x-auto whitespace-pre-wrap" { (detail) }
-                                }
-                            }
-
-                            @if !recent_occurrences.is_empty() {
-                                section class="grid gap-1.5 border-t pt-3" {
-                                    h3 class="text-xs font-medium text-muted-foreground" {
-                                        "Recent occurrences (" (recent_occurrences.len()) ")"
-                                    }
-                                    ul class="grid gap-1 text-xs font-mono text-muted-foreground" {
-                                        @for occ in recent_occurrences.iter().rev() {
-                                            li {
-                                                @if let Some(ref ts) = occ.seen_at {
-                                                    (ts)
-                                                }
-                                                @if let Some(ref sha) = occ.git_sha {
-                                                    " · sha=" code { (sha) }
-                                                }
-                                                @if let Some(ref req_id) = occ.request_id {
-                                                    " · req=" code { (req_id) }
-                                                }
-                                                @if let Some(ms) = occ.latency_ms {
-                                                    " · " (ms) "ms"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            @if !attachments.is_empty() {
-                                section class="grid gap-3 border-t pt-3" {
-                                    h3 class="text-sm font-medium" { "Attachments (" (attachments.len()) ")" }
-                                    div class="flex flex-wrap gap-4" {
-                                        @for att in &attachments {
-                                            @let href = format!("/_slabs/incidents/{}/attachments/{}", inc.id, att.blob_id);
-                                            div class="grid gap-1.5" {
-                                                @if att.is_screenshot || is_passive_image_content_type(&att.content_type) {
-                                                    a href=(href) target="_blank" rel="noopener noreferrer" {
-                                                        img
-                                                            src=(href)
-                                                            alt=(att.filename)
-                                                            loading="lazy"
-                                                            class="max-h-64 max-w-md rounded border object-contain"
-                                                        ;
-                                                    }
-                                                }
-                                                a
-                                                    href=(href)
-                                                    class="text-sm underline"
-                                                {
-                                                    (att.filename) " (" (att.content_type) ")"
-                                                    @if let Some(sz) = att.byte_size {
-                                                        " · " (sz) " B"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            details class="text-xs" {
-                                summary class="cursor-pointer text-muted-foreground" { "Diagnostic context & repro hint" }
-                                p class="mt-2 font-mono" { (hint) }
-                                pre class="mt-2 rounded bg-muted p-3 overflow-x-auto" { (pretty_ctx) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    slabs_html::document("Slabs Incidents", &[], &[], body).into_response()
-}
-
 async fn incident_attachment_handler(
     State(ctx): State<AppCtx>,
     headers: HeaderMap,
-    jar: CookieJar,
     Path((id, blob_id)): Path<(String, String)>,
 ) -> Response {
-    if let Some(resp) = authorize_diagnostics(&ctx, &headers, &jar).await {
-        return resp;
+    if let Err(status) = is_metrics_authorized(&ctx, &headers) {
+        return status.into_response();
     }
 
     let incident = match ctx.incidents.get(&id).await {
@@ -2652,450 +2141,6 @@ async fn incident_attachment_handler(
         Ok(Some((meta, bytes))) => meta.into_safe_response(bytes, true),
         Ok(None) => SlabError::not_found("attachment not found for incident").into_response(),
         Err(err) => err.into_response(),
-    }
-}
-
-fn sanitize_client_path(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path_only = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed
-            .parse::<Uri>()
-            .ok()
-            .map_or_else(|| "/".to_owned(), |u| u.path().to_owned())
-    } else {
-        trimmed.split(['?', '#']).next().unwrap_or("/").to_owned()
-    };
-    let clean = path_only.trim();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.chars().take(256).collect())
-    }
-}
-
-async fn client_errors_handler(
-    State(ctx): State<AppCtx>,
-    headers: HeaderMap,
-    extensions: http::Extensions,
-    body: Bytes,
-) -> Response {
-    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let ip = client_ip(&headers, peer, ctx.config.trust_proxy);
-    if let Err(err) = ctx
-        .rate_limit
-        .check(&format!("slabs_client_errors:{ip}"), 20, 60)
-    {
-        return err.into_response();
-    }
-
-    if body.len() > MAX_CLIENT_ERROR_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({
-                "error": "payload_too_large",
-                "message": "client error payload exceeds 4096 bytes",
-            })),
-        )
-            .into_response();
-    }
-
-    let payload: ClientErrorPayload = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return SlabError::bad_request(format!("invalid client error JSON: {err}"))
-                .into_response();
-        }
-    };
-
-    let message = payload.message.trim();
-    if message.is_empty() {
-        return SlabError::validation("message", "cannot be empty").into_response();
-    }
-
-    let route_pattern = sanitize_client_path(payload.path.as_deref());
-    let client_kind = payload
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("error")
-        .chars()
-        .take(64)
-        .collect::<String>();
-
-    let input = IncidentInput {
-        kind: "client_error".into(),
-        source_file: "browser".into(),
-        route_pattern,
-        status_code: None,
-        error_message: message.to_owned(),
-        detail: payload.detail,
-        context_json: json!({
-            "client_kind": client_kind,
-            "env": ctx.config.env.as_str(),
-            "git_sha": ctx.config.git_sha,
-        }),
-        git_sha: ctx.config.git_sha.clone(),
-        custom_fingerprint: None,
-    };
-
-    match record_and_notify_incident(&ctx, input).await {
-        Some(record) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "id": record.id,
-                "status": record.status,
-            })),
-        )
-            .into_response(),
-        None => SlabError::internal("failed to record client error").into_response(),
-    }
-}
-
-struct PendingBugFile {
-    filename: String,
-    content_type: Option<String>,
-    bytes: Bytes,
-    is_screenshot: bool,
-}
-
-fn sanitize_source_file(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|&c| !c.is_ascii_control() && c != '\\')
-        .take(MAX_BUG_SOURCE_FILE_CHARS)
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed.contains("..") {
-        "browser".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn resolve_screenshot_content_type(
-    content_type: Option<&str>,
-    filename: &str,
-) -> SlabResult<&'static str> {
-    let ct = content_type
-        .and_then(|v| v.split(';').next())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    match ct.as_deref() {
-        Some("image/png") => return Ok("image/png"),
-        Some("image/jpeg" | "image/jpg") => return Ok("image/jpeg"),
-        Some("image/webp") => return Ok("image/webp"),
-        Some(_) => {
-            return Err(SlabError::bad_request(
-                "screenshot must be image/png, image/jpeg, or image/webp",
-            ));
-        }
-        None => {}
-    }
-
-    let ext = std::path::Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str());
-    if ext.is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-        Ok("image/png")
-    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")) {
-        Ok("image/jpeg")
-    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("webp")) {
-        Ok("image/webp")
-    } else {
-        Err(SlabError::bad_request(
-            "screenshot must be image/png, image/jpeg, or image/webp",
-        ))
-    }
-}
-
-async fn read_multipart_bytes(
-    field: &mut axum::extract::multipart::Field<'_>,
-    max_bytes: usize,
-    label: &str,
-) -> SlabResult<Bytes> {
-    let mut buf = Vec::new();
-    while let Some(chunk) = field.chunk().await.map_err(|e| {
-        SlabError::bad_request(format!("failed to read multipart field `{label}`: {e}"))
-    })? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(SlabError::bad_request(format!(
-                "{label} exceeds maximum allowed {max_bytes} bytes"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(buf))
-}
-
-fn redact_bug_metadata(value: Value) -> (Value, Option<String>) {
-    let Value::Object(mut map) = value else {
-        return (json!({}), None);
-    };
-    for sensitive in [
-        "cookies",
-        "cookie",
-        "authorization",
-        "token",
-        "secret",
-        "href",
-        "query",
-    ] {
-        map.remove(sensitive);
-    }
-    let route_pattern = map
-        .get("url_path")
-        .and_then(Value::as_str)
-        .and_then(|raw| sanitize_client_path(Some(raw)));
-    if let Some(ref clean_path) = route_pattern {
-        map.insert("url_path".into(), Value::String(clean_path.clone()));
-    } else {
-        map.remove("url_path");
-    }
-    if let Some(Value::Array(errors)) = map.get_mut("recent_errors") {
-        if errors.len() > 10 {
-            let drain_count = errors.len() - 10;
-            errors.drain(..drain_count);
-        }
-    }
-    (Value::Object(map), route_pattern)
-}
-
-async fn bug_reports_handler(
-    State(ctx): State<AppCtx>,
-    headers: HeaderMap,
-    jar: CookieJar,
-    extensions: http::Extensions,
-    mut multipart: Multipart,
-) -> Response {
-    if !ctx.config.bug_reporter_enabled {
-        return SlabError::not_found("bug reporter is disabled").into_response();
-    }
-
-    let session = match ctx.auth.optional_session(&jar).await {
-        Ok(s) => s,
-        Err(err) => return err.into_response(),
-    };
-    if session.is_none() && !ctx.config.bug_reporter_allow_anonymous {
-        return SlabError::unauthorized("authentication required to submit bug reports")
-            .into_response();
-    }
-
-    let rate_key = if let Some(ref s) = session {
-        format!("slabs_bug_reports:user:{}", s.user_id)
-    } else {
-        let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        let ip = client_ip(&headers, peer, ctx.config.trust_proxy);
-        format!("slabs_bug_reports:ip:{ip}")
-    };
-    if let Err(err) = ctx.rate_limit.check(&rate_key, 10, 300) {
-        return err.into_response();
-    }
-
-    let max_screenshot_bytes = MAX_BUG_SCREENSHOT_BYTES.min(ctx.config.max_blob_bytes);
-    let max_attachment_bytes = MAX_BUG_ATTACHMENT_BYTES.min(ctx.config.max_blob_bytes);
-
-    let mut description: Option<String> = None;
-    let mut source_file: Option<String> = None;
-    let mut metadata: Value = json!({});
-    let mut route_pattern: Option<String> = None;
-    let mut pending_screenshot: Option<PendingBugFile> = None;
-    let mut pending_attachments: Vec<PendingBugFile> = Vec::new();
-
-    loop {
-        let next_field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(err) => {
-                return SlabError::bad_request(format!("invalid multipart payload: {err}"))
-                    .into_response();
-            }
-        };
-        let mut field = next_field;
-        let field_name = field.name().unwrap_or("").to_owned();
-
-        match field_name.as_str() {
-            "description" => {
-                let bytes = match read_multipart_bytes(&mut field, 32 * 1024, "description").await {
-                    Ok(b) => b,
-                    Err(err) => return err.into_response(),
-                };
-                let Ok(text) = String::from_utf8(bytes.to_vec()) else {
-                    return SlabError::bad_request("description must be valid UTF-8")
-                        .into_response();
-                };
-                description = Some(text);
-            }
-            "source_file" => {
-                let bytes = match read_multipart_bytes(&mut field, 1024, "source_file").await {
-                    Ok(b) => b,
-                    Err(err) => return err.into_response(),
-                };
-                if let Ok(text) = String::from_utf8(bytes.to_vec()) {
-                    source_file = Some(sanitize_source_file(&text));
-                }
-            }
-            "metadata_json" => {
-                let bytes =
-                    match read_multipart_bytes(&mut field, MAX_BUG_METADATA_BYTES, "metadata_json")
-                        .await
-                    {
-                        Ok(b) => b,
-                        Err(err) => return err.into_response(),
-                    };
-                if !bytes.iter().all(u8::is_ascii_whitespace) {
-                    let parsed: Value = match serde_json::from_slice(&bytes) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            return SlabError::bad_request(format!("invalid metadata_json: {err}"))
-                                .into_response();
-                        }
-                    };
-                    let (redacted, path) = redact_bug_metadata(parsed);
-                    metadata = redacted;
-                    route_pattern = path;
-                }
-            }
-            "screenshot" => {
-                let filename = field
-                    .file_name()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("screenshot.png")
-                    .to_owned();
-                let content_type = field.content_type().map(ToOwned::to_owned);
-                let bytes = match read_multipart_bytes(
-                    &mut field,
-                    max_screenshot_bytes,
-                    "screenshot",
-                )
-                .await
-                {
-                    Ok(b) => b,
-                    Err(err) => return err.into_response(),
-                };
-                if bytes.is_empty() {
-                    continue;
-                }
-                let validated_ct =
-                    match resolve_screenshot_content_type(content_type.as_deref(), &filename) {
-                        Ok(ct) => ct,
-                        Err(err) => return err.into_response(),
-                    };
-                pending_screenshot = Some(PendingBugFile {
-                    filename,
-                    content_type: Some(validated_ct.to_owned()),
-                    bytes,
-                    is_screenshot: true,
-                });
-            }
-            "attachments" => {
-                let filename = field
-                    .file_name()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("attachment.bin")
-                    .to_owned();
-                let content_type = field.content_type().map(ToOwned::to_owned);
-                let bytes =
-                    match read_multipart_bytes(&mut field, max_attachment_bytes, "attachments")
-                        .await
-                    {
-                        Ok(b) => b,
-                        Err(err) => return err.into_response(),
-                    };
-                if bytes.is_empty() {
-                    continue;
-                }
-                if pending_attachments.len() >= MAX_BUG_ATTACHMENTS {
-                    return SlabError::bad_request("at most 3 attachments are allowed")
-                        .into_response();
-                }
-                pending_attachments.push(PendingBugFile {
-                    filename,
-                    content_type,
-                    bytes,
-                    is_screenshot: false,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let trimmed_desc = description.as_deref().map_or("", str::trim);
-    let desc_chars = trimmed_desc.chars().count();
-    if desc_chars < MIN_BUG_DESCRIPTION_CHARS {
-        return SlabError::validation(
-            "description",
-            format!("must be at least {MIN_BUG_DESCRIPTION_CHARS} characters"),
-        )
-        .into_response();
-    }
-    if desc_chars > MAX_BUG_DESCRIPTION_CHARS {
-        return SlabError::validation(
-            "description",
-            format!("must be at most {MAX_BUG_DESCRIPTION_CHARS} characters"),
-        )
-        .into_response();
-    }
-
-    let mut stored_attachments: Vec<Value> = Vec::new();
-    let files_to_store = pending_screenshot.into_iter().chain(pending_attachments);
-    for file in files_to_store {
-        let meta = match ctx
-            .storage
-            .put_scoped(
-                "bug_report",
-                &file.filename,
-                file.content_type.as_deref(),
-                &file.bytes,
-            )
-            .await
-        {
-            Ok(m) => m,
-            Err(err) => return err.into_response(),
-        };
-        stored_attachments.push(json!({
-            "blob_id": meta.id,
-            "filename": meta.filename,
-            "content_type": meta.content_type,
-            "byte_size": meta.byte_size,
-            "is_screenshot": file.is_screenshot,
-        }));
-    }
-
-    let input = IncidentInput {
-        kind: "user_bug_report".into(),
-        source_file: source_file.unwrap_or_else(|| "browser".to_owned()),
-        route_pattern,
-        status_code: None,
-        error_message: trimmed_desc.to_owned(),
-        detail: Some(trimmed_desc.to_owned()),
-        context_json: json!({
-            "reporter_user_id": session.as_ref().map(|s| s.user_id.as_str()),
-            "reporter_role": session.as_ref().map(|s| s.role.as_str()),
-            "attachments": stored_attachments,
-            "client": metadata,
-            "env": ctx.config.env.as_str(),
-            "git_sha": ctx.config.git_sha,
-        }),
-        git_sha: ctx.config.git_sha.clone(),
-        custom_fingerprint: Some(slabs_core::id::new("bug")),
-    };
-
-    match record_and_notify_incident(&ctx, input).await {
-        Some(record) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "id": record.id,
-                "status": "open",
-                "attachments": stored_attachments,
-            })),
-        )
-            .into_response(),
-        None => SlabError::internal("failed to record bug report").into_response(),
     }
 }
 
@@ -3211,26 +2256,6 @@ async fn vendor_sw_register_js(headers: HeaderMap) -> Response {
         &headers,
         "text/javascript; charset=utf-8",
         slabs_html::SW_REGISTER_JS,
-        &ETAG,
-    )
-}
-
-async fn vendor_slabs_telemetry_js(headers: HeaderMap) -> Response {
-    static ETAG: OnceLock<HeaderValue> = OnceLock::new();
-    vendor_response(
-        &headers,
-        "text/javascript; charset=utf-8",
-        SLABS_TELEMETRY_JS,
-        &ETAG,
-    )
-}
-
-async fn vendor_slabs_bug_report_js(headers: HeaderMap) -> Response {
-    static ETAG: OnceLock<HeaderValue> = OnceLock::new();
-    vendor_response(
-        &headers,
-        "text/javascript; charset=utf-8",
-        slabs_html::BUG_REPORT_JS,
         &ETAG,
     )
 }
@@ -3553,21 +2578,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-
-        // Built-in /_slabs/client-errors beacon remains exempt -> 202
-        let (status, _, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/client-errors")
-                .header(header::COOKIE, "slabs_session=abc")
-                .header("sec-fetch-site", "cross-site")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"message":"beacon error","path":"/app"}"#))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
@@ -3763,8 +2773,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_registry_dispatch_dead_letters_poison_pill_json() {
-        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_poison"));
+    async fn job_registry_dispatch_dead_letters_poison_pill_json_and_records_incident() {
+        let received: Arc<Mutex<Vec<ReceivedWebhook>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_clone = received.clone();
+        let hook_app = Router::new().route(
+            "/hook",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let store = recv_clone.clone();
+                async move {
+                    let event = headers
+                        .get("x-slabs-event")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let sig = headers
+                        .get("x-slabs-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    store.lock().unwrap().push((event, sig, body));
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, hook_app).await.unwrap() });
+
+        let secret = "whsec_poison_pill_secret";
+        let mut cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_poison"));
+        cfg.webhooks_allow_local = true;
+        cfg.incident_webhook_url = Some(format!("http://{addr}/hook"));
+        cfg.incident_webhook_secret = Some(secret.into());
         let ctx = test_ctx(cfg).await;
         let job_id = ctx
             .jobs
@@ -3787,6 +2826,25 @@ mod tests {
         let stats = ctx.jobs.stats().await.unwrap();
         assert_eq!(stats.dead, 1);
         assert_eq!(stats.running, 0);
+
+        let incidents = ctx.incidents.list(Some("active"), 10).await.unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].kind, "job_dead");
+        assert_eq!(incidents[0].source_file, "jobs/demo.job.rs");
+        assert_eq!(incidents[0].route_pattern.as_deref(), Some("demo.job"));
+
+        // Signed incident.opened webhook fires for the dead-lettered poison pill
+        for _ in 0..40 {
+            if !received.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let events = received.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "incident.opened");
+        let expected_sig = sign_incident_webhook(secret, &events[0].2);
+        assert_eq!(events[0].1.as_deref(), Some(expected_sig.as_str()));
     }
 
     #[tokio::test]
@@ -3905,7 +2963,7 @@ mod tests {
         assert_eq!(slow_inc["source_file"], "slabs/rooms/slow.rs");
         assert_eq!(slow_inc["route_pattern"], "/api/rooms/{room_id}/slow");
 
-        // Fetch single incident by ID and resolve it
+        // Fetch single incident by ID and check repro_hint + repro_test, then resolve it
         let panic_id = panic_inc["id"].as_str().unwrap();
         let (status, _, body) = send(
             &router,
@@ -3919,6 +2977,11 @@ mod tests {
         let single: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(single["id"], panic_id);
         assert!(single["repro_hint"].as_str().is_some());
+        let repro_test = single["repro_test"].as_str().expect("repro_test string");
+        assert!(repro_test.contains("#[tokio::test]"));
+        assert!(repro_test.contains("crate::test_app().await"));
+        assert!(repro_test.contains("/api/rooms/{room_id}/boom"));
+        assert!(repro_test.contains("slabs/rooms/boom.rs"));
 
         let (status, _, _) = send(
             &router,
@@ -3971,23 +3034,42 @@ mod tests {
         assert!(prom.contains("slabs_route_p95_ms"));
     }
 
+    type ReceivedWebhook = (String, Option<String>, Bytes);
+
     #[tokio::test]
-    async fn incidents_api_enforces_observability_auth_gate() {
+    async fn incidents_api_enforces_observability_auth_gate_without_cookie_bypass() {
         let mut cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_inc_auth"));
         cfg.env = AppEnv::Production;
         let ctx_no_tok = test_ctx(cfg.clone()).await;
-        let router_no_tok = build_router(ctx_no_tok, vec![], &[]);
+        let router_no_tok = build_router(ctx_no_tok.clone(), vec![], &[]);
 
-        for path in ["/_slabs/incidents", "/_slabs/incidents/inc_1"] {
+        // Even an admin session cookie does NOT bypass Bearer token auth in production
+        let (_, admin_c) = ctx_no_tok
+            .auth
+            .create_session("usr_admin", "admin", 7)
+            .await
+            .unwrap();
+        let admin_cookie = format!("{}={}", admin_c.name(), admin_c.value());
+
+        for path in [
+            "/_slabs/incidents",
+            "/_slabs/incidents/inc_1",
+            "/_slabs/incidents/inc_1/attachments/blob_1",
+        ] {
             let (status, _, _) = send(
                 &router_no_tok,
                 http::Request::builder()
                     .uri(path)
+                    .header(header::COOKIE, &admin_cookie)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await;
-            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{path} must be 404 in prod without token"
+            );
         }
 
         cfg.metrics_token = Some("incident-secret-token".into());
@@ -4017,306 +3099,243 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_error_beacon_strips_query_enforces_cap_and_rate_limit_and_serves_vendor_js() {
-        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_beacon"));
+    async fn removed_v04_endpoints_and_vendor_scripts_return_not_found() {
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_removed"));
+        let ctx = test_ctx(cfg).await;
+        let router = build_router(ctx, vec![], &[]);
+
+        for (method, path) in [
+            (Method::GET, "/_slabs/incidents/ui"),
+            (Method::POST, "/_slabs/incidents/inc_1/claim"),
+            (Method::POST, "/_slabs/incidents/inc_1/link"),
+            (Method::POST, "/_slabs/incidents/inc_1/ignore"),
+            (Method::POST, "/_slabs/bug-reports"),
+            (Method::POST, "/_slabs/client-errors"),
+            (Method::GET, "/_slabs/vendor/slabs-telemetry.js"),
+            (Method::GET, "/_slabs/vendor/slabs-bug-report.js"),
+        ] {
+            let (status, _, _) = send(
+                &router,
+                http::Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {path} should be removed in v0.4.0"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incident_inbox_supports_open_resolved_reopened_lifecycle_and_repro_test() {
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_lifecycle"));
         let ctx = test_ctx(cfg).await;
         let router = build_router(ctx.clone(), vec![], &[]);
 
-        // Vendor telemetry script is served with ETag
-        let (status, headers, js) = send(
+        let input = IncidentInput {
+            kind: "http_5xx".into(),
+            source_file: "slabs/orders/pay.rs".into(),
+            route_pattern: Some("/api/orders/{order_id}/pay".into()),
+            status_code: Some(500),
+            error_message: "card declined upstream".into(),
+            detail: Some("provider 502".into()),
+            context_json: json!({ "method": "POST", "request_id": "req_a" }),
+            git_sha: Some("sha_1111".into()),
+            custom_fingerprint: None,
+        };
+        let rec = record_and_notify_incident(&ctx, input.clone())
+            .await
+            .unwrap();
+        assert_eq!(rec.status, "open");
+
+        // Default GET /_slabs/incidents lists active (open + reopened)
+        let (status, _, body) = send(
             &router,
             http::Request::builder()
-                .uri("/_slabs/vendor/slabs-telemetry.js")
+                .uri("/_slabs/incidents")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(headers.contains_key(header::ETAG));
-        assert!(js.contains("sendBeacon"));
-        assert!(js.contains("/_slabs/client-errors"));
-        assert!(js.contains("htmx:targetError"));
-        assert!(js.contains("htmx:swapError"));
+        let active: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(active["incidents"].as_array().unwrap().len(), 1);
+        assert_eq!(active["incidents"][0]["status"], "open");
 
-        // Valid beacon strips query string PII
+        // Detail endpoint includes ready-to-paste repro_test targeting method, route_pattern, and source_file
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri(format!("/_slabs/incidents/{}", rec.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let detail: Value = serde_json::from_str(&body).unwrap();
+        let repro_test = detail["repro_test"].as_str().unwrap();
+        assert!(repro_test.contains("#[tokio::test]"));
+        assert!(repro_test.contains("crate::test_app().await"));
+        assert!(repro_test.contains("post_json"));
+        assert!(repro_test.contains("/api/orders/{order_id}/pay"));
+        assert!(repro_test.contains("slabs/orders/pay.rs"));
+
+        // Resolve via JSON
         let (status, _, body) = send(
             &router,
             http::Request::builder()
                 .method(Method::POST)
-                .uri("/_slabs/client-errors")
+                .uri(format!("/_slabs/incidents/{}/resolve", rec.id))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"kind":"htmx:swapError","message":"Swap failed","path":"/rooms/123?token=secret_pii&email=a@b.com","detail":"target missing"}"#,
-                ))
+                .body(Body::from(r#"{"resolved_in_sha":"sha_fix_1"}"#))
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        let inc_id = parsed["id"].as_str().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let resolved: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resolved["status"], "resolved");
+        assert_eq!(resolved["resolved_in_sha"], "sha_fix_1");
 
-        let stored = ctx.incidents.get(inc_id).await.unwrap().unwrap();
-        assert_eq!(stored.kind, "client_error");
-        assert_eq!(stored.source_file, "browser");
-        assert_eq!(stored.route_pattern.as_deref(), Some("/rooms/123"));
-        assert!(!stored.context_json.contains("secret_pii"));
-
-        // Payload > 4 KiB is rejected
-        let big_payload = format!(
-            r#"{{"message":"{}"}}"#,
-            "x".repeat(MAX_CLIENT_ERROR_BYTES + 10)
+        // Active inbox is now empty; status=resolved contains it
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/_slabs/incidents")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["incidents"],
+            json!([])
         );
-        let (status, _, _) = send(
+
+        let (status, _, body) = send(
             &router,
             http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/client-errors")
-                .body(Body::from(big_payload))
+                .uri("/_slabs/incidents?status=resolved")
+                .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["incidents"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
-        // Rate limit kicks in after 20 requests within 60s (we already made 2 requests above)
-        for _ in 0..18 {
-            let (status, _, _) = send(
-                &router,
-                http::Request::builder()
-                    .method(Method::POST)
-                    .uri("/_slabs/client-errors")
-                    .body(Body::from(
-                        r#"{"message":"repeated error","path":"/rooms/1"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED);
-        }
-        let (status, _, _) = send(
+        // Recurrence after resolve transitions status -> reopened and shows in active & reopened
+        let reopened_rec = record_and_notify_incident(&ctx, input).await.unwrap();
+        assert_eq!(reopened_rec.status, "reopened");
+
+        let (status, _, body) = send(
             &router,
             http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/client-errors")
-                .body(Body::from(r#"{"message":"over limit","path":"/rooms/1"}"#))
+                .uri("/_slabs/incidents")
+                .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    }
+        assert_eq!(status, StatusCode::OK);
+        let active_after: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(active_after["incidents"].as_array().unwrap().len(), 1);
+        assert_eq!(active_after["incidents"][0]["status"], "reopened");
 
-    type MultipartPart<'a> = (&'a str, Option<(&'a str, &'a str)>, &'a [u8]);
-    type ReceivedWebhook = (String, Option<String>, Bytes);
-
-    fn build_multipart_body(boundary: &str, parts: &[MultipartPart<'_>]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (name, file_meta, data) in parts {
-            out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            if let Some((filename, ct)) = file_meta {
-                out.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n\
-                         Content-Type: {ct}\r\n\r\n"
-                    )
-                    .as_bytes(),
-                );
-            } else {
-                out.extend_from_slice(
-                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
-                );
-            }
-            out.extend_from_slice(data);
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-        out
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/_slabs/incidents?status=reopened")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["incidents"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
-    async fn bug_reports_endpoint_gates_auth_stores_attachments_and_serves_dashboard_safely() {
+    async fn incident_attachment_download_serves_scoped_blobs_and_blocks_idor() {
         let storage_dir = std::env::temp_dir().join(format!(
-            "slabs_http_bug_reports_{}",
+            "slabs_http_inc_attach_{}",
             slabs_core::id::new("d")
         ));
-        let boundary = "----SlabsBugTestBoundary";
-
-        // 1. Disabled by default in test -> 404
-        let disabled_cfg = AppConfig::for_test("demo", storage_dir.clone());
-        assert!(!disabled_cfg.bug_reporter_enabled);
-        let disabled_ctx = test_ctx(disabled_cfg).await;
-        let disabled_router = build_router(disabled_ctx, vec![], &[]);
-        let body_bytes = build_multipart_body(
-            boundary,
-            &[("description", None, b"Button broken on room page")],
-        );
-        let (status, _, _) = send(
-            &disabled_router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/bug-reports")
-                .header(
-                    header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(Body::from(body_bytes.clone()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // 2. Enabled, anonymous disallowed -> 401 without session
-        let mut cfg = AppConfig::for_test("demo", storage_dir.clone());
-        cfg.bug_reporter_enabled = true;
-        cfg.bug_reporter_allow_anonymous = false;
+        let cfg = AppConfig::for_test("demo", storage_dir.clone());
         let ctx = test_ctx(cfg).await;
         let router = build_router(ctx.clone(), vec![], &[]);
 
-        // Vendor bug report JS is served with ETag
-        let (status, headers, js) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/vendor/slabs-bug-report.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(headers.contains_key(header::ETAG));
-        assert!(js.contains("/_slabs/bug-reports"));
-
-        let (status, _, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/bug-reports")
-                .header(
-                    header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(Body::from(body_bytes))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-        // 3. Authenticated user submits bug report with PNG screenshot + HTML attachment + metadata
-        let (_session, cookie) = ctx
-            .auth
-            .create_session("usr_reporter_1", "member", 7)
+        let png_meta = ctx
+            .storage
+            .put_scoped(
+                "bug_report",
+                "screenshot.png",
+                Some("image/png"),
+                b"\x89PNG\r\n\x1a\nfake-png-payload",
+            )
             .await
             .unwrap();
-        let session_cookie = format!("{}={}", cookie.name(), cookie.value());
-
-        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-payload";
-        let html_bytes: &[u8] = b"<html><script>alert(1)</script></html>";
-        let meta_json = br#"{"url_path":"/rooms/123?secret=dontstore","viewport":"1440x900","recent_errors":[]}"#;
-
-        let full_body = build_multipart_body(
-            boundary,
-            &[
-                ("description", None, b"Submit button freezes after click"),
-                ("source_file", None, b"slabs/rooms/show.rs"),
-                ("metadata_json", None, meta_json),
-                (
-                    "screenshot",
-                    Some(("screenshot.png", "image/png")),
-                    png_bytes,
-                ),
-                ("attachments", Some(("repro.html", "text/html")), html_bytes),
-            ],
-        );
-
-        let (status, _, resp_body) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/bug-reports")
-                .header(header::COOKIE, &session_cookie)
-                .header(
-                    header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(Body::from(full_body.clone()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "body: {resp_body}");
-        let created: Value = serde_json::from_str(&resp_body).unwrap();
-        let inc_id = created["id"].as_str().unwrap().to_owned();
-        assert_eq!(created["status"], "open");
-        let attachments = created["attachments"].as_array().unwrap();
-        assert_eq!(attachments.len(), 2);
-
-        let screenshot_blob_id = attachments[0]["blob_id"].as_str().unwrap().to_owned();
-        let html_blob_id = attachments[1]["blob_id"].as_str().unwrap().to_owned();
-        assert_eq!(attachments[0]["is_screenshot"], true);
-        assert_eq!(attachments[1]["is_screenshot"], false);
-
-        // Bug-report blobs are stored under the "bug_report" scope so unscoped app handlers cannot read them
-        assert!(ctx
+        let html_meta = ctx
             .storage
-            .get_scoped(&screenshot_blob_id, None)
+            .put_scoped(
+                "bug_report",
+                "repro.html",
+                Some("text/html"),
+                b"<html><script>alert(1)</script></html>",
+            )
             .await
-            .unwrap()
-            .is_none());
-        assert!(ctx
+            .unwrap();
+        let unrelated = ctx
             .storage
-            .get_scoped(&html_blob_id, None)
+            .put(
+                "secret.txt",
+                Some("text/plain"),
+                Bytes::from_static(b"top-secret"),
+            )
             .await
-            .unwrap()
-            .is_none());
+            .unwrap();
 
-        // Stored in slabs_incidents with server-derived reporter_user_id and stripped query string
-        let stored = ctx.incidents.get(&inc_id).await.unwrap().unwrap();
-        assert_eq!(stored.kind, "user_bug_report");
-        assert_eq!(stored.source_file, "slabs/rooms/show.rs");
-        assert_eq!(stored.route_pattern.as_deref(), Some("/rooms/123"));
-        assert!(!stored.context_json.contains("dontstore"));
-        assert!(stored.context_json.contains("usr_reporter_1"));
+        let (inc, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/rooms/show.rs".into(),
+                route_pattern: Some("/rooms/123".into()),
+                status_code: None,
+                error_message: "Button freezes".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [
+                        { "blob_id": png_meta.id, "filename": "screenshot.png" },
+                        { "blob_id": html_meta.id, "filename": "repro.html" },
+                    ]
+                }),
+                git_sha: None,
+                custom_fingerprint: Some(slabs_core::id::new("bug")),
+            })
+            .await
+            .unwrap();
 
-        // Second submission creates a distinct bug report rather than deduplicating
-        let (status, _, second_body) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/_slabs/bug-reports")
-                .header(header::COOKIE, &session_cookie)
-                .header(
-                    header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(Body::from(full_body))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let second_created: Value = serde_json::from_str(&second_body).unwrap();
-        assert_ne!(second_created["id"], inc_id);
-
-        // 4. Incidents UI renders open bug report, screenshot preview, attachment link, and Resolve button
-        let (status, _, ui_html) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(ui_html.contains("Submit button freezes after click"));
-        assert!(ui_html.contains("slabs/rooms/show.rs"));
-        assert!(ui_html.contains(&format!(
-            "/_slabs/incidents/{inc_id}/attachments/{screenshot_blob_id}"
-        )));
-        assert!(ui_html.contains(&format!("/_slabs/incidents/{inc_id}/resolve")));
-        assert!(!ui_html.contains("<script>"));
-        assert!(!ui_html.contains("<style"));
-
-        // 5. Attachment endpoint serves PNG inline with sandbox CSP, forces HTML as attachment, and blocks IDOR
+        // PNG served inline with sandbox CSP
         let (status, headers, raw_png) = send(
             &router,
             http::Request::builder()
                 .uri(format!(
-                    "/_slabs/incidents/{inc_id}/attachments/{screenshot_blob_id}"
+                    "/_slabs/incidents/{}/attachments/{}",
+                    inc.id, png_meta.id
                 ))
                 .body(Body::empty())
                 .unwrap(),
@@ -4342,11 +3361,13 @@ mod tests {
         );
         assert!(raw_png.contains("fake-png-payload"));
 
+        // Active HTML forced to attachment disposition with sandbox CSP
         let (status, headers, _) = send(
             &router,
             http::Request::builder()
                 .uri(format!(
-                    "/_slabs/incidents/{inc_id}/attachments/{html_blob_id}"
+                    "/_slabs/incidents/{}/attachments/{}",
+                    inc.id, html_meta.id
                 ))
                 .body(Body::empty())
                 .unwrap(),
@@ -4365,106 +3386,19 @@ mod tests {
             Some("default-src 'none'; sandbox")
         );
 
-        // Unrelated blob stored directly in ctx.storage cannot be fetched via incident attachment URL (IDOR blocked)
-        let unrelated = ctx
-            .storage
-            .put(
-                "secret.txt",
-                Some("text/plain"),
-                Bytes::from_static(b"top-secret"),
-            )
-            .await
-            .unwrap();
+        // Unrelated blob cannot be downloaded via incident attachment URL (IDOR blocked)
         let (status, _, _) = send(
             &router,
             http::Request::builder()
                 .uri(format!(
-                    "/_slabs/incidents/{inc_id}/attachments/{}",
-                    unrelated.id
+                    "/_slabs/incidents/{}/attachments/{}",
+                    inc.id, unrelated.id
                 ))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // 6. HTML form resolve redirects cleanly back to /_slabs/incidents/ui
-        let (status, headers, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{inc_id}/resolve"))
-                .header(header::ACCEPT, "text/html,application/xhtml+xml")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(
-            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/_slabs/incidents/ui")
-        );
-
-        let _ = std::fs::remove_dir_all(&storage_dir);
-    }
-
-    #[tokio::test]
-    async fn incidents_ui_enforces_prod_auth_and_allows_admin_session() {
-        let storage_dir =
-            std::env::temp_dir().join(format!("slabs_http_ui_auth_{}", slabs_core::id::new("d")));
-        let mut cfg = AppConfig::for_test("demo", storage_dir.clone());
-        cfg.env = AppEnv::Production;
-        let ctx = test_ctx(cfg).await;
-        let router = build_router(ctx.clone(), vec![], &[]);
-
-        // Unauthenticated prod request -> 404 (no metrics_token, no session)
-        let (status, _, _) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // Regular member session -> 403 Forbidden
-        let (_, member_c) = ctx
-            .auth
-            .create_session("usr_member", "member", 7)
-            .await
-            .unwrap();
-        let member_cookie = format!("{}={}", member_c.name(), member_c.value());
-        let (status, _, _) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui")
-                .header(header::COOKIE, &member_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-
-        // Admin session -> 200 OK
-        let (_, admin_c) = ctx
-            .auth
-            .create_session("usr_admin", "admin", 7)
-            .await
-            .unwrap();
-        let admin_cookie = format!("{}={}", admin_c.name(), admin_c.value());
-        let (status, _, html) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui")
-                .header(header::COOKIE, &admin_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("Incidents — demo"));
 
         let _ = std::fs::remove_dir_all(&storage_dir);
     }
@@ -4542,7 +3476,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         // 4. Recurrence after resolve -> fires incident.reopened
-        let _ = record_and_notify_incident(&ctx, input).await.unwrap();
+        let reopened = record_and_notify_incident(&ctx, input).await.unwrap();
+        assert_eq!(reopened.status, "reopened");
 
         // Wait briefly for spawned webhook tasks to complete
         for _ in 0..40 {
@@ -4572,247 +3507,6 @@ mod tests {
             assert_eq!(payload["event"], event_hdr.as_str());
             assert!(payload["sent_at"].as_str().is_some());
             assert_eq!(payload["incident"]["id"], rec.id);
-        }
-
-        let _ = std::fs::remove_dir_all(&storage_dir);
-    }
-
-    #[tokio::test]
-    async fn incident_claim_link_ignore_endpoints_webhooks_and_ui() {
-        let received: Arc<Mutex<Vec<ReceivedWebhook>>> = Arc::new(Mutex::new(Vec::new()));
-        let recv_clone = received.clone();
-
-        let hook_app = Router::new().route(
-            "/hook",
-            post(move |headers: HeaderMap, body: Bytes| {
-                let store = recv_clone.clone();
-                async move {
-                    let event = headers
-                        .get("x-slabs-event")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let sig = headers
-                        .get("x-slabs-signature")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                    store.lock().unwrap().push((event, sig, body));
-                    StatusCode::OK
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, hook_app).await.unwrap() });
-
-        let secret = "whsec_claim_link_ignore_secret";
-        let storage_dir = std::env::temp_dir().join(format!(
-            "slabs_http_inc_lifecycle_{}",
-            slabs_core::id::new("d")
-        ));
-        let mut cfg = AppConfig::for_test("demo", storage_dir.clone());
-        cfg.webhooks_allow_local = true;
-        cfg.incident_webhook_url = Some(format!("http://{addr}/hook"));
-        cfg.incident_webhook_secret = Some(secret.into());
-        let ctx = test_ctx(cfg).await;
-        let router = build_router(ctx.clone(), vec![], &[]);
-
-        // Record an incident across two SHAs so recent_occurrences_json has history
-        let mut input = IncidentInput {
-            kind: "http_5xx".into(),
-            source_file: "slabs/orders/pay.rs".into(),
-            route_pattern: Some("/api/orders/pay".into()),
-            status_code: Some(500),
-            error_message: "card declined upstream".into(),
-            detail: Some("provider 502".into()),
-            context_json: json!({ "request_id": "req_a", "latency_ms": 420 }),
-            git_sha: Some("sha_1111".into()),
-            custom_fingerprint: None,
-        };
-        let rec = record_and_notify_incident(&ctx, input.clone())
-            .await
-            .unwrap();
-        input.git_sha = Some("sha_2222".into());
-        input.context_json = json!({ "request_id": "req_b", "latency_ms": 610 });
-        let _ = record_and_notify_incident(&ctx, input.clone())
-            .await
-            .unwrap();
-
-        // 1. Claim via JSON succeeds and second claim returns 409 Conflict
-        let (status, _, body) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{}/claim", rec.id))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"assignee":"agent-claude"}"#))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "body: {body}");
-        let claimed_json: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(claimed_json["status"], "in_progress");
-        assert_eq!(claimed_json["assignee"], "agent-claude");
-
-        let (status, _, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{}/claim", rec.id))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"assignee":"agent-codex"}"#))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-
-        // 2. Link external tracker validates URL and persists key/url
-        let (status, _, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{}/link", rec.id))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"external_issue_key":"ENG-99","external_issue_url":"javascript:alert(1)"}"#,
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        let (status, _, body) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{}/link", rec.id))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"external_issue_key":"ENG-99","external_issue_url":"https://linear.app/team/issue/ENG-99"}"#,
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "body: {body}");
-
-        // 3. UI in_progress tab renders assignee badge, external issue link, SHA history, and Ignore/Resolve forms
-        let (status, _, ui_html) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui?status=in_progress")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(ui_html.contains("status=in_progress"));
-        assert!(ui_html.contains("status=ignored"));
-        assert!(ui_html.contains("Assignee: agent-claude"));
-        assert!(ui_html.contains("https://linear.app/team/issue/ENG-99"));
-        assert!(ui_html.contains("ENG-99"));
-        assert!(ui_html.contains("sha_1111"));
-        assert!(ui_html.contains("sha_2222"));
-        assert!(ui_html.contains(&format!("/_slabs/incidents/{}/ignore", rec.id)));
-        assert!(ui_html.contains(&format!("/_slabs/incidents/{}/resolve", rec.id)));
-        assert!(!ui_html.contains("<script>"));
-        assert!(!ui_html.contains("<style"));
-
-        // 4. Ignore via HTML form redirects back to /_slabs/incidents/ui
-        let (status, headers, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{}/ignore", rec.id))
-                .header(header::ACCEPT, "text/html")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(
-            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/_slabs/incidents/ui")
-        );
-
-        // Recurrence while ignored must NOT fire a webhook and stays in ignored tab
-        let _ = record_and_notify_incident(&ctx, input).await.unwrap();
-        let (status, _, ignored_html) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui?status=ignored")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(ignored_html.contains(&rec.id));
-
-        // 5. Claim via HTML form on a fresh open incident redirects to /_slabs/incidents/ui
-        let open_input = IncidentInput {
-            kind: "panic".into(),
-            source_file: "slabs/orders/refund.rs".into(),
-            route_pattern: Some("/api/orders/refund".into()),
-            status_code: Some(500),
-            error_message: "index out of bounds".into(),
-            detail: None,
-            context_json: json!({}),
-            git_sha: Some("sha_3333".into()),
-            custom_fingerprint: None,
-        };
-        let open_rec = record_and_notify_incident(&ctx, open_input).await.unwrap();
-        let (status, _, open_ui) = send(
-            &router,
-            http::Request::builder()
-                .uri("/_slabs/incidents/ui?status=open")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(open_ui.contains(&format!("/_slabs/incidents/{}/claim", open_rec.id)));
-
-        let (status, headers, _) = send(
-            &router,
-            http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/_slabs/incidents/{}/claim", open_rec.id))
-                .header(header::ACCEPT, "text/html")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("assignee=alice+bot"))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(
-            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/_slabs/incidents/ui")
-        );
-        let form_claimed = ctx.incidents.get(&open_rec.id).await.unwrap().unwrap();
-        assert_eq!(form_claimed.assignee.as_deref(), Some("alice bot"));
-
-        // Verify signed incident.assigned webhook fired
-        for _ in 0..40 {
-            if received.lock().unwrap().len() >= 4 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let events = received.lock().unwrap().clone();
-        let assigned_events: Vec<&ReceivedWebhook> = events
-            .iter()
-            .filter(|(ev, _, _)| ev == "incident.assigned")
-            .collect();
-        assert_eq!(
-            assigned_events.len(),
-            2,
-            "expected 2 incident.assigned webhooks, got {events:?}"
-        );
-        for (_, sig_hdr, raw_body) in assigned_events {
-            let expected_sig = sign_incident_webhook(secret, raw_body);
-            assert_eq!(sig_hdr.as_deref(), Some(expected_sig.as_str()));
-            let payload: Value = serde_json::from_slice(raw_body).unwrap();
-            assert_eq!(payload["event"], "incident.assigned");
-            assert_eq!(payload["incident"]["status"], "in_progress");
         }
 
         let _ = std::fs::remove_dir_all(&storage_dir);

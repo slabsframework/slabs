@@ -7,16 +7,16 @@ description: Closed-loop procedure for triaging, reproducing, and fixing product
 
 Follow every step in order to turn a production error or slow route into a verified pull request with a co-located regression test. Do not guess across the whole codebase; use the incident metadata to jump straight to the owning slab or job file.
 
-## 1. Pull open incidents and slowest routes
+## 1. Pull active incidents and slowest routes
 
-Set `SLABS_URL` and `SLABS_METRICS_TOKEN` (or pass `--url` and `--token`), then pull both open incidents and live per-route latency percentiles:
+Set `SLABS_URL` and `SLABS_METRICS_TOKEN` (or pass `--url` and `--token`), then pull both active incidents (`open` and `reopened`) and live per-route latency percentiles:
 
 ```bash
 slabs incidents list --json
 slabs incidents perf --json
 ```
 
-Prioritize open runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`) by occurrence count, then inspect `slow_request`, `slow_job`, and the slowest `p95` routes in the performance report.
+`slabs incidents list` defaults to `--status active` (returning `open` and `reopened` incidents). Pass `--status open|reopened|resolved|all` when inspecting specific states. Prioritize active runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`) by occurrence count, then inspect `slow_request`, `slow_job`, and the slowest `p95` routes in the performance report.
 
 ## 2. Inspect the single incident
 
@@ -32,7 +32,7 @@ Record these fields before opening any source file:
 - `route_pattern`: the matched Axum route pattern, if applicable.
 - `git_sha`: the deployed commit where the incident occurred.
 - `fingerprint`: the deduplication key to reference in your commit message and pull request.
-- `context_json`, `detail`, and `repro_hint`: request parameters, status, latency, backtrace excerpt, or client error context.
+- `context_json`, `detail`, `repro_hint`, and `repro_test`: request parameters, status, latency, backtrace excerpt, curl hint, and a ready-to-paste failing test skeleton.
 
 ## 3. Read only that single source file and `schema.sql`
 
@@ -47,11 +47,12 @@ Avoid scanning unrelated slabs or introducing shared helper abstractions to fix 
 
 Match the incident kind to its failure class:
 
-- **Runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`):**
+- **Runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`):**
   - Check slice indexing, integer conversions, and `Option`/`Result` handling for panic paths or missing `?` conversions to `SlabError`.
   - Check SQLite or PostgreSQL constraint violations (`UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`) against `schema.sql`.
-  - For `client_error` reports collected by `/_slabs/client-errors`, check missing HTMX `hx-target` IDs, swapped DOM elements, or client script exceptions.
-  - For `job_dead` records, check payload deserialization, idempotency, and unhandled upstream or SMTP/HTTP errors.
+  - For `job_dead` records, check invalid JSON payloads, payload deserialization, idempotency, and unhandled upstream or SMTP/HTTP errors.
+  - For `user_bug_report` records submitted via your app's bug-report slab, inspect the reporter metadata, sanitized `referer_path`, and scoped attachments in `context_json`.
+  - Correlate structured `tracing` logs by filtering on `slab_file` and `X-Request-Id`.
 - **Performance bottlenecks (`slow_request`, `slow_job`, high `p95` latency):**
   - Run `Db::explain_query_plan` inside a test to spot SQLite `SCAN` full table scans that need a covering or composite index.
   - Check for N+1 queries executed inside loops and replace them with a single parameterized `JOIN` or `WHERE ... IN (...)` query.
@@ -60,7 +61,7 @@ Match the incident kind to its failure class:
 
 ## 5. Add a failing co-located test first
 
-Open the `#[cfg(test)] mod tests` block at the bottom of the same `source_file` and add a test using `crate::test_app().await`:
+Open the `#[cfg(test)] mod tests` block at the bottom of the same `source_file` and paste the `repro_test` skeleton from `slabs incidents show <id>` (using `crate::test_app().await`):
 
 - For runtime errors, reproduce the failing request, payload, or job input and assert the expected status code and state.
 - For performance bottlenecks, run `explain_query_plan` on the slow query and assert it uses an index (`USING INDEX`) rather than scanning the full table (`SCAN`).

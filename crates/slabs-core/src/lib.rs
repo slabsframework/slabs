@@ -55,8 +55,7 @@
 //! - `SLABS_GIT_SHA`: optional deployment commit SHA attached to recorded runtime incidents.
 //! - `SLABS_INCIDENT_WEBHOOK_URL`: optional outbound webhook URL notified when a new or re-opened runtime incident is recorded or resolved.
 //! - `SLABS_INCIDENT_WEBHOOK_SECRET`: optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`X-Slabs-Signature: sha256=<hex>`).
-//! - `SLABS_BUG_REPORTER`: enables the built-in user bug reporter endpoint (`POST /_slabs/bug-reports`) and widget helper when `"1"` or `"true"`. Defaults to `true` in `Development` and `Staging`, and `false` in `Production` and `Test`.
-//! - `SLABS_BUG_REPORTER_ANONYMOUS`: allows unauthenticated callers to submit bug reports when `"1"` or `"true"`. Defaults to `false`.
+//! - `SLABS_INCIDENT_STALE_DAYS`: number of days after which inactive `"open"` or `"reopened"` runtime incidents are auto-resolved (`0` disables auto-closing). Defaults to `30`.
 //!
 //! # Invariants
 //!
@@ -599,10 +598,8 @@ pub struct AppConfig {
     /// Optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`SLABS_INCIDENT_WEBHOOK_SECRET`).
     #[serde(default, skip_serializing)]
     pub incident_webhook_secret: Option<String>,
-    /// Enables the built-in user bug reporter endpoint and widget (`SLABS_BUG_REPORTER`, defaults to `true` in development/staging and `false` in production/test).
-    pub bug_reporter_enabled: bool,
-    /// Allows unauthenticated users to submit bug reports (`SLABS_BUG_REPORTER_ANONYMOUS`, default `false`).
-    pub bug_reporter_allow_anonymous: bool,
+    /// Days of inactivity before active runtime incidents are auto-resolved (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables auto-closing).
+    pub incident_stale_days: u64,
 }
 
 impl fmt::Debug for AppConfig {
@@ -637,11 +634,7 @@ impl fmt::Debug for AppConfig {
             .field("git_sha", &self.git_sha)
             .field("incident_webhook_url", &redacted_incident_webhook_url)
             .field("incident_webhook_secret", &redacted_incident_webhook_secret)
-            .field("bug_reporter_enabled", &self.bug_reporter_enabled)
-            .field(
-                "bug_reporter_allow_anonymous",
-                &self.bug_reporter_allow_anonymous,
-            )
+            .field("incident_stale_days", &self.incident_stale_days)
             .finish()
     }
 }
@@ -764,10 +757,10 @@ impl AppConfig {
             git_sha,
             incident_webhook_url,
             incident_webhook_secret,
-            bug_reporter_enabled: parse_bool_env("SLABS_BUG_REPORTER")
-                .unwrap_or(matches!(env, AppEnv::Development | AppEnv::Staging)),
-            bug_reporter_allow_anonymous: parse_bool_env("SLABS_BUG_REPORTER_ANONYMOUS")
-                .unwrap_or(false),
+            incident_stale_days: std::env::var("SLABS_INCIDENT_STALE_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
         }
     }
 
@@ -807,8 +800,7 @@ impl AppConfig {
             git_sha: None,
             incident_webhook_url: None,
             incident_webhook_secret: None,
-            bug_reporter_enabled: false,
-            bug_reporter_allow_anonymous: false,
+            incident_stale_days: 30,
         }
     }
 
@@ -1134,8 +1126,7 @@ mod tests {
         assert!(config.git_sha.is_none());
         assert!(config.incident_webhook_url.is_none());
         assert!(config.incident_webhook_secret.is_none());
-        assert!(!config.bug_reporter_enabled);
-        assert!(!config.bug_reporter_allow_anonymous);
+        assert_eq!(config.incident_stale_days, 30);
 
         config.secret_key = "super-secret-signing-key-value-32-bytes!".into();
         config.metrics_token = Some("metrics-bearer-secret".into());
@@ -1154,6 +1145,7 @@ mod tests {
         assert!(rendered.contains("metrics_token: Some(\"[REDACTED]\")"));
         assert!(rendered.contains("incident_webhook_url: Some(\"[CONFIGURED]\")"));
         assert!(rendered.contains("incident_webhook_secret: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("incident_stale_days: 30"));
         assert!(rendered.contains("secret_key: \"[REDACTED]\""));
 
         let serialized = serde_json::to_value(&config).unwrap();

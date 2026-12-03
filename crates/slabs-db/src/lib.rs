@@ -247,9 +247,6 @@ CREATE TABLE IF NOT EXISTS slabs_incidents (
     occurrences INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'open',
     resolved_in_sha TEXT,
-    assignee TEXT,
-    external_issue_key TEXT,
-    external_issue_url TEXT,
     recent_occurrences_json TEXT NOT NULL DEFAULT '[]',
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
@@ -404,9 +401,6 @@ CREATE TABLE IF NOT EXISTS slabs_incidents (
     occurrences INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'open',
     resolved_in_sha TEXT,
-    assignee TEXT,
-    external_issue_key TEXT,
-    external_issue_url TEXT,
     recent_occurrences_json TEXT NOT NULL DEFAULT '[]',
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
@@ -666,16 +660,10 @@ pub struct IncidentRecord {
     pub git_sha: Option<String>,
     /// Number of times this fingerprinted incident has occurred.
     pub occurrences: i64,
-    /// Lifecycle state (`"open"`, `"in_progress"`, `"resolved"`, or `"ignored"`).
+    /// Lifecycle state (`"open"`, `"resolved"`, or `"reopened"`).
     pub status: String,
     /// Optional Git commit SHA recorded when the incident was resolved.
     pub resolved_in_sha: Option<String>,
-    /// Optional assignee name (agent or engineer) currently investigating the incident.
-    pub assignee: Option<String>,
-    /// Optional external tracker issue key (for example `"ENG-412"` or `"#42"`).
-    pub external_issue_key: Option<String>,
-    /// Optional external tracker issue URL (`http://` or `https://`).
-    pub external_issue_url: Option<String>,
     /// JSON array of the last 10 occurrence snapshots (`seen_at`, `git_sha`, `request_id`, `latency_ms`).
     pub recent_occurrences_json: String,
     /// Fixed-width UTC RFC 3339 timestamp when the incident was first recorded.
@@ -690,9 +678,9 @@ pub struct IncidentRecord {
 pub enum IncidentOutcome {
     /// A brand-new incident row was inserted.
     Opened,
-    /// A previously resolved incident recurred and was transitioned back to `"open"`.
+    /// A previously resolved incident recurred and was transitioned to `"reopened"`.
     Reopened,
-    /// An already-open incident matched the fingerprint and had its occurrence count incremented.
+    /// An already-active (`"open"` or `"reopened"`) incident matched the fingerprint and had its occurrence count incremented.
     Incremented,
 }
 
@@ -794,8 +782,7 @@ impl Incidents {
         let existing: Option<IncidentRecord> = sqlx::query_as(
             "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
                     detail, context_json, git_sha, occurrences, status, resolved_in_sha,
-                    assignee, external_issue_key, external_issue_url, recent_occurrences_json,
-                    first_seen_at, last_seen_at
+                    recent_occurrences_json, first_seen_at, last_seen_at
              FROM slabs_incidents
              WHERE fingerprint = ?",
         )
@@ -806,7 +793,7 @@ impl Incidents {
         let (record, outcome) = if let Some(prev) = existing {
             let reopened = prev.status == "resolved";
             let next_status = if reopened {
-                "open".to_owned()
+                "reopened".to_owned()
             } else {
                 prev.status.clone()
             };
@@ -814,11 +801,6 @@ impl Incidents {
                 None
             } else {
                 prev.resolved_in_sha.clone()
-            };
-            let next_assignee = if reopened {
-                None
-            } else {
-                prev.assignee.clone()
             };
             let next_occurrences = prev.occurrences + 1;
             let next_recent_occurrences_json =
@@ -833,7 +815,6 @@ impl Incidents {
                      git_sha = ?,
                      status = ?,
                      resolved_in_sha = ?,
-                     assignee = ?,
                      recent_occurrences_json = ?
                  WHERE id = ?",
             )
@@ -844,7 +825,6 @@ impl Incidents {
             .bind(&input.git_sha)
             .bind(&next_status)
             .bind(&next_resolved_in_sha)
-            .bind(&next_assignee)
             .bind(&next_recent_occurrences_json)
             .bind(&prev.id)
             .execute(&mut *tx)
@@ -864,9 +844,6 @@ impl Incidents {
                 occurrences: next_occurrences,
                 status: next_status,
                 resolved_in_sha: next_resolved_in_sha,
-                assignee: next_assignee,
-                external_issue_key: prev.external_issue_key,
-                external_issue_url: prev.external_issue_url,
                 recent_occurrences_json: next_recent_occurrences_json,
                 first_seen_at: prev.first_seen_at,
                 last_seen_at: now,
@@ -884,10 +861,9 @@ impl Incidents {
                 "INSERT INTO slabs_incidents (
                      id, fingerprint, kind, source_file, route_pattern, status_code,
                      error_message, detail, context_json, git_sha, occurrences,
-                     status, resolved_in_sha, assignee, external_issue_key,
-                     external_issue_url, recent_occurrences_json, first_seen_at, last_seen_at
+                     status, resolved_in_sha, recent_occurrences_json, first_seen_at, last_seen_at
                  )
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', NULL, NULL, NULL, NULL, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', NULL, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&fingerprint)
@@ -919,9 +895,6 @@ impl Incidents {
                 occurrences: 1,
                 status: "open".to_owned(),
                 resolved_in_sha: None,
-                assignee: None,
-                external_issue_key: None,
-                external_issue_url: None,
                 recent_occurrences_json,
                 first_seen_at: now.clone(),
                 last_seen_at: now,
@@ -947,42 +920,70 @@ impl Incidents {
 
     /// Lists up to `limit` (clamped to `1..=500`) incidents ordered by `last_seen_at DESC` on the read pool.
     ///
-    /// Pass `status = Some("open")`, `Some("in_progress")`, `Some("resolved")`, or `Some("ignored")`
-    /// to filter by lifecycle state, or `None` / `Some("all")` to return all incidents.
+    /// - `None` or `Some("active")`: returns active incidents (`status IN ('open', 'reopened')`).
+    /// - `Some("open")`, `Some("reopened")`, or `Some("resolved")`: returns exact status matches.
+    /// - `Some("all")`: returns incidents across all lifecycle states.
     pub async fn list(&self, status: Option<&str>, limit: i64) -> SlabResult<Vec<IncidentRecord>> {
         let limit = limit.clamp(1, 500);
-        let filter = status
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let filter = status.map(str::trim).filter(|s| !s.is_empty());
 
-        let rows: Vec<IncidentRecord> = if let Some(st) = filter {
-            sqlx::query_as(
-                "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
-                        detail, context_json, git_sha, occurrences, status, resolved_in_sha,
-                        assignee, external_issue_key, external_issue_url, recent_occurrences_json,
-                        first_seen_at, last_seen_at
-                 FROM slabs_incidents
-                 WHERE status = ?
-                 ORDER BY last_seen_at DESC, id DESC
-                 LIMIT ?",
-            )
-            .bind(st)
-            .bind(limit)
-            .fetch_all(self.db.reader())
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
-                        detail, context_json, git_sha, occurrences, status, resolved_in_sha,
-                        assignee, external_issue_key, external_issue_url, recent_occurrences_json,
-                        first_seen_at, last_seen_at
-                 FROM slabs_incidents
-                 ORDER BY last_seen_at DESC, id DESC
-                 LIMIT ?",
-            )
-            .bind(limit)
-            .fetch_all(self.db.reader())
-            .await?
+        let rows: Vec<IncidentRecord> = match filter {
+            None => {
+                sqlx::query_as(
+                    "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
+                            detail, context_json, git_sha, occurrences, status, resolved_in_sha,
+                            recent_occurrences_json, first_seen_at, last_seen_at
+                     FROM slabs_incidents
+                     WHERE status IN ('open', 'reopened')
+                     ORDER BY last_seen_at DESC, id DESC
+                     LIMIT ?",
+                )
+                .bind(limit)
+                .fetch_all(self.db.reader())
+                .await?
+            }
+            Some(st) if st.eq_ignore_ascii_case("active") => {
+                sqlx::query_as(
+                    "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
+                            detail, context_json, git_sha, occurrences, status, resolved_in_sha,
+                            recent_occurrences_json, first_seen_at, last_seen_at
+                     FROM slabs_incidents
+                     WHERE status IN ('open', 'reopened')
+                     ORDER BY last_seen_at DESC, id DESC
+                     LIMIT ?",
+                )
+                .bind(limit)
+                .fetch_all(self.db.reader())
+                .await?
+            }
+            Some(st) if st.eq_ignore_ascii_case("all") => {
+                sqlx::query_as(
+                    "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
+                            detail, context_json, git_sha, occurrences, status, resolved_in_sha,
+                            recent_occurrences_json, first_seen_at, last_seen_at
+                     FROM slabs_incidents
+                     ORDER BY last_seen_at DESC, id DESC
+                     LIMIT ?",
+                )
+                .bind(limit)
+                .fetch_all(self.db.reader())
+                .await?
+            }
+            Some(st) => {
+                sqlx::query_as(
+                    "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
+                            detail, context_json, git_sha, occurrences, status, resolved_in_sha,
+                            recent_occurrences_json, first_seen_at, last_seen_at
+                     FROM slabs_incidents
+                     WHERE status = ?
+                     ORDER BY last_seen_at DESC, id DESC
+                     LIMIT ?",
+                )
+                .bind(st)
+                .bind(limit)
+                .fetch_all(self.db.reader())
+                .await?
+            }
         };
         Ok(rows)
     }
@@ -992,8 +993,7 @@ impl Incidents {
         let row: Option<IncidentRecord> = sqlx::query_as(
             "SELECT id, fingerprint, kind, source_file, route_pattern, status_code, error_message,
                     detail, context_json, git_sha, occurrences, status, resolved_in_sha,
-                    assignee, external_issue_key, external_issue_url, recent_occurrences_json,
-                    first_seen_at, last_seen_at
+                    recent_occurrences_json, first_seen_at, last_seen_at
              FROM slabs_incidents
              WHERE id = ?",
         )
@@ -1001,94 +1001,6 @@ impl Incidents {
         .fetch_optional(self.db.reader())
         .await?;
         Ok(row)
-    }
-
-    /// Atomically claims an `"open"` incident for `assignee`, transitioning it to `"in_progress"`.
-    ///
-    /// Returns `true` when the incident was open and claimed, or `false` if it does not exist,
-    /// was already claimed, or is not in the `"open"` state.
-    pub async fn claim(&self, id: &str, assignee: &str) -> SlabResult<bool> {
-        let trimmed = assignee.trim();
-        if trimmed.is_empty() {
-            return Err(SlabError::validation("assignee", "cannot be empty"));
-        }
-        let clean_assignee = truncate_utf8(trimmed, 128);
-        let now = format_utc_micros(chrono::Utc::now());
-        let res = sqlx::query(
-            "UPDATE slabs_incidents
-             SET status = 'in_progress',
-                 assignee = ?,
-                 last_seen_at = ?
-             WHERE id = ? AND status = 'open'",
-        )
-        .bind(clean_assignee)
-        .bind(&now)
-        .bind(id)
-        .execute(self.db.writer())
-        .await?;
-        Ok(res.rows_affected() > 0)
-    }
-
-    /// Links an external issue tracker key and `http://` or `https://` URL to an incident.
-    ///
-    /// Returns `true` if a matching row was updated, or `false` if `id` does not exist.
-    pub async fn link_external(&self, id: &str, key: &str, url: &str) -> SlabResult<bool> {
-        let clean_key = key.trim();
-        if clean_key.is_empty() {
-            return Err(SlabError::validation(
-                "external_issue_key",
-                "cannot be empty",
-            ));
-        }
-        let clean_url = url.trim();
-        let valid_scheme = clean_url.starts_with("https://") || clean_url.starts_with("http://");
-        if !valid_scheme
-            || clean_url.len() <= "http://".len()
-            || clean_url
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(SlabError::validation(
-                "external_issue_url",
-                "must be a valid http:// or https:// URL",
-            ));
-        }
-        let clean_key = truncate_utf8(clean_key, 128);
-        let clean_url = truncate_utf8(clean_url, 1024);
-        let now = format_utc_micros(chrono::Utc::now());
-        let res = sqlx::query(
-            "UPDATE slabs_incidents
-             SET external_issue_key = ?,
-                 external_issue_url = ?,
-                 last_seen_at = ?
-             WHERE id = ?",
-        )
-        .bind(clean_key)
-        .bind(clean_url)
-        .bind(&now)
-        .bind(id)
-        .execute(self.db.writer())
-        .await?;
-        Ok(res.rows_affected() > 0)
-    }
-
-    /// Marks an incident as `"ignored"` and updates `last_seen_at`.
-    ///
-    /// Future occurrences increment the counter and append to `recent_occurrences_json` without
-    /// reopening the incident or firing alert webhooks.
-    pub async fn ignore(&self, id: &str) -> SlabResult<bool> {
-        let now = format_utc_micros(chrono::Utc::now());
-        let res = sqlx::query(
-            "UPDATE slabs_incidents
-             SET status = 'ignored',
-                 last_seen_at = ?
-             WHERE id = ?",
-        )
-        .bind(&now)
-        .bind(id)
-        .execute(self.db.writer())
-        .await?;
-        Ok(res.rows_affected() > 0)
     }
 
     /// Marks an incident as `"resolved"` with an optional `resolved_in_sha`, updating `last_seen_at`.
@@ -1111,33 +1023,43 @@ impl Incidents {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Re-opens an incident by setting `status = 'open'`, clearing `resolved_in_sha` and `assignee`,
-    /// and updating `last_seen_at`.
+    /// Auto-resolves active (`"open"` or `"reopened"`) incidents whose `last_seen_at` is older
+    /// than `stale_days` days, recording `resolved_in_sha = 'auto:stale'` when unset.
     ///
-    /// Returns `true` if a matching row was updated, or `false` if `id` does not exist.
-    pub async fn reopen(&self, id: &str) -> SlabResult<bool> {
-        let now = format_utc_micros(chrono::Utc::now());
+    /// Passing `0` disables auto-closing and returns `Ok(0)`. Returns the number of rows closed.
+    pub async fn close_stale(&self, stale_days: u64) -> SlabResult<u64> {
+        if stale_days == 0 {
+            return Ok(0);
+        }
+        let days = i64::try_from(stale_days.min(3650)).unwrap_or(3650);
+        let now_dt = chrono::Utc::now();
+        let cutoff_dt = now_dt
+            .checked_sub_signed(chrono::Duration::days(days))
+            .ok_or_else(|| SlabError::internal("stale incident cutoff timestamp overflow"))?;
+        let now = format_utc_micros(now_dt);
+        let cutoff = format_utc_micros(cutoff_dt);
         let res = sqlx::query(
             "UPDATE slabs_incidents
-             SET status = 'open',
-                 resolved_in_sha = NULL,
-                 assignee = NULL,
+             SET status = 'resolved',
+                 resolved_in_sha = COALESCE(resolved_in_sha, 'auto:stale'),
                  last_seen_at = ?
-             WHERE id = ?",
+             WHERE status IN ('open', 'reopened')
+               AND last_seen_at < ?",
         )
         .bind(&now)
-        .bind(id)
+        .bind(&cutoff)
         .execute(self.db.writer())
         .await?;
-        Ok(res.rows_affected() > 0)
+        Ok(res.rows_affected())
     }
 
-    /// Returns the number of currently open incidents on the read pool.
+    /// Returns the number of currently active (`"open"` or `"reopened"`) incidents on the read pool.
     pub async fn count_open(&self) -> SlabResult<i64> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM slabs_incidents WHERE status = 'open'")
-                .fetch_one(self.db.reader())
-                .await?;
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM slabs_incidents WHERE status IN ('open', 'reopened')",
+        )
+        .fetch_one(self.db.reader())
+        .await?;
         Ok(count)
     }
 }
@@ -1273,12 +1195,6 @@ impl Db {
             .await?;
         self.ensure_sqlite_column("slabs_blobs", "scope", "TEXT")
             .await?;
-        self.ensure_sqlite_column("slabs_incidents", "assignee", "TEXT")
-            .await?;
-        self.ensure_sqlite_column("slabs_incidents", "external_issue_key", "TEXT")
-            .await?;
-        self.ensure_sqlite_column("slabs_incidents", "external_issue_url", "TEXT")
-            .await?;
         self.ensure_sqlite_column(
             "slabs_incidents",
             "recent_occurrences_json",
@@ -1376,6 +1292,22 @@ impl Db {
         Ok(())
     }
 
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer pool and cleanly closes
+    /// both the reader and writer connection pools.
+    ///
+    /// Logs a warning if the checkpoint fails rather than panicking so graceful
+    /// shutdown always completes cleanly.
+    pub async fn checkpoint_and_close(&self) {
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.write_pool)
+            .await
+        {
+            tracing::warn!(error = %err, "SQLite WAL checkpoint failed during shutdown");
+        }
+        self.read_pool.close().await;
+        self.write_pool.close().await;
+    }
+
     /// Runs `SQLite` `EXPLAIN QUERY PLAN` for a single read-only `SELECT` or `WITH` statement
     /// against the read pool and returns each plan `detail` line.
     ///
@@ -1466,9 +1398,6 @@ impl PgDb {
             "ALTER TABLE IF EXISTS slabs_jobs ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
              ALTER TABLE IF EXISTS slabs_idempotency_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
              ALTER TABLE IF EXISTS slabs_blobs ADD COLUMN IF NOT EXISTS scope TEXT;
-             ALTER TABLE IF EXISTS slabs_incidents ADD COLUMN IF NOT EXISTS assignee TEXT;
-             ALTER TABLE IF EXISTS slabs_incidents ADD COLUMN IF NOT EXISTS external_issue_key TEXT;
-             ALTER TABLE IF EXISTS slabs_incidents ADD COLUMN IF NOT EXISTS external_issue_url TEXT;
              ALTER TABLE IF EXISTS slabs_incidents ADD COLUMN IF NOT EXISTS recent_occurrences_json TEXT NOT NULL DEFAULT '[]';",
         )
         .execute(&self.pool)
@@ -1927,18 +1856,17 @@ mod tests {
                 .fetch_all(db.reader())
                 .await
                 .unwrap();
-        for col in [
-            "assignee",
-            "external_issue_key",
-            "external_issue_url",
-            "recent_occurrences_json",
-        ] {
-            assert!(
-                incident_cols.iter().any(|(c,)| c == col),
-                "missing upgraded column {col}"
-            );
-            assert!(SYSTEM_SCHEMA_SQL.contains(col));
-            assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains(col));
+        assert!(
+            incident_cols
+                .iter()
+                .any(|(c,)| c == "recent_occurrences_json"),
+            "missing upgraded column recent_occurrences_json"
+        );
+        assert!(SYSTEM_SCHEMA_SQL.contains("recent_occurrences_json"));
+        assert!(POSTGRES_SYSTEM_SCHEMA_SQL.contains("recent_occurrences_json"));
+        for removed in ["assignee", "external_issue_key", "external_issue_url"] {
+            assert!(!SYSTEM_SCHEMA_SQL.contains(removed));
+            assert!(!POSTGRES_SYSTEM_SCHEMA_SQL.contains(removed));
         }
 
         // Verify security pragmas
@@ -2096,22 +2024,42 @@ mod tests {
         assert_eq!(resolved_list.len(), 1);
         assert_eq!(resolved_list[0].resolved_in_sha.as_deref(), Some("sha_fix"));
 
-        // Re-occurring resolved incident re-opens and returns is_new = true
-        let (reopened, is_reopened) = incidents.record(input).await.unwrap();
+        // Re-occurring resolved incident transitions to "reopened" and returns is_new = true
+        let (reopened, is_reopened) = incidents.record(input.clone()).await.unwrap();
         assert!(is_reopened);
         assert_eq!(reopened.id, first.id);
-        assert_eq!(reopened.status, "open");
+        assert_eq!(reopened.status, "reopened");
         assert_eq!(reopened.occurrences, 3);
         assert!(reopened.resolved_in_sha.is_none());
         assert_eq!(incidents.count_open().await.unwrap(), 1);
 
-        // Listing with None / "all" returns the row and clamps limits
+        // Another occurrence while "reopened" keeps status "reopened" and returns is_new = false
+        let (still_reopened, is_new_again) = incidents.record(input).await.unwrap();
+        assert!(!is_new_again);
+        assert_eq!(still_reopened.status, "reopened");
+        assert_eq!(still_reopened.occurrences, 4);
+
+        // Listing with None / "active" / "reopened" / "all" filters accurately and clamps limits
         assert_eq!(incidents.list(None, -1).await.unwrap().len(), 1);
+        assert_eq!(incidents.list(Some("active"), 10).await.unwrap().len(), 1);
+        assert_eq!(incidents.list(Some("reopened"), 10).await.unwrap().len(), 1);
+        assert!(incidents.list(Some("open"), 10).await.unwrap().is_empty());
         assert_eq!(incidents.list(Some("all"), 999).await.unwrap().len(), 1);
+
+        // Resolving a "reopened" incident transitions back to "resolved"
+        assert!(incidents
+            .resolve(&first.id, Some("sha_fix_2"))
+            .await
+            .unwrap());
+        assert_eq!(incidents.count_open().await.unwrap(), 0);
+        assert!(incidents.list(Some("active"), 10).await.unwrap().is_empty());
+        assert!(incidents.list(None, 10).await.unwrap().is_empty());
+        assert_eq!(incidents.list(Some("resolved"), 10).await.unwrap().len(), 1);
+        assert_eq!(incidents.list(Some("all"), 10).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn incidents_record_with_outcome_lifecycle_reopen_and_user_bug_reports() {
+    async fn incidents_record_with_outcome_lifecycle_and_user_bug_reports() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
         let incidents = Incidents::new(db);
@@ -2130,28 +2078,32 @@ mod tests {
 
         let (rec1, outcome1) = incidents.record_with_outcome(base.clone()).await.unwrap();
         assert_eq!(outcome1, IncidentOutcome::Opened);
+        assert_eq!(rec1.status, "open");
         assert_eq!(rec1.occurrences, 1);
 
         let (rec2, outcome2) = incidents.record_with_outcome(base.clone()).await.unwrap();
         assert_eq!(outcome2, IncidentOutcome::Incremented);
         assert_eq!(rec2.id, rec1.id);
+        assert_eq!(rec2.status, "open");
         assert_eq!(rec2.occurrences, 2);
 
         assert!(incidents.resolve(&rec1.id, Some("sha_fix")).await.unwrap());
-        let (rec3, outcome3) = incidents.record_with_outcome(base).await.unwrap();
+        let (rec3, outcome3) = incidents.record_with_outcome(base.clone()).await.unwrap();
         assert_eq!(outcome3, IncidentOutcome::Reopened);
         assert_eq!(rec3.id, rec1.id);
-        assert_eq!(rec3.status, "open");
+        assert_eq!(rec3.status, "reopened");
         assert_eq!(rec3.occurrences, 3);
         assert!(rec3.resolved_in_sha.is_none());
 
-        // Explicit reopen helper works on resolved incidents and returns false when missing
+        let (rec4, outcome4) = incidents.record_with_outcome(base).await.unwrap();
+        assert_eq!(outcome4, IncidentOutcome::Incremented);
+        assert_eq!(rec4.status, "reopened");
+        assert_eq!(rec4.occurrences, 4);
+
         assert!(incidents.resolve(&rec1.id, Some("sha_fix2")).await.unwrap());
-        assert!(incidents.reopen(&rec1.id).await.unwrap());
-        assert!(!incidents.reopen("inc_missing").await.unwrap());
-        let reopened_row = incidents.get(&rec1.id).await.unwrap().unwrap();
-        assert_eq!(reopened_row.status, "open");
-        assert!(reopened_row.resolved_in_sha.is_none());
+        let resolved_row = incidents.get(&rec1.id).await.unwrap().unwrap();
+        assert_eq!(resolved_row.status, "resolved");
+        assert_eq!(resolved_row.resolved_in_sha.as_deref(), Some("sha_fix2"));
 
         // User bug reports without custom_fingerprint create distinct open incidents
         let bug = IncidentInput {
@@ -2271,10 +2223,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incidents_claim_link_ignore_reopen_and_occurrence_ring_buffer() {
+    async fn incidents_ring_buffer_active_filtering_and_close_stale() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
-        let incidents = Incidents::new(db);
+        let incidents = Incidents::new(db.clone());
 
         // Record 12 occurrences of the same fingerprinted incident; ring buffer keeps last 10
         let mut inc_id = String::new();
@@ -2314,42 +2266,7 @@ mod tests {
             }
         }
 
-        // Atomic claim transitions open -> in_progress and blocks concurrent second claim
-        assert!(incidents.claim(&inc_id, "   ").await.is_err());
-        assert!(incidents.claim(&inc_id, "agent-alpha").await.unwrap());
-        assert!(!incidents.claim(&inc_id, "agent-beta").await.unwrap());
-
-        let claimed = incidents.get(&inc_id).await.unwrap().unwrap();
-        assert_eq!(claimed.status, "in_progress");
-        assert_eq!(claimed.assignee.as_deref(), Some("agent-alpha"));
-        assert_eq!(
-            incidents.list(Some("in_progress"), 10).await.unwrap().len(),
-            1
-        );
-
-        // External tracker linking validates URL scheme and persists key/url
-        assert!(incidents
-            .link_external(&inc_id, "ENG-42", "javascript:alert(1)")
-            .await
-            .is_err());
-        assert!(incidents
-            .link_external(&inc_id, "", "https://linear.app/team/issue/ENG-42")
-            .await
-            .is_err());
-        assert!(incidents
-            .link_external(&inc_id, "ENG-42", "https://linear.app/team/issue/ENG-42")
-            .await
-            .unwrap());
-        assert!(!incidents
-            .link_external(
-                "inc_missing",
-                "ENG-42",
-                "https://linear.app/team/issue/ENG-42"
-            )
-            .await
-            .unwrap());
-
-        // Resolve then recur -> reopens to open, clears assignee, preserves external issue link
+        // Resolve then recur -> transitions to "reopened" and clears resolved_in_sha
         assert!(incidents.resolve(&inc_id, Some("sha_fix")).await.unwrap());
         let recur_input = IncidentInput {
             kind: "http_5xx".into(),
@@ -2367,28 +2284,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, IncidentOutcome::Reopened);
-        assert_eq!(reopened.status, "open");
-        assert!(reopened.assignee.is_none());
+        assert_eq!(reopened.status, "reopened");
         assert!(reopened.resolved_in_sha.is_none());
-        assert_eq!(reopened.external_issue_key.as_deref(), Some("ENG-42"));
-        assert_eq!(
-            reopened.external_issue_url.as_deref(),
-            Some("https://linear.app/team/issue/ENG-42")
-        );
 
-        // Ignore -> stays ignored on recurrence, increments occurrences & recent history, returns Incremented
-        assert!(incidents.ignore(&inc_id).await.unwrap());
-        assert!(!incidents.ignore("inc_missing").await.unwrap());
-        assert_eq!(incidents.list(Some("ignored"), 10).await.unwrap().len(), 1);
+        // Add a second fresh "open" incident so active = 1 open + 1 reopened = 2
+        let fresh_input = IncidentInput {
+            kind: "slow_request".into(),
+            source_file: "slabs/orders/list.rs".into(),
+            route_pattern: Some("/api/orders".into()),
+            status_code: Some(200),
+            error_message: "slow query".into(),
+            detail: None,
+            context_json: serde_json::json!({ "latency_ms": 900 }),
+            git_sha: Some("sha_13".into()),
+            custom_fingerprint: None,
+        };
+        let (fresh, fresh_outcome) = incidents.record_with_outcome(fresh_input).await.unwrap();
+        assert_eq!(fresh_outcome, IncidentOutcome::Opened);
 
-        let (still_ignored, ignored_outcome) =
+        assert_eq!(incidents.count_open().await.unwrap(), 2);
+        assert_eq!(incidents.list(Some("active"), 10).await.unwrap().len(), 2);
+        assert_eq!(incidents.list(None, 10).await.unwrap().len(), 2);
+        assert_eq!(incidents.list(Some("open"), 10).await.unwrap().len(), 1);
+        assert_eq!(incidents.list(Some("reopened"), 10).await.unwrap().len(), 1);
+
+        // Age the reopened incident past 30 days (45 days old)
+        let old_ts = format_utc_micros(chrono::Utc::now() - chrono::Duration::days(45));
+        sqlx::query("UPDATE slabs_incidents SET last_seen_at = ? WHERE id = ?")
+            .bind(&old_ts)
+            .bind(&inc_id)
+            .execute(db.writer())
+            .await
+            .unwrap();
+
+        // close_stale(0) is a no-op
+        assert_eq!(incidents.close_stale(0).await.unwrap(), 0);
+        assert_eq!(incidents.count_open().await.unwrap(), 2);
+
+        // close_stale(30) auto-resolves only the stale incident and stamps 'auto:stale'
+        assert_eq!(incidents.close_stale(30).await.unwrap(), 1);
+        assert_eq!(incidents.count_open().await.unwrap(), 1);
+        let stale_closed = incidents.get(&inc_id).await.unwrap().unwrap();
+        assert_eq!(stale_closed.status, "resolved");
+        assert_eq!(stale_closed.resolved_in_sha.as_deref(), Some("auto:stale"));
+        let still_fresh = incidents.get(&fresh.id).await.unwrap().unwrap();
+        assert_eq!(still_fresh.status, "open");
+
+        // If the stale-closed incident recurs, it transitions to "reopened" with resolved_in_sha cleared
+        let (reopened_after_stale, outcome_after_stale) =
             incidents.record_with_outcome(recur_input).await.unwrap();
-        assert_eq!(ignored_outcome, IncidentOutcome::Incremented);
-        assert_eq!(still_ignored.status, "ignored");
-        assert_eq!(still_ignored.occurrences, 14);
-        let history: Vec<serde_json::Value> =
-            serde_json::from_str(&still_ignored.recent_occurrences_json).unwrap();
-        assert_eq!(history.len(), 10);
-        assert_eq!(history[9]["git_sha"], "sha_13");
+        assert_eq!(outcome_after_stale, IncidentOutcome::Reopened);
+        assert_eq!(reopened_after_stale.status, "reopened");
+        assert!(reopened_after_stale.resolved_in_sha.is_none());
+        assert_eq!(incidents.count_open().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn db_checkpoint_and_close_flushes_wal_and_closes_pools() {
+        let path = std::env::temp_dir().join(format!(
+            "slabs_checkpoint_close_{}.db",
+            slabs_core::id::new("db")
+        ));
+        let url = format!("sqlite://{}", path.display());
+        let db = Db::connect(&url).await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO notes (id, body) VALUES ('n_1', 'hello wal')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // Exercise reader pool before shutdown
+        let (before,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notes")
+            .fetch_one(db.reader())
+            .await
+            .unwrap();
+        assert_eq!(before, 1);
+
+        db.checkpoint_and_close().await;
+        assert!(db.reader().is_closed());
+        assert!(db.pool().is_closed());
+
+        // Re-open the database file and verify data is durably persisted
+        let reopened = Db::connect(&url).await.unwrap();
+        let (body,): (String,) = sqlx::query_as("SELECT body FROM notes WHERE id = 'n_1'")
+            .fetch_one(reopened.reader())
+            .await
+            .unwrap();
+        assert_eq!(body, "hello wal");
+        reopened.checkpoint_and_close().await;
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

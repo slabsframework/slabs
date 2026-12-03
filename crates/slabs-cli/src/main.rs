@@ -10,6 +10,8 @@
 //!   CI workflow, `build.rs` discovery, and initial slabs.
 //! - `slabs new slab <feature> <name> [--method <verb>] [--path <route>]`: create
 //!   `slabs/<feature>/<name>.rs` without editing any shared file.
+//! - `slabs new bug-report [--feature <feature>] [--name <name>]`: create an editable, zero-JS
+//!   multipart bug-report slab (`slabs/<feature>/<name>.rs`) without editing any shared file.
 //! - `slabs new job <name>`: create `jobs/<name>.rs` without editing any shared file.
 //! - `slabs fmt [--check]`: format the crate and every `.rs` file in `slabs/` and `jobs/`.
 //! - `slabs check [--workspace] [--no-docs]`: run the full 6-step CI suite (formatting, static
@@ -17,8 +19,9 @@
 //!   `cargo nextest` or `cargo test`).
 //! - `slabs doctor`: check the local Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`,
 //!   `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and run the static security scan summary.
-//! - `slabs deploy init --target <kamal|fly|vps>`: generate zero-downtime deployment templates
-//!   for `Kamal` 2, `Fly.io`, or a bare Linux VPS with `Caddy` and hardened `systemd`.
+//! - `slabs deploy init --target <kamal|fly|vps> [--db <sqlite|postgres>]`: generate zero-downtime
+//!   deployment templates for `Kamal` 2, `Fly.io`, or a bare Linux VPS with `Caddy` and hardened
+//!   `systemd`, tailored to `SQLite` or `PostgreSQL`.
 //! - `slabs db migrate --database-url <url>`: apply SQL migrations in `<app_dir>/migrations` for
 //!   `SQLite` or `PostgreSQL`.
 //! - `slabs db dump-schema --database-url <url>`: write the live schema to `<app_dir>/schema.sql`.
@@ -31,15 +34,16 @@
 //!   standalone `tailwindcss` binary.
 //! - `slabs dev [--package <name>] [--bind <addr>]`: compile Tailwind CSS, start `tailwindcss
 //!   --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent).
-//! - `slabs incidents list [--url <base_url>] [--token <token>] [--status open|resolved|all] [--limit 50] [--json]`:
-//!   query `GET /_slabs/incidents` and print open or resolved incidents.
+//! - `slabs incidents list [--url <base_url>] [--token <token>] [--status active|open|reopened|resolved|all] [--limit 50] [--json]`:
+//!   query `GET /_slabs/incidents` and print active, open, reopened, resolved, or all incidents.
 //! - `slabs incidents show <id> [--url <base_url>] [--token <token>] [--json]`:
-//!   query `GET /_slabs/incidents/{id}` and print full incident metadata, context, detail, and repro hint.
+//!   query `GET /_slabs/incidents/{id}` and print full incident metadata, context, detail, repro
+//!   hint, and ready-to-paste `repro_test` skeleton.
 //! - `slabs incidents resolve <id> [--sha <git_sha>] [--url <base_url>] [--token <token>]`:
 //!   mark an incident resolved via `POST /_slabs/incidents/{id}/resolve`.
 //! - `slabs incidents perf [--url <base_url>] [--token <token>] [--json]`:
 //!   query `GET /_slabs/metrics` (`Accept: application/json`) and print per-route latency percentiles
-//!   ranked slowest first alongside job queue stats and open incident count.
+//!   ranked slowest first alongside job queue stats and active incident count.
 //!
 //! # Why `slabs fmt` exists
 //!
@@ -129,15 +133,6 @@ enum Commands {
         #[command(subcommand)]
         action: IncidentsAction,
     },
-    /// Run a zero-dependency stdio MCP server exposing incidents and performance metrics to AI agents
-    Mcp {
-        /// Base URL of the Slabs application
-        #[arg(long, env = "SLABS_URL", default_value = "http://127.0.0.1:3000")]
-        url: String,
-        /// Optional Bearer token for `/_slabs/incidents` and `/_slabs/metrics`
-        #[arg(long, env = "SLABS_METRICS_TOKEN")]
-        token: Option<String>,
-    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +185,15 @@ enum NewKind {
         #[arg(long)]
         path: Option<String>,
     },
+    /// Create a zero-JS, user-owned multipart bug-report slab (`slabs/<feature>/<name>.rs`)
+    BugReport {
+        /// Feature folder under `slabs/` (defaults to `support`)
+        #[arg(long, default_value = "support")]
+        feature: String,
+        /// Slab file name stem (defaults to `report_bug`)
+        #[arg(long, default_value = "report_bug")]
+        name: String,
+    },
     /// Create `jobs/<name>.rs` without editing shared files
     Job { name: String },
 }
@@ -201,6 +205,9 @@ enum DeployAction {
         /// Deployment target platform
         #[arg(long, value_enum)]
         target: DeployTarget,
+        /// Database engine controlling rollout strategy and volume settings
+        #[arg(long, value_enum, default_value_t = DeployDb::Sqlite)]
+        db: DeployDb,
         /// Application name override (inferred from `<app_dir>/Cargo.toml` if omitted)
         #[arg(long)]
         app: Option<String>,
@@ -218,22 +225,27 @@ enum DeployTarget {
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum DeployDb {
+    Sqlite,
+    Postgres,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum IncidentStatusFilter {
+    Active,
     Open,
-    #[value(name = "in_progress")]
-    InProgress,
+    Reopened,
     Resolved,
-    Ignored,
     All,
 }
 
 impl IncidentStatusFilter {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::Active => "active",
             Self::Open => "open",
-            Self::InProgress => "in_progress",
+            Self::Reopened => "reopened",
             Self::Resolved => "resolved",
-            Self::Ignored => "ignored",
             Self::All => "all",
         }
     }
@@ -249,8 +261,8 @@ enum IncidentsAction {
         /// Optional Bearer token for `/_slabs/incidents`
         #[arg(long, env = "SLABS_METRICS_TOKEN")]
         token: Option<String>,
-        /// Filter by status (`open`, `resolved`, or `all`)
-        #[arg(long, value_enum, default_value_t = IncidentStatusFilter::Open)]
+        /// Filter by status (`active`, `open`, `reopened`, `resolved`, or `all`)
+        #[arg(long, value_enum, default_value_t = IncidentStatusFilter::Active)]
         status: IncidentStatusFilter,
         /// Maximum number of incidents to return
         #[arg(long, default_value_t = 50)]
@@ -273,48 +285,6 @@ enum IncidentsAction {
         #[arg(long)]
         json: bool,
     },
-    /// Atomically claim an open incident via `POST /_slabs/incidents/{id}/claim`
-    Claim {
-        /// Incident ID (for example `inc_...`)
-        id: String,
-        /// Human or agent identifier claiming the incident
-        #[arg(long)]
-        assignee: String,
-        /// Base URL of the Slabs application
-        #[arg(long, env = "SLABS_URL", default_value = "http://127.0.0.1:3000")]
-        url: String,
-        /// Optional Bearer token for `/_slabs/incidents`
-        #[arg(long, env = "SLABS_METRICS_TOKEN")]
-        token: Option<String>,
-    },
-    /// Link an external tracker ticket (Linear, Jira, GitHub Issues) via `POST /_slabs/incidents/{id}/link`
-    Link {
-        /// Incident ID (for example `inc_...`)
-        id: String,
-        /// External issue key (for example `LIN-42` or `#18`)
-        #[arg(long)]
-        key: String,
-        /// External issue URL (`https://...` or `http://...`)
-        #[arg(long = "issue-url")]
-        issue_url: String,
-        /// Base URL of the Slabs application
-        #[arg(long, env = "SLABS_URL", default_value = "http://127.0.0.1:3000")]
-        url: String,
-        /// Optional Bearer token for `/_slabs/incidents`
-        #[arg(long, env = "SLABS_METRICS_TOKEN")]
-        token: Option<String>,
-    },
-    /// Silence a noisy incident via `POST /_slabs/incidents/{id}/ignore`
-    Ignore {
-        /// Incident ID (for example `inc_...`)
-        id: String,
-        /// Base URL of the Slabs application
-        #[arg(long, env = "SLABS_URL", default_value = "http://127.0.0.1:3000")]
-        url: String,
-        /// Optional Bearer token for `/_slabs/incidents`
-        #[arg(long, env = "SLABS_METRICS_TOKEN")]
-        token: Option<String>,
-    },
     /// Mark an incident resolved via `POST /_slabs/incidents/{id}/resolve`
     Resolve {
         /// Incident ID (for example `inc_...`)
@@ -329,7 +299,7 @@ enum IncidentsAction {
         #[arg(long, env = "SLABS_METRICS_TOKEN")]
         token: Option<String>,
     },
-    /// Print per-route latency percentiles, job queue stats, and open incident count from `/_slabs/metrics`
+    /// Print per-route latency percentiles, job queue stats, and active incident count from `/_slabs/metrics`
     Perf {
         /// Base URL of the Slabs application
         #[arg(long, env = "SLABS_URL", default_value = "http://127.0.0.1:3000")]
@@ -406,6 +376,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let template = render_slab_template(&feature, &name, method, &route_path);
                 fs::write(&target, template)?;
                 println!("Created slab: {}", target.display());
+            }
+            NewKind::BugReport { feature, name } => {
+                validate_rust_ident(&feature)?;
+                validate_rust_ident(&name)?;
+                let dir = cli.app_dir.join("slabs").join(&feature);
+                fs::create_dir_all(&dir)?;
+                let target = dir.join(format!("{name}.rs"));
+                if target.exists() {
+                    return Err(format!("slab already exists: {}", target.display()).into());
+                }
+
+                let template = render_bug_report_template(&feature, &name);
+                fs::write(&target, template)?;
+                println!("Created bug-report slab: {}", target.display());
             }
             NewKind::Job { name } => {
                 validate_rust_ident(&name)?;
@@ -535,7 +519,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_doctor(&cli.app_dir).await?;
         }
         Commands::Deploy { action } => match action {
-            DeployAction::Init { target, app, force } => {
+            DeployAction::Init {
+                target,
+                db,
+                app,
+                force,
+            } => {
                 let app_name = match app {
                     Some(a) => {
                         validate_app_name(&a)?;
@@ -543,7 +532,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     None => infer_package_name(&cli.app_dir)?,
                 };
-                let created = scaffold_deploy(&cli.app_dir, &app_name, target, force)?;
+                let created = scaffold_deploy(&cli.app_dir, &app_name, target, db, force)?;
                 for path in created {
                     println!("Created deployment template: {}", path.display());
                 }
@@ -576,26 +565,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 run_incidents_show(&url, token.as_deref(), &id, json).await?;
             }
-            IncidentsAction::Claim {
-                id,
-                assignee,
-                url,
-                token,
-            } => {
-                run_incidents_claim(&url, token.as_deref(), &id, &assignee).await?;
-            }
-            IncidentsAction::Link {
-                id,
-                key,
-                issue_url,
-                url,
-                token,
-            } => {
-                run_incidents_link(&url, token.as_deref(), &id, &key, &issue_url).await?;
-            }
-            IncidentsAction::Ignore { id, url, token } => {
-                run_incidents_ignore(&url, token.as_deref(), &id).await?;
-            }
             IncidentsAction::Resolve {
                 id,
                 sha,
@@ -608,9 +577,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_incidents_perf(&url, token.as_deref(), json).await?;
             }
         },
-        Commands::Mcp { url, token } => {
-            run_mcp_stdio(&url, token.as_deref()).await?;
-        }
     }
 
     Ok(())
@@ -821,6 +787,504 @@ async fn run(ctx: AppCtx, raw: Value) -> SlabResult<()> {{
     )
 }
 
+fn render_bug_report_template(feature: &str, name: &str) -> String {
+    let route_path = format!("/{feature}/{name}");
+    format!(
+        r#"use axum::{{
+    body::Bytes,
+    extract::{{Multipart, State}},
+    http::{{header, HeaderMap, StatusCode, Uri}},
+    response::{{IntoResponse, Response}},
+    Json,
+}};
+use axum_extra::extract::CookieJar;
+use serde::Serialize;
+use serde_json::json;
+use slabs::prelude::*;
+
+const MIN_DESCRIPTION_CHARS: usize = 3;
+const MAX_DESCRIPTION_CHARS: usize = 4_000;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_ATTACHMENTS: usize = 3;
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+// Set `SLABS_MAX_BODY_BYTES=20971520` in your environment if you want to accept full 20 MiB uploads.
+pub fn slab() -> SlabDef {{
+    SlabDef::post("{route_path}", handle)
+        .name("{feature}.{name}")
+        .summary("Submit a user bug report with optional attachments")
+}}
+
+#[derive(Debug, Serialize)]
+pub struct Output {{
+    pub id: String,
+    pub status: String,
+    pub attachments: usize,
+}}
+
+#[derive(Debug, Serialize)]
+struct StoredAttachment {{
+    blob_id: String,
+    filename: String,
+    content_type: String,
+    byte_size: i64,
+}}
+
+struct PendingAttachment {{
+    filename: String,
+    content_type: &'static str,
+    bytes: Bytes,
+}}
+
+/// Render a zero-JS Basecoat bug-report form posting multipart data to `{route_path}`.
+pub fn bug_report_form(source_file: &str) -> Markup {{
+    maud! {{
+        form
+            method="post"
+            action="{route_path}"
+            enctype="multipart/form-data"
+            class="form grid gap-4"
+        {{
+            input type="hidden" name="source_file" value=(source_file);
+            div class="grid gap-1.5" {{
+                label for="bug-report-title" class="label" {{ "Summary (optional)" }}
+                input
+                    id="bug-report-title"
+                    name="title"
+                    type="text"
+                    maxlength="200"
+                    placeholder="Short summary of what went wrong"
+                    class="input";
+            }}
+            div class="grid gap-1.5" {{
+                label for="bug-report-description" class="label" {{ "What happened?" }}
+                textarea
+                    id="bug-report-description"
+                    name="description"
+                    required
+                    minlength="3"
+                    maxlength="4000"
+                    rows="5"
+                    placeholder="Describe what you expected and what happened instead."
+                    class="textarea" {{}}
+            }}
+            div class="grid gap-1.5" {{
+                label for="bug-report-attachments" class="label" {{
+                    "Attachments (up to 3 files: PNG, JPEG, WebP, GIF, MP4, WebM, TXT, LOG)"
+                }}
+                input
+                    id="bug-report-attachments"
+                    name="attachments"
+                    type="file"
+                    multiple
+                    accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,text/plain,.txt,.log"
+                    class="input";
+            }}
+            button type="submit" class="btn" {{ "Submit bug report" }}
+        }}
+    }}
+}}
+
+fn resolve_attachment_content_type(
+    content_type: Option<&str>,
+    filename: &str,
+) -> SlabResult<&'static str> {{
+    let essence = content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|ct| ct.trim().to_ascii_lowercase())
+        .filter(|ct| !ct.is_empty() && ct != "application/octet-stream");
+
+    if let Some(ct) = essence {{
+        return match ct.as_str() {{
+            "image/png" => Ok("image/png"),
+            "image/jpeg" | "image/jpg" => Ok("image/jpeg"),
+            "image/webp" => Ok("image/webp"),
+            "image/gif" => Ok("image/gif"),
+            "video/mp4" => Ok("video/mp4"),
+            "video/webm" => Ok("video/webm"),
+            "text/plain" => Ok("text/plain"),
+            _ => Err(SlabError::bad_request(
+                "unsupported attachment type; allowed: png, jpeg, webp, gif, mp4, webm, txt, log",
+            )),
+        }};
+    }}
+
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    match ext.as_deref() {{
+        Some("png") => Ok("image/png"),
+        Some("jpg" | "jpeg") => Ok("image/jpeg"),
+        Some("webp") => Ok("image/webp"),
+        Some("gif") => Ok("image/gif"),
+        Some("mp4") => Ok("video/mp4"),
+        Some("webm") => Ok("video/webm"),
+        Some("txt" | "log") => Ok("text/plain"),
+        _ => Err(SlabError::bad_request(
+            "unsupported attachment type; allowed: png, jpeg, webp, gif, mp4, webm, txt, log",
+        )),
+    }}
+}}
+
+fn sanitize_referer_path(headers: &HeaderMap) -> Option<String> {{
+    let raw = headers.get(header::REFERER)?.to_str().ok()?.trim();
+    if raw.is_empty() {{
+        return None;
+    }}
+    let path_only = if raw.starts_with("http://") || raw.starts_with("https://") {{
+        raw.parse::<Uri>()
+            .ok()
+            .map_or_else(|| "/".to_string(), |uri| uri.path().to_string())
+    }} else {{
+        raw.split(['?', '#']).next().unwrap_or("/").to_string()
+    }};
+    let clean: String = path_only
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control())
+        .take(256)
+        .collect();
+    if clean.is_empty() {{
+        None
+    }} else {{
+        Some(clean)
+    }}
+}}
+
+fn sanitize_source_file(raw: Option<&str>) -> String {{
+    let Some(value) = raw else {{
+        return "browser".to_string();
+    }};
+    let clean: String = value
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_ascii_control() && c != '\\')
+        .take(200)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || trimmed.contains("..") {{
+        "browser".to_string()
+    }} else {{
+        trimmed.to_string()
+    }}
+}}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    ClientIp(ip): ClientIp,
+    mut multipart: Multipart,
+) -> SlabResult<Response> {{
+    let session = ctx.auth.require_session(&jar).await?;
+    ctx.rate_limit.check_pair(
+        &format!("bug_report:ip:{{ip}}"),
+        10,
+        &format!("bug_report:user:{{}}", session.user_id),
+        10,
+        300,
+    )?;
+
+    let mut title: Option<String> = None;
+    let mut description = String::new();
+    let mut source_file: Option<String> = None;
+    let mut pending_attachments: Vec<PendingAttachment> = Vec::new();
+    let mut total_attachment_bytes: usize = 0;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| SlabError::bad_request(format!("invalid multipart payload: {{e}}")))?
+    {{
+        let field_name = field.name().unwrap_or("").to_string();
+        match field_name.as_str() {{
+            "title" => {{
+                let val = field
+                    .text()
+                    .await
+                    .map_err(|e| SlabError::bad_request(format!("invalid title field: {{e}}")))?;
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {{
+                    title = Some(trimmed.to_string());
+                }}
+            }}
+            "description" => {{
+                let val = field.text().await.map_err(|e| {{
+                    SlabError::bad_request(format!("invalid description field: {{e}}"))
+                }})?;
+                description = val.trim().to_string();
+            }}
+            "source_file" => {{
+                let val = field.text().await.map_err(|e| {{
+                    SlabError::bad_request(format!("invalid source_file field: {{e}}"))
+                }})?;
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {{
+                    source_file = Some(trimmed.to_string());
+                }}
+            }}
+            "attachments" | "attachment" => {{
+                let raw_filename = field.file_name().unwrap_or("").to_string();
+                let raw_ct = field.content_type().map(ToOwned::to_owned);
+                let bytes = field.bytes().await.map_err(|e| {{
+                    SlabError::bad_request(format!("failed to read attachment: {{e}}"))
+                }})?;
+                if bytes.is_empty() && raw_filename.is_empty() {{
+                    continue;
+                }}
+                if pending_attachments.len() >= MAX_ATTACHMENTS {{
+                    return Err(SlabError::bad_request("at most 3 attachments are allowed"));
+                }}
+                if bytes.len() > MAX_ATTACHMENT_BYTES {{
+                    return Err(SlabError::bad_request(
+                        "each attachment must be at most 10 MiB",
+                    ));
+                }}
+                total_attachment_bytes = total_attachment_bytes
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| SlabError::bad_request("attachment size overflow"))?;
+                if total_attachment_bytes > MAX_TOTAL_ATTACHMENT_BYTES {{
+                    return Err(SlabError::bad_request(
+                        "total attachments size must be at most 20 MiB",
+                    ));
+                }}
+                let filename = if raw_filename.is_empty() {{
+                    "attachment.bin".to_string()
+                }} else {{
+                    raw_filename
+                }};
+                let content_type = resolve_attachment_content_type(raw_ct.as_deref(), &filename)?;
+                pending_attachments.push(PendingAttachment {{
+                    filename,
+                    content_type,
+                    bytes,
+                }});
+            }}
+            _ => {{}}
+        }}
+    }}
+
+    let mut v = Validate::new();
+    v.required("description", &description)
+        .min_len("description", &description, MIN_DESCRIPTION_CHARS)
+        .max_len("description", &description, MAX_DESCRIPTION_CHARS);
+    if let Some(ref t) = title {{
+        v.max_len("title", t, MAX_TITLE_CHARS);
+    }}
+    v.finish()?;
+
+    let mut stored_attachments = Vec::with_capacity(pending_attachments.len());
+    for att in pending_attachments {{
+        let meta = ctx
+            .storage
+            .put_scoped(
+                "bug_report",
+                &att.filename,
+                Some(att.content_type),
+                &att.bytes,
+            )
+            .await?;
+        stored_attachments.push(StoredAttachment {{
+            blob_id: meta.id,
+            filename: meta.filename,
+            content_type: meta.content_type,
+            byte_size: meta.byte_size,
+        }});
+    }}
+
+    let referer_path = sanitize_referer_path(&headers);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|h| h.to_str().ok())
+        .map(|s| {{
+            s.trim()
+                .chars()
+                .filter(|&c| !c.is_control())
+                .take(256)
+                .collect::<String>()
+        }})
+        .filter(|s| !s.is_empty());
+
+    let resolved_source_file = sanitize_source_file(source_file.as_deref());
+    let summary = title
+        .clone()
+        .unwrap_or_else(|| description.chars().take(120).collect());
+
+    let (record, _) = ctx
+        .incidents
+        .record(IncidentInput {{
+            kind: "user_bug_report".to_string(),
+            source_file: resolved_source_file,
+            route_pattern: referer_path.clone(),
+            status_code: None,
+            error_message: summary,
+            detail: Some(description),
+            context_json: json!({{
+                "title": title,
+                "reporter_user_id": session.user_id,
+                "reporter_role": session.role,
+                "referer_path": referer_path,
+                "user_agent": user_agent,
+                "git_sha": ctx.config.git_sha,
+                "app_env": ctx.config.env.as_str(),
+                "attachments": stored_attachments,
+            }}),
+            git_sha: ctx.config.git_sha.clone(),
+            custom_fingerprint: None,
+        }})
+        .await?;
+
+    tracing::info!(
+        incident_id = %record.id,
+        user_id = %session.user_id,
+        attachments = stored_attachments.len(),
+        "recorded user bug report"
+    );
+
+    if htmx::wants_json(&headers) {{
+        return Ok((
+            StatusCode::CREATED,
+            Json(Output {{
+                id: record.id,
+                status: record.status,
+                attachments: stored_attachments.len(),
+            }}),
+        )
+            .into_response());
+    }}
+
+    let return_href = referer_path.as_deref().unwrap_or("/");
+    let confirmation = maud! {{
+        section class="mx-auto max-w-xl px-6 py-12 space-y-4" {{
+            h1 class="text-2xl font-semibold tracking-tight" {{ "Bug report submitted" }}
+            p class="text-muted-foreground" {{
+                "Reference ID: " code {{ (record.id) }}
+            }}
+            a href=(return_href) class="btn-outline" {{ "Back" }}
+        }}
+    }};
+
+    if htmx::is_htmx(&headers) {{
+        return Ok((StatusCode::CREATED, confirmation).into_response());
+    }}
+
+    Ok((
+        StatusCode::CREATED,
+        html::document(
+            "Bug report submitted",
+            &ctx.assets.stylesheet_urls(),
+            &ctx.assets.behavior_urls(),
+            confirmation,
+        ),
+    )
+        .into_response())
+}}
+
+#[cfg(test)]
+mod tests {{
+    use axum::{{
+        body::Body,
+        http::{{header, Method, Request, StatusCode}},
+    }};
+    use slabs::prelude::SESSION_COOKIE_NAME;
+
+    #[tokio::test]
+    async fn requires_authentication() {{
+        let app = crate::test_app().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("{route_path}")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=BOUND")
+            .body(Body::from("--BOUND--\r\n"))
+            .unwrap();
+        let res = app.request(req).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }}
+
+    #[tokio::test]
+    async fn records_bug_report_with_attachment() {{
+        let app = crate::test_app().await;
+        let (_session, cookie) = app
+            .ctx
+            .auth
+            .create_session("usr_reporter", "member", 1)
+            .await
+            .unwrap();
+
+        let boundary = "SLABSBUGBOUNDARY";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{{boundary}}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nBroken button\r\n\
+                 --{{boundary}}\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\nClicking save does nothing on mobile.\r\n\
+                 --{{boundary}}\r\nContent-Disposition: form-data; name=\"source_file\"\r\n\r\nslabs/pages/show_home.rs\r\n\
+                 --{{boundary}}\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(b"\x89PNG\r\n\x1a\nfake-png-bytes");
+        body.extend_from_slice(format!("\r\n--{{boundary}}--\r\n").as_bytes());
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("{route_path}")
+            .header(
+                header::COOKIE,
+                format!("{{SESSION_COOKIE_NAME}}={{}}", cookie.value()),
+            )
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={{boundary}}"),
+            )
+            .header(
+                header::REFERER,
+                "https://app.example.com/settings/profile?token=secret",
+            )
+            .header(header::USER_AGENT, "SlabsTest/1.0")
+            .body(Body::from(body))
+            .unwrap();
+
+        let res = app.request(req).await;
+        assert_eq!(res.status, StatusCode::CREATED);
+
+        let payload: serde_json::Value = serde_json::from_slice(&res.bytes).unwrap();
+        let incident_id = payload["id"].as_str().unwrap();
+        assert_eq!(payload["attachments"], 1);
+
+        let inc = app.ctx.incidents.get(incident_id).await.unwrap().unwrap();
+        assert_eq!(inc.kind, "user_bug_report");
+        assert_eq!(inc.source_file, "slabs/pages/show_home.rs");
+        assert_eq!(inc.route_pattern.as_deref(), Some("/settings/profile"));
+
+        let ctx_val: serde_json::Value = serde_json::from_str(&inc.context_json).unwrap();
+        assert_eq!(ctx_val["reporter_user_id"], "usr_reporter");
+        assert_eq!(ctx_val["referer_path"], "/settings/profile");
+        let blob_id = ctx_val["attachments"][0]["blob_id"].as_str().unwrap();
+
+        assert!(app
+            .ctx
+            .storage
+            .get_scoped(blob_id, Some("bug_report"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(app
+            .ctx
+            .storage
+            .get_scoped(blob_id, None)
+            .await
+            .unwrap()
+            .is_none());
+    }}
+}}
+"#
+    )
+}
+
 fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     validate_app_name(name)?;
     if dir.exists() && fs::read_dir(dir)?.next().is_some() {
@@ -852,13 +1316,13 @@ axum-extra = {{ version = "0.10", features = ["cookie"] }}
 maud = {{ version = "0.27", features = ["axum"] }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
-slabs-framework = "0.3"
+slabs-framework = "0.4"
 sqlx = {{ version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "migrate", "chrono", "json", "macros"] }}
 tokio = {{ version = "1", features = ["full"] }}
 tracing = "0.1"
 
 [build-dependencies]
-slabs-build = "0.3"
+slabs-build = "0.4"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -1356,6 +1820,7 @@ fn scaffold_deploy(
     app_dir: &Path,
     app_name: &str,
     target: DeployTarget,
+    db: DeployDb,
     force: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_app_name(app_name)?;
@@ -1363,19 +1828,19 @@ fn scaffold_deploy(
     match target {
         DeployTarget::Kamal => {
             let path = app_dir.join("config/deploy.yml");
-            write_deploy_file(&path, &render_kamal_config(app_name), force)?;
+            write_deploy_file(&path, &render_kamal_config(app_name, db), force)?;
             created.push(path);
         }
         DeployTarget::Fly => {
             let path = app_dir.join("fly.toml");
-            write_deploy_file(&path, &render_fly_config(app_name), force)?;
+            write_deploy_file(&path, &render_fly_config(app_name, db), force)?;
             created.push(path);
         }
         DeployTarget::Vps => {
             let caddy_path = app_dir.join("deploy/Caddyfile");
             let service_path = app_dir.join(format!("deploy/{app_name}.service"));
-            write_deploy_file(&caddy_path, &render_vps_caddyfile(app_name), force)?;
-            write_deploy_file(&service_path, &render_vps_systemd_unit(app_name), force)?;
+            write_deploy_file(&caddy_path, &render_vps_caddyfile(app_name, db), force)?;
+            write_deploy_file(&service_path, &render_vps_systemd_unit(app_name, db), force)?;
             created.push(caddy_path);
             created.push(service_path);
         }
@@ -1402,21 +1867,21 @@ fn write_deploy_file(
     Ok(())
 }
 
-fn render_kamal_config(app: &str) -> String {
-    format!(
-        r#"# Kamal 2 deployment configuration for `{app}`.
+fn render_kamal_config(app: &str, db: DeployDb) -> String {
+    match db {
+        DeployDb::Sqlite => format!(
+            r#"# Kamal 2 deployment configuration for `{app}` (SQLite).
 #
 # Rollbacks:
 #   Kamal tags images with the git SHA by default. Roll back in seconds with:
 #     kamal rollback <version>
 #
-# SQLite vs PostgreSQL rollouts:
-#   - Single-volume SQLite + Litestream must run one writer at a time. Keep
-#     `boot.limit: 1` so kamal-proxy buffers incoming requests while the old
-#     container drains on SIGTERM (drain_timeout: 20) and the replacement
-#     container passes `/health/ready`.
-#   - PostgreSQL deployments can raise `boot.limit` and add multiple hosts in
-#     `servers.web` for multi-replica rolling deploys.
+# Zero-downtime single-writer SQLite rollout:
+#   Single-volume SQLite + Litestream runs one active writer at a time. Keep
+#   `boot.limit: 1` and `proxy.buffering` enabled so kamal-proxy holds incoming
+#   requests with zero dropped connections while the old container drains on
+#   SIGTERM (`drain_timeout: 20`), runs `PRAGMA wal_checkpoint(TRUNCATE)`, and
+#   the replacement container passes `/health/ready`.
 
 service: {app}
 image: your-registry/{app}
@@ -1429,6 +1894,9 @@ proxy:
   ssl: true
   host: {app}.example.com
   app_port: 3000
+  buffering:
+    requests: true
+    responses: true
   healthcheck:
     path: /health/ready
     interval: 2
@@ -1459,16 +1927,74 @@ env:
     - AWS_ACCESS_KEY_ID
     - AWS_SECRET_ACCESS_KEY
 "#
-    )
+        ),
+        DeployDb::Postgres => format!(
+            r#"# Kamal 2 deployment configuration for `{app}` (PostgreSQL).
+#
+# Rollbacks:
+#   Kamal tags images with the git SHA by default. Roll back in seconds with:
+#     kamal rollback <version>
+#
+# Multi-host rolling rollout:
+#   PostgreSQL supports concurrent app replicas with no local `/data` SQLite
+#   volume. `boot.limit: 50%` rolls half of `servers.web` at a time after each
+#   replacement container passes `/health/ready`.
+
+service: {app}
+image: your-registry/{app}
+
+servers:
+  web:
+    - 192.0.2.10
+    - 192.0.2.11
+
+proxy:
+  ssl: true
+  host: {app}.example.com
+  app_port: 3000
+  healthcheck:
+    path: /health/ready
+    interval: 2
+    timeout: 3
+
+drain_timeout: 20
+
+boot:
+  limit: 50%
+  wait: 5
+
+env:
+  clear:
+    SLABS_ENV: production
+    SLABS_COOKIE_SECURE: "true"
+    SLABS_TRUST_PROXY: "true"
+    SLABS_BIND: 0.0.0.0:3000
+    SLABS_LOG_FORMAT: json
+  secret:
+    - DATABASE_URL
+    - SLABS_SECRET_KEY
+    - SLABS_S3_BUCKET
+    - SLABS_S3_ENDPOINT
+    - SLABS_S3_ACCESS_KEY_ID
+    - SLABS_S3_SECRET_ACCESS_KEY
+"#
+        ),
+    }
 }
 
-fn render_fly_config(app: &str) -> String {
-    let volume_source = format!("{}_data", app.replace('-', "_"));
-    format!(
-        r#"# Fly.io deployment configuration for `{app}`.
+fn render_fly_config(app: &str, db: DeployDb) -> String {
+    match db {
+        DeployDb::Sqlite => {
+            let volume_source = format!("{}_data", app.replace('-', "_"));
+            format!(
+                r#"# Fly.io deployment configuration for `{app}` (SQLite).
 #
 # Set required secrets before deploying:
 #   fly secrets set SLABS_SECRET_KEY="$(openssl rand -hex 32)"
+#
+# On SIGTERM (`kill_timeout = "20s"`), Slabs drains in-flight requests and runs
+# `PRAGMA wal_checkpoint(TRUNCATE)` before exiting so the replacement machine
+# mounts `/data` cleanly.
 #
 # Roll back to a previous release with:
 #   fly releases rollback <version>
@@ -1480,8 +2006,7 @@ kill_signal = "SIGTERM"
 kill_timeout = "20s"
 
 [deploy]
-  # Single-volume SQLite allows only one active writer at a time, so keep
-  # `strategy = "immediate"`. Switch to `strategy = "rolling"` when using PostgreSQL.
+  # Single-volume SQLite allows only one active writer at a time.
   strategy = "immediate"
 
 [env]
@@ -1511,12 +2036,61 @@ kill_timeout = "20s"
     timeout = "3s"
     path = "/health/ready"
 "#
-    )
+            )
+        }
+        DeployDb::Postgres => format!(
+            r#"# Fly.io deployment configuration for `{app}` (PostgreSQL).
+#
+# Set required secrets before deploying:
+#   fly secrets set DATABASE_URL="postgres://..." SLABS_SECRET_KEY="$(openssl rand -hex 32)"
+#
+# PostgreSQL deployments run stateless replicas with `strategy = "rolling"` and
+# require no local `[mounts]` SQLite volume.
+#
+# Roll back to a previous release with:
+#   fly releases rollback <version>
+
+app = "{app}"
+primary_region = "iad"
+
+kill_signal = "SIGTERM"
+kill_timeout = "20s"
+
+[deploy]
+  strategy = "rolling"
+
+[env]
+  SLABS_ENV = "production"
+  SLABS_COOKIE_SECURE = "true"
+  SLABS_TRUST_PROXY = "true"
+  SLABS_BIND = "0.0.0.0:3000"
+  SLABS_LOG_FORMAT = "json"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 2
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "15s"
+    method = "GET"
+    timeout = "3s"
+    path = "/health/ready"
+"#
+        ),
+    }
 }
 
-fn render_vps_caddyfile(app: &str) -> String {
+fn render_vps_caddyfile(app: &str, db: DeployDb) -> String {
+    let db_label = match db {
+        DeployDb::Sqlite => "SQLite",
+        DeployDb::Postgres => "PostgreSQL",
+    };
     format!(
-        r"# Caddy auto-HTTPS reverse proxy configuration for `{app}`.
+        r"# Caddy auto-HTTPS reverse proxy configuration for `{app}` ({db_label}).
 # Copy to `/etc/caddy/Caddyfile` and reload with `systemctl reload caddy`.
 
 {app}.example.com {{
@@ -1533,18 +2107,22 @@ fn render_vps_caddyfile(app: &str) -> String {
     )
 }
 
-fn render_vps_systemd_unit(app: &str) -> String {
-    format!(
-        r"# Hardened systemd unit for `{app}`.
+fn render_vps_systemd_unit(app: &str, db: DeployDb) -> String {
+    match db {
+        DeployDb::Sqlite => format!(
+            r"# Hardened systemd unit for `{app}` (SQLite).
 # Copy to `/etc/systemd/system/{app}.service`, then run:
 #   systemctl daemon-reload && systemctl enable --now {app}
+#
+# On SIGTERM (`TimeoutStopSec=20s`), Slabs drains active requests and runs
+# `PRAGMA wal_checkpoint(TRUNCATE)` on `/data/{app}.db` before exiting.
 #
 # Atomic deploy / fast rollback:
 #   ln -sfn /opt/{app}/releases/<git-sha> /opt/{app}/current
 #   systemctl restart {app}
 
 [Unit]
-Description={app} (Slabs web application)
+Description={app} (Slabs web application - SQLite)
 After=network-online.target
 Wants=network-online.target
 
@@ -1570,7 +2148,47 @@ ReadWritePaths=/data
 [Install]
 WantedBy=multi-user.target
 "
-    )
+        ),
+        DeployDb::Postgres => format!(
+            r"# Hardened systemd unit for `{app}` (PostgreSQL).
+# Copy to `/etc/systemd/system/{app}.service`, then run:
+#   systemctl daemon-reload && systemctl enable --now {app}
+#
+# Configure `DATABASE_URL=postgres://...` and `SLABS_SECRET_KEY=...` in `/etc/{app}/env`.
+# No local `/data` SQLite write path is required when storing blobs in S3-compatible storage.
+#
+# Atomic deploy / fast rollback:
+#   ln -sfn /opt/{app}/releases/<git-sha> /opt/{app}/current
+#   systemctl restart {app}
+
+[Unit]
+Description={app} (Slabs web application - PostgreSQL)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=slabs
+Group=slabs
+WorkingDirectory=/opt/{app}/current
+EnvironmentFile=/etc/{app}/env
+ExecStart=/opt/{app}/current/{app}
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+Restart=on-failure
+RestartSec=2s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"
+        ),
+    }
 }
 
 async fn run_fmt(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -3323,339 +3941,6 @@ async fn run_incidents_resolve(
     Ok(())
 }
 
-async fn run_incidents_claim(
-    base_url: &str,
-    token: Option<&str>,
-    id: &str,
-    assignee: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let base = normalize_base_url(base_url)?;
-    validate_incident_id(id)?;
-    let endpoint = format!("{base}/_slabs/incidents/{id}/claim");
-    let client = build_http_client()?;
-    let body = json!({ "assignee": assignee });
-    let req = apply_bearer_auth(
-        client
-            .post(&endpoint)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&body),
-        token,
-    );
-    let resp = req.send().await?;
-    let _payload = parse_json_response(resp, &endpoint).await?;
-    println!("Claimed incident `{id}` (assignee: {assignee})");
-    Ok(())
-}
-
-async fn run_incidents_link(
-    base_url: &str,
-    token: Option<&str>,
-    id: &str,
-    key: &str,
-    issue_url: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let base = normalize_base_url(base_url)?;
-    validate_incident_id(id)?;
-    let endpoint = format!("{base}/_slabs/incidents/{id}/link");
-    let client = build_http_client()?;
-    let body = json!({
-        "external_issue_key": key,
-        "external_issue_url": issue_url,
-    });
-    let req = apply_bearer_auth(
-        client
-            .post(&endpoint)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&body),
-        token,
-    );
-    let resp = req.send().await?;
-    let _payload = parse_json_response(resp, &endpoint).await?;
-    println!("Linked incident `{id}` to `{key}` ({issue_url})");
-    Ok(())
-}
-
-async fn run_incidents_ignore(
-    base_url: &str,
-    token: Option<&str>,
-    id: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let base = normalize_base_url(base_url)?;
-    validate_incident_id(id)?;
-    let endpoint = format!("{base}/_slabs/incidents/{id}/ignore");
-    let client = build_http_client()?;
-    let req = apply_bearer_auth(
-        client
-            .post(&endpoint)
-            .header(reqwest::header::ACCEPT, "application/json"),
-        token,
-    );
-    let resp = req.send().await?;
-    let _payload = parse_json_response(resp, &endpoint).await?;
-    println!("Ignored incident `{id}`");
-    Ok(())
-}
-
-async fn run_mcp_stdio(
-    base_url: &str,
-    token: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let base = normalize_base_url(base_url)?;
-    let client = build_http_client()?;
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {e}") }
-                });
-                stdout
-                    .write_all(format!("{}\n", serde_json::to_string(&err_resp)?).as_bytes())
-                    .await?;
-                stdout.flush().await?;
-                continue;
-            }
-        };
-        if let Some(resp) = handle_mcp_request(&client, &base, token, &req).await {
-            stdout
-                .write_all(format!("{}\n", serde_json::to_string(&resp)?).as_bytes())
-                .await?;
-            stdout.flush().await?;
-        }
-    }
-    Ok(())
-}
-
-async fn handle_mcp_request(
-    client: &reqwest::Client,
-    base: &str,
-    token: Option<&str>,
-    req: &Value,
-) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    if method == "notifications/initialized" || id.is_none() {
-        return None;
-    }
-    let req_id = id.unwrap_or(Value::Null);
-    match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "slabs",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "tools": [
-                    {
-                        "name": "list_incidents",
-                        "description": "List runtime errors, slow routes, and user bug reports from /_slabs/incidents.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "status": { "type": "string", "enum": ["open", "in_progress", "resolved", "ignored", "all"] },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
-                            }
-                        }
-                    },
-                    {
-                        "name": "get_incident",
-                        "description": "Fetch full detail, recent deploy SHA occurrences, attachments, and repro hint for one incident.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["id"],
-                            "properties": { "id": { "type": "string" } }
-                        }
-                    },
-                    {
-                        "name": "claim_incident",
-                        "description": "Atomically claim an open incident (open -> in_progress) to prevent duplicate fixes.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["id", "assignee"],
-                            "properties": {
-                                "id": { "type": "string" },
-                                "assignee": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "resolve_incident",
-                        "description": "Mark an incident resolved with an optional fix commit SHA.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["id"],
-                            "properties": {
-                                "id": { "type": "string" },
-                                "resolved_in_sha": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "list_slow_routes",
-                        "description": "Read per-route p50/p95/p99 latency histograms, queue depth, and open incidents from /_slabs/metrics.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    }
-                ]
-            }
-        })),
-        "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-            let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let result = execute_mcp_tool(client, base, token, tool, &args).await;
-            match result {
-                Ok(val) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                        }]
-                    }
-                })),
-                Err(err) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": err.to_string() }]
-                    }
-                })),
-            }
-        }
-        _ => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": { "code": -32601, "message": format!("method not found: {method}") }
-        })),
-    }
-}
-
-async fn execute_mcp_tool(
-    client: &reqwest::Client,
-    base: &str,
-    token: Option<&str>,
-    tool: &str,
-    args: &Value,
-) -> Result<Value, Box<dyn std::error::Error>> {
-    match tool {
-        "list_incidents" => {
-            let status = args.get("status").and_then(Value::as_str).unwrap_or("open");
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 500);
-            let endpoint = format!("{base}/_slabs/incidents?status={status}&limit={limit}");
-            let resp = apply_bearer_auth(
-                client
-                    .get(&endpoint)
-                    .header(reqwest::header::ACCEPT, "application/json"),
-                token,
-            )
-            .send()
-            .await?;
-            parse_json_response(resp, &endpoint).await
-        }
-        "get_incident" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or("missing required argument `id`")?;
-            validate_incident_id(id)?;
-            let endpoint = format!("{base}/_slabs/incidents/{id}");
-            let resp = apply_bearer_auth(
-                client
-                    .get(&endpoint)
-                    .header(reqwest::header::ACCEPT, "application/json"),
-                token,
-            )
-            .send()
-            .await?;
-            parse_json_response(resp, &endpoint).await
-        }
-        "claim_incident" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or("missing required argument `id`")?;
-            let assignee = args
-                .get("assignee")
-                .and_then(Value::as_str)
-                .ok_or("missing required argument `assignee`")?;
-            validate_incident_id(id)?;
-            let endpoint = format!("{base}/_slabs/incidents/{id}/claim");
-            let resp = apply_bearer_auth(
-                client
-                    .post(&endpoint)
-                    .header(reqwest::header::ACCEPT, "application/json")
-                    .json(&json!({ "assignee": assignee })),
-                token,
-            )
-            .send()
-            .await?;
-            parse_json_response(resp, &endpoint).await
-        }
-        "resolve_incident" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or("missing required argument `id`")?;
-            let sha = args.get("resolved_in_sha").and_then(Value::as_str);
-            validate_incident_id(id)?;
-            let endpoint = format!("{base}/_slabs/incidents/{id}/resolve");
-            let resp = apply_bearer_auth(
-                client
-                    .post(&endpoint)
-                    .header(reqwest::header::ACCEPT, "application/json")
-                    .json(&json!({ "resolved_in_sha": sha })),
-                token,
-            )
-            .send()
-            .await?;
-            parse_json_response(resp, &endpoint).await
-        }
-        "list_slow_routes" => {
-            let endpoint = format!("{base}/_slabs/metrics");
-            let resp = apply_bearer_auth(
-                client
-                    .get(&endpoint)
-                    .header(reqwest::header::ACCEPT, "application/json"),
-                token,
-            )
-            .send()
-            .await?;
-            parse_json_response(resp, &endpoint).await
-        }
-        other => Err(format!("unknown MCP tool `{other}`").into()),
-    }
-}
-
 async fn run_incidents_perf(
     base_url: &str,
     token: Option<&str>,
@@ -3919,6 +4204,12 @@ fn format_incident_detail(payload: &Value) -> String {
         let _ = writeln!(out, "\nRepro Hint:\n{hint}");
     }
 
+    let repro_test =
+        value_str(item, &["repro_test"]).or_else(|| value_str(payload, &["repro_test"]));
+    if let Some(skeleton) = repro_test {
+        let _ = writeln!(out, "\nRepro Test (paste into source_file):\n{skeleton}");
+    }
+
     out
 }
 
@@ -4034,7 +4325,7 @@ fn format_perf_table(payload: &Value) -> String {
     let open_incidents = payload
         .get("incidents")
         .filter(|v| v.is_object())
-        .map(|inc| value_u64(inc, &["open", "open_count", "count"]))
+        .map(|inc| value_u64(inc, &["active", "open", "open_count", "count"]))
         .or_else(|| payload.get("open_incidents").and_then(Value::as_u64))
         .unwrap_or(0);
     let _ = writeln!(out, "Incidents: open={open_incidents}");
@@ -4209,10 +4500,10 @@ Ensure new migrations keep the previous container image functional during a roll
 
 ## 3. Immutable SHA tags and deploy target
 
-Generate config once via `slabs deploy init --target kamal|fly|vps` and tag images with the git SHA, never `:latest`.
+Generate config once via `slabs deploy init --target kamal|fly|vps --db sqlite|postgres` and tag images with the git SHA, never `:latest`.
 
-- PostgreSQL supports multi-replica rolling deploys.
-- Single-volume SQLite + Litestream runs one writer at a time (Kamal 2 `boot.limit = 1` + `kamal-proxy` buffering on `/health/ready` + 20s `SIGTERM` drain, or Fly.io `strategy = "immediate"`).
+- PostgreSQL supports multi-replica rolling deploys (`boot.limit: 50%` on Kamal 2 or `strategy = "rolling"` with `min_machines_running = 2` on Fly.io).
+- Single-volume SQLite + Litestream runs one writer at a time (Kamal 2 `boot.limit: 1` + `proxy.buffering` on `/health/ready` + 20s `SIGTERM` drain, or Fly.io `strategy = "immediate"`). On `SIGTERM`, Slabs drains active requests and runs `PRAGMA wal_checkpoint(TRUNCATE)` before exit.
 
 ## 4. Verify and roll back fast if needed
 
@@ -4228,14 +4519,14 @@ description: Closed-loop procedure for triaging, reproducing, and fixing product
 
 Follow every step in order to turn a production error or slow route into a verified pull request with a co-located regression test.
 
-## 1. Pull open incidents and slowest routes
+## 1. Pull active incidents and slowest routes
 
 ```bash
 slabs incidents list --json
 slabs incidents perf --json
 ```
 
-Prioritize open runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`) by occurrence count, then inspect `slow_request`, `slow_job`, and the slowest `p95` routes.
+`slabs incidents list` defaults to `--status active` (`open` and `reopened`). Pass `--status open|reopened|resolved|all` when needed. Prioritize active runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`) by occurrence count, then inspect `slow_request`, `slow_job`, and the slowest `p95` routes.
 
 ## 2. Inspect the single incident
 
@@ -4243,7 +4534,7 @@ Prioritize open runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`)
 slabs incidents show <id>
 ```
 
-Record `source_file` (for example `slabs/rooms/send_message.rs` or `jobs/send_email.rs`), `route_pattern`, `git_sha`, `fingerprint`, `context_json`, `detail`, and `repro_hint`.
+Record `source_file` (for example `slabs/rooms/send_message.rs` or `jobs/send_email.rs`), `route_pattern`, `git_sha`, `fingerprint`, `context_json`, `detail`, `repro_hint`, and `repro_test`.
 
 ## 3. Read only that single source file and `schema.sql`
 
@@ -4251,12 +4542,12 @@ Read only `source_file` and `schema.sql`. Do not scan unrelated slabs or extract
 
 ## 4. Diagnose the root cause
 
-- **Runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`):** check bounds checks, SQL constraints, missing HTMX target IDs, and unhandled upstream errors.
+- **Runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`):** check bounds checks, SQL constraints, invalid job JSON payloads, and unhandled upstream errors.
 - **Performance bottlenecks (`slow_request`, `slow_job`, high `p95`):** run `Db::explain_query_plan` in a test to spot SQLite `SCAN` full table scans, remove N+1 queries inside loops, switch unbounded queries to `CursorPage`, and move CPU-heavy work into `tokio::task::spawn_blocking`.
 
 ## 5. Add a failing co-located test first
 
-Add a `#[cfg(test)]` test inside `source_file` using `crate::test_app().await` that reproduces the failure or asserts an indexed query plan (`USING INDEX`).
+Paste and complete the `repro_test` skeleton from `slabs incidents show <id>` inside `#[cfg(test)] mod tests` in `source_file` using `crate::test_app().await` so it reproduces the failure or asserts an indexed query plan (`USING INDEX`).
 
 ## 6. Implement the fix, verify, open a PR, and resolve
 
@@ -4704,21 +4995,46 @@ ENV SLABS_ENV=development
     fn deploy_init_generates_kamal_fly_and_vps_templates() {
         let tmp = temp_test_dir("deploy_init");
 
-        let kamal_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, false).unwrap();
+        // Kamal + SQLite
+        let kamal_files =
+            scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, DeployDb::Sqlite, false).unwrap();
         assert_eq!(kamal_files.len(), 1);
         let kamal = fs::read_to_string(tmp.join("config/deploy.yml")).unwrap();
         assert!(kamal.contains("path: /health/ready"));
         assert!(kamal.contains("drain_timeout: 20"));
+        assert!(kamal.contains("buffering:"));
+        assert!(kamal.contains("PRAGMA wal_checkpoint(TRUNCATE)"));
         assert!(kamal.contains("SLABS_ENV: production"));
         assert!(kamal.contains("SLABS_COOKIE_SECURE: \"true\""));
         assert!(kamal.contains("SLABS_TRUST_PROXY: \"true\""));
         assert!(kamal.contains("kamal rollback"));
         assert!(kamal.contains("limit: 1"));
+        assert!(kamal.contains("/var/lib/my-app/data:/data"));
         // Refuses overwrite without --force
-        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, false).is_err());
-        assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, true).is_ok());
+        assert!(
+            scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, DeployDb::Sqlite, false).is_err()
+        );
 
-        let fly_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, false).unwrap();
+        // Kamal + PostgreSQL
+        assert!(scaffold_deploy(
+            &tmp,
+            "my-app",
+            DeployTarget::Kamal,
+            DeployDb::Postgres,
+            true
+        )
+        .is_ok());
+        let kamal_pg = fs::read_to_string(tmp.join("config/deploy.yml")).unwrap();
+        assert!(kamal_pg.contains("limit: 50%"));
+        assert!(kamal_pg.contains("- DATABASE_URL"));
+        assert!(kamal_pg.contains("path: /health/ready"));
+        assert!(!kamal_pg.contains("volumes:"));
+        assert!(!kamal_pg.contains(":/data"));
+        assert!(!kamal_pg.contains("LITESTREAM_BUCKET"));
+
+        // Fly + SQLite
+        let fly_files =
+            scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, DeployDb::Sqlite, false).unwrap();
         assert_eq!(fly_files.len(), 1);
         let fly = fs::read_to_string(tmp.join("fly.toml")).unwrap();
         assert!(fly.contains("path = \"/health/ready\""));
@@ -4728,7 +5044,22 @@ ENV SLABS_ENV=development
         assert!(fly.contains("destination = \"/data\""));
         assert!(fly.contains("SLABS_ENV = \"production\""));
 
-        let vps_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, false).unwrap();
+        // Fly + PostgreSQL
+        assert!(
+            scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, DeployDb::Postgres, true).is_ok()
+        );
+        let fly_pg = fs::read_to_string(tmp.join("fly.toml")).unwrap();
+        assert!(fly_pg.contains("strategy = \"rolling\""));
+        assert!(fly_pg.contains("min_machines_running = 2"));
+        assert!(fly_pg.contains("path = \"/health/ready\""));
+        assert!(fly_pg.contains("kill_signal = \"SIGTERM\""));
+        assert!(fly_pg.contains("kill_timeout = \"20s\""));
+        assert!(!fly_pg.contains("[[mounts]]"));
+        assert!(!fly_pg.contains("sqlite://"));
+
+        // VPS + SQLite
+        let vps_files =
+            scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, DeployDb::Sqlite, false).unwrap();
         assert_eq!(vps_files.len(), 2);
         let caddy = fs::read_to_string(tmp.join("deploy/Caddyfile")).unwrap();
         assert!(caddy.contains("reverse_proxy 127.0.0.1:3000"));
@@ -4740,12 +5071,22 @@ ENV SLABS_ENV=development
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("ReadWritePaths=/data"));
 
+        // VPS + PostgreSQL
+        assert!(
+            scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, DeployDb::Postgres, true).is_ok()
+        );
+        let unit_pg = fs::read_to_string(tmp.join("deploy/my-app.service")).unwrap();
+        assert!(unit_pg.contains("PostgreSQL"));
+        assert!(unit_pg.contains("KillSignal=SIGTERM"));
+        assert!(unit_pg.contains("ProtectSystem=strict"));
+        assert!(!unit_pg.contains("ReadWritePaths=/data"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn scaffolded_app_slab_and_job_pass_rustfmt_and_security_scan() {
-        let tmp = temp_test_dir("scaffold_v03");
+        let tmp = temp_test_dir("scaffold_v04");
         let app_dir = tmp.join("demo_app");
         scaffold_app("demo_app", &app_dir).unwrap();
         fs::write(
@@ -4756,6 +5097,12 @@ ENV SLABS_ENV=development
         fs::write(
             app_dir.join("slabs/pages/list_items.rs"),
             render_slab_template("pages", "list_items", HttpMethod::Get, "/api/items"),
+        )
+        .unwrap();
+        fs::create_dir_all(app_dir.join("slabs/support")).unwrap();
+        fs::write(
+            app_dir.join("slabs/support/report_bug.rs"),
+            render_bug_report_template("support", "report_bug"),
         )
         .unwrap();
         fs::write(
@@ -4798,9 +5145,20 @@ ENV SLABS_ENV=development
 
         let cargo_toml = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
         assert!(cargo_toml.contains("unsafe_code = \"forbid\""));
-        assert!(cargo_toml.contains("slabs-framework = \"0.3\""));
-        assert!(cargo_toml.contains("slabs-build = \"0.3\""));
+        assert!(cargo_toml.contains("slabs-framework = \"0.4\""));
+        assert!(cargo_toml.contains("slabs-build = \"0.4\""));
         assert!(!cargo_toml.contains("git = "));
+
+        let bug_slab = fs::read_to_string(app_dir.join("slabs/support/report_bug.rs")).unwrap();
+        assert!(bug_slab.contains("SlabDef::post(\"/support/report_bug\", handle)"));
+        assert!(bug_slab.contains("ctx.auth.require_session(&jar).await?"));
+        assert!(bug_slab.contains("ctx.rate_limit.check_pair("));
+        assert!(bug_slab.contains(".storage"));
+        assert!(bug_slab.contains("\"bug_report\""));
+        assert!(bug_slab.contains(".put_scoped("));
+        assert!(bug_slab.contains("user_bug_report"));
+        assert!(bug_slab.contains("pub fn bug_report_form(source_file: &str) -> Markup"));
+        assert!(bug_slab.contains("#[cfg(test)]"));
 
         let lib_rs = fs::read_to_string(app_dir.join("src/lib.rs")).unwrap();
         assert!(lib_rs.contains("#[cfg(test)]\npub async fn test_app()"));
@@ -4911,7 +5269,8 @@ ENV SLABS_ENV=development
             "error_message": "request exceeded 500ms threshold",
             "context_json": "{\"latency_ms\": 812}",
             "detail": "SCAN cards",
-            "repro_hint": "curl -s http://127.0.0.1:3000/api/boards/brd_1/cards"
+            "repro_hint": "curl -s http://127.0.0.1:3000/api/boards/brd_1/cards",
+            "repro_test": "#[tokio::test]\nasync fn reproduces_inc_01test() {\n    let app = crate::test_app().await;\n}"
         });
         let detail = format_incident_detail(&show_payload);
         assert!(detail.contains("Source File:   slabs/cards/list_cards.rs"));
@@ -4920,6 +5279,8 @@ ENV SLABS_ENV=development
         assert!(detail.contains("\"latency_ms\": 812"));
         assert!(detail.contains("SCAN cards"));
         assert!(detail.contains("Repro Hint:"));
+        assert!(detail.contains("Repro Test (paste into source_file):"));
+        assert!(detail.contains("reproduces_inc_01test"));
 
         let perf_payload = json!({
             "http": {
@@ -4982,6 +5343,36 @@ ENV SLABS_ENV=development
 
     #[test]
     fn parses_incidents_cli_subcommands() {
+        let default_list = Cli::try_parse_from(["slabs", "incidents", "list"]).unwrap();
+        assert!(matches!(
+            default_list.command,
+            Commands::Incidents {
+                action: IncidentsAction::List {
+                    status: IncidentStatusFilter::Active,
+                    limit: 50,
+                    json: false,
+                    ..
+                }
+            }
+        ));
+
+        for (raw, expected) in [
+            ("active", IncidentStatusFilter::Active),
+            ("open", IncidentStatusFilter::Open),
+            ("reopened", IncidentStatusFilter::Reopened),
+            ("resolved", IncidentStatusFilter::Resolved),
+            ("all", IncidentStatusFilter::All),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["slabs", "incidents", "list", "--status", raw]).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Commands::Incidents {
+                    action: IncidentsAction::List { status, .. }
+                } if status == expected && status.as_str() == raw
+            ));
+        }
+
         let cli = Cli::try_parse_from([
             "slabs",
             "incidents",
@@ -4991,7 +5382,7 @@ ENV SLABS_ENV=development
             "--token",
             "tok_123",
             "--status",
-            "all",
+            "reopened",
             "--limit",
             "25",
             "--json",
@@ -5001,7 +5392,7 @@ ENV SLABS_ENV=development
             cli.command,
             Commands::Incidents {
                 action: IncidentsAction::List {
-                    status: IncidentStatusFilter::All,
+                    status: IncidentStatusFilter::Reopened,
                     limit: 25,
                     json: true,
                     ..
@@ -5042,84 +5433,70 @@ ENV SLABS_ENV=development
             }
         ));
 
-        let claim = Cli::try_parse_from([
+        // Removed v0.3 commands and statuses must fail parsing
+        assert!(Cli::try_parse_from(["slabs", "incidents", "claim", "inc_01ABC"]).is_err());
+        assert!(Cli::try_parse_from(["slabs", "incidents", "link", "inc_01ABC"]).is_err());
+        assert!(Cli::try_parse_from(["slabs", "incidents", "ignore", "inc_01ABC"]).is_err());
+        assert!(Cli::try_parse_from(["slabs", "mcp"]).is_err());
+        assert!(
+            Cli::try_parse_from(["slabs", "incidents", "list", "--status", "in_progress"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["slabs", "incidents", "list", "--status", "ignored"]).is_err()
+        );
+
+        // New bug-report generator and deploy --db flag
+        let bug_default = Cli::try_parse_from(["slabs", "new", "bug-report"]).unwrap();
+        assert!(matches!(
+            bug_default.command,
+            Commands::New {
+                kind: NewKind::BugReport { ref feature, ref name }
+            } if feature == "support" && name == "report_bug"
+        ));
+
+        let bug_custom = Cli::try_parse_from([
             "slabs",
-            "incidents",
-            "claim",
-            "inc_01ABC",
-            "--assignee",
-            "agent-1",
+            "new",
+            "bug-report",
+            "--feature",
+            "feedback",
+            "--name",
+            "submit_issue",
         ])
         .unwrap();
         assert!(matches!(
-            claim.command,
-            Commands::Incidents {
-                action: IncidentsAction::Claim { .. }
+            bug_custom.command,
+            Commands::New {
+                kind: NewKind::BugReport { ref feature, ref name }
+            } if feature == "feedback" && name == "submit_issue"
+        ));
+
+        let deploy_default =
+            Cli::try_parse_from(["slabs", "deploy", "init", "--target", "kamal"]).unwrap();
+        assert!(matches!(
+            deploy_default.command,
+            Commands::Deploy {
+                action: DeployAction::Init {
+                    target: DeployTarget::Kamal,
+                    db: DeployDb::Sqlite,
+                    ..
+                }
             }
         ));
 
-        let link = Cli::try_parse_from([
-            "slabs",
-            "incidents",
-            "link",
-            "inc_01ABC",
-            "--key",
-            "LIN-42",
-            "--issue-url",
-            "https://linear.app/acme/issue/LIN-42",
+        let deploy_pg = Cli::try_parse_from([
+            "slabs", "deploy", "init", "--target", "fly", "--db", "postgres",
         ])
         .unwrap();
         assert!(matches!(
-            link.command,
-            Commands::Incidents {
-                action: IncidentsAction::Link { .. }
+            deploy_pg.command,
+            Commands::Deploy {
+                action: DeployAction::Init {
+                    target: DeployTarget::Fly,
+                    db: DeployDb::Postgres,
+                    ..
+                }
             }
         ));
-
-        let ignore = Cli::try_parse_from(["slabs", "incidents", "ignore", "inc_01ABC"]).unwrap();
-        assert!(matches!(
-            ignore.command,
-            Commands::Incidents {
-                action: IncidentsAction::Ignore { .. }
-            }
-        ));
-
-        let mcp = Cli::try_parse_from(["slabs", "mcp", "--url", "http://127.0.0.1:3000"]).unwrap();
-        assert!(matches!(mcp.command, Commands::Mcp { .. }));
-    }
-
-    #[tokio::test]
-    async fn handles_mcp_initialize_and_tools_list() {
-        let client = build_http_client().unwrap();
-        let init_resp = handle_mcp_request(
-            &client,
-            "http://127.0.0.1:3000",
-            None,
-            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "slabs");
-
-        let list_resp = handle_mcp_request(
-            &client,
-            "http://127.0.0.1:3000",
-            None,
-            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        )
-        .await
-        .unwrap();
-        let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
-
-        let unknown = handle_mcp_request(
-            &client,
-            "http://127.0.0.1:3000",
-            None,
-            &json!({"jsonrpc": "2.0", "id": 3, "method": "unknown/method"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(unknown["error"]["code"], -32601);
     }
 }

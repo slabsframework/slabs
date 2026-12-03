@@ -64,6 +64,8 @@ const MAX_ERROR_BYTES: usize = 4096;
 const JOB_LEASE_SECONDS: i64 = 300;
 const JOB_TIMEOUT_SECONDS: u64 = 300;
 const STALE_RECLAIM_INTERVAL_SECS: u64 = 30;
+const STALE_INCIDENT_SWEEP_STARTUP_DELAY_SECS: u64 = 5;
+const STALE_INCIDENT_SWEEP_INTERVAL_SECS: u64 = 3600;
 
 fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
@@ -439,6 +441,7 @@ impl Jobs {
             None,
             5_000,
             None,
+            30,
         )
     }
 
@@ -453,6 +456,9 @@ impl Jobs {
     /// - All other errors retry via [`Jobs::mark_failed`].
     /// - When `incidents` is `Some(...)`, any job transitioning to `dead` records a `"job_dead"`
     ///   incident, and any job finishing in `>= slow_job_ms` records a `"slow_job"` incident.
+    /// - On worker 0's housekeeping loop (5s after startup and every hour thereafter), when
+    ///   `incidents` is `Some(...)` and `incident_stale_days > 0`, calls [`Incidents::close_stale`]
+    ///   to auto-resolve stale active incidents.
     ///
     /// Returns the spawned [`tokio::task::JoinHandle`]s so callers can await graceful drain.
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
@@ -465,6 +471,7 @@ impl Jobs {
         incidents: Option<Incidents>,
         slow_job_ms: u64,
         git_sha: Option<String>,
+        incident_stale_days: u64,
     ) -> Vec<tokio::task::JoinHandle<()>>
     where
         F: Fn(JobRecord) -> Fut + Send + Sync + 'static,
@@ -484,6 +491,10 @@ impl Jobs {
             let handle = tokio::spawn(async move {
                 let mut last_reclaim = tokio::time::Instant::now();
                 let reclaim_interval = std::time::Duration::from_secs(STALE_RECLAIM_INTERVAL_SECS);
+                let mut next_incident_sweep = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(STALE_INCIDENT_SWEEP_STARTUP_DELAY_SECS);
+                let incident_sweep_interval =
+                    std::time::Duration::from_secs(STALE_INCIDENT_SWEEP_INTERVAL_SECS);
 
                 loop {
                     if *rx.borrow() {
@@ -498,6 +509,33 @@ impl Jobs {
                                 error = %err,
                                 "failed to reclaim stale jobs"
                             );
+                        }
+                    }
+
+                    if worker_idx == 0
+                        && incident_stale_days > 0
+                        && tokio::time::Instant::now() >= next_incident_sweep
+                    {
+                        next_incident_sweep = tokio::time::Instant::now() + incident_sweep_interval;
+                        if let Some(ref inc) = incidents {
+                            match inc.close_stale(incident_stale_days).await {
+                                Ok(closed) if closed > 0 => {
+                                    tracing::info!(
+                                        worker = worker_idx,
+                                        closed,
+                                        stale_days = incident_stale_days,
+                                        "auto-closed stale incidents"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::error!(
+                                        worker = worker_idx,
+                                        error = %err,
+                                        "failed to auto-close stale incidents"
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -1026,6 +1064,7 @@ mod tests {
             Some(incidents.clone()),
             10,
             Some("sha_test_jobs".into()),
+            30,
         );
 
         for _ in 0..60 {

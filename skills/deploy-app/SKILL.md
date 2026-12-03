@@ -48,12 +48,12 @@ Take an explicit pre-deploy backup so point-in-time recovery does not depend on 
 
 ## 4. Generate target config and tag images with a git SHA
 
-If you have not generated deployment config yet, run one of:
+If you have not generated deployment config yet, run one of (pass `--db postgres` for PostgreSQL; `--db sqlite` is the default):
 
 ```bash
-slabs deploy init --target kamal
-slabs deploy init --target fly
-slabs deploy init --target vps
+slabs deploy init --target kamal --db sqlite
+slabs deploy init --target fly --db sqlite
+slabs deploy init --target vps --db sqlite
 ```
 
 Always tag Docker images with the immutable git commit SHA, never `:latest`:
@@ -68,11 +68,11 @@ docker push registry.example.com/<app>:${SHA}
 
 Choose the rollout strategy that matches your database engine:
 
-- **PostgreSQL:** supports multi-replica rolling or blue-green deploys. New replicas boot, pass `GET /health/ready`, receive traffic, and old replicas drain for 20 seconds on `SIGTERM`.
-- **Single-volume SQLite with Litestream:** only one writer process may mount `/data/<app>.db` at a time. Never run two active containers against the same SQLite volume:
-  - **Kamal 2:** keep `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` holds incoming HTTP requests briefly while the old container drains on `SIGTERM` and the replacement container passes `GET /health/ready`.
-  - **Fly.io:** keep `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"`, `kill_timeout = "20s"`, and the `/health/ready` HTTP check.
-  - **Bare VPS (Caddy + systemd):** place the new binary at `/opt/<app>/releases/<sha>/<app>`, flip `/opt/<app>/current` atomically with `ln -sfn`, and run `systemctl restart <app>`. `systemd` sends `SIGTERM` with `TimeoutStopSec=20s`, and Caddy checks `health_uri /health/ready`.
+- **PostgreSQL (`--db postgres`):** supports multi-replica rolling or blue-green deploys with no local `/data` volume (`boot.limit: 50%` on Kamal 2, `strategy = "rolling"` with `min_machines_running = 2` on Fly.io). New replicas boot, pass `GET /health/ready`, receive traffic, and old replicas drain for 20 seconds on `SIGTERM`.
+- **Single-volume SQLite with Litestream (`--db sqlite`):** only one writer process may mount `/data/<app>.db` at a time. Never run two active containers against the same SQLite volume. On `SIGTERM`, Slabs drains active requests and runs `PRAGMA wal_checkpoint(TRUNCATE)` before exiting so the replacement container opens a clean WAL:
+  - **Kamal 2:** keep `boot.limit: 1`, `proxy.buffering` enabled, and `drain_timeout: 20`. `kamal-proxy` holds incoming HTTP requests with zero dropped connections while the old container drains on `SIGTERM` and the replacement container passes `GET /health/ready`.
+  - **Fly.io:** keep `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"`, `kill_timeout = "20s"`, `/data` mount, and the `/health/ready` HTTP check.
+  - **Bare VPS (Caddy + systemd):** place the new binary at `/opt/<app>/releases/<sha>/<app>`, flip `/opt/<app>/current` atomically with `ln -sfn`, and run `systemctl restart <app>`. `systemd` sends `SIGTERM` with `TimeoutStopSec=20s` and `ReadWritePaths=/data`, and Caddy checks `health_uri /health/ready`.
 
 ## 6. Verify health and metrics after deploy
 

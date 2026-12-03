@@ -4,12 +4,26 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- Slimmed 3-state (`open`, `resolved`, `reopened`) Active Failures Inbox in `slabs_incidents` and `slabs incidents list` (defaulting to `--status active`, with `--status open|reopened|resolved|all`), configurable automatic stale-incident closing via `SLABS_INCIDENT_STALE_DAYS` (default `30`, `0` disables), and ready-to-paste `repro_test` skeletons returned by `GET /_slabs/incidents/{id}` and displayed by `slabs incidents show <id>`.
+- Guaranteed `job_dead` incident capture when background job workers encounter invalid JSON payloads, paired with `slab_file`-tagged structured `tracing` logs on HTTP requests for fast log correlation.
+- `slabs new bug-report [--feature support] [--name report_bug]` generator scaffolding a zero-JS, user-owned multipart bug-report slab with Basecoat form helper (`bug_report_form`), session guard, dual IP + user rate limiting, up to 3 image/video/text attachments stored under the `"bug_report"` blob scope, server-side metadata capture (`referer_path` with query string stripped, `user_agent`, `git_sha`, `app_env`), and co-located tests.
+- Clean SQLite `PRAGMA wal_checkpoint(TRUNCATE)` execution during `SIGTERM` / `SIGINT` graceful drain in `SlabsApp::serve`, plus database-aware `slabs deploy init --target <kamal|fly|vps> --db <sqlite|postgres>` templates (single-writer `boot.limit: 1` + `proxy.buffering` / `strategy = "immediate"` for SQLite vs multi-host rolling deploys with `boot.limit: 50%` / `strategy = "rolling"` and no `/data` volume for PostgreSQL).
+- Updated `slabs new app` starter dependency versions to `slabs-framework = "0.4"` and `slabs-build = "0.4"`.
+
+### Removed
+
+- Built-in HTML incidents dashboard, ticket-tracker workflow states, stdio MCP subcommand, browser error beacon, and framework-managed bug-report JavaScript widget in favor of the lean 3-state JSON/CLI Active Failures Inbox and editable user-owned `slabs new bug-report` slabs.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
 
 - `DOCTRINE.md` defining the eight architectural pillars of Slabs, `skills/deploy-app/SKILL.md` for production deployment and fast rollback workflows, and `skills/fix-incident/SKILL.md` for closed-loop incident and performance triage.
-- Built-in incident tracking via the `slabs_incidents` system table, `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, `POST /_slabs/incidents/{id}/resolve`, and `POST /_slabs/client-errors` for runtime errors (`http_5xx`, `panic`, `job_dead`, `client_error`) and slow operations (`slow_request`, `slow_job`).
+- Built-in incident tracking via the `slabs_incidents` system table, `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, and `POST /_slabs/incidents/{id}/resolve` for runtime errors (`http_5xx`, `panic`, `job_dead`) and slow operations (`slow_request`, `slow_job`).
 - Per-route latency histograms (`p50`/`p95`/`p99`/`max`, slow request counts, and 5xx counts) in `GET /_slabs/metrics` and `Db::explain_query_plan` in `slabs-db` for asserting indexed SQLite query plans in co-located tests.
 - `slabs incidents` CLI subcommand (`list`, `show`, `resolve`, `perf`) with `--json` output and `SLABS_URL`/`SLABS_METRICS_TOKEN` support in `slabs-cli`.
 - Fail-closed `AppEnv` (`Development`, `Staging`, `Production`) configuration validation in `slabs-core` (`SLABS_ENV`, mandatory 32-byte random `SLABS_SECRET_KEY` in staging and production, opt-in `SLABS_CORS_ORIGINS`, and gated `SLABS_TRUST_PROXY`).

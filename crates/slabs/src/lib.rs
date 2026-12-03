@@ -61,10 +61,7 @@ pub use slabs_db::{
     AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord, Incidents,
     Pagination,
 };
-pub use slabs_html::{
-    bug_report_widget, bug_report_widget_with_label, json_script, redirect_external, Flash,
-    FlashKind,
-};
+pub use slabs_html::{json_script, redirect_external, Flash, FlashKind};
 pub use slabs_http::{
     build_router, client_ip, AppCtx, ClientIp, JobDef, JobRegistry, RateLimiter, ScheduleDef,
     SlabDef,
@@ -86,8 +83,7 @@ pub mod prelude {
         Incidents, Pagination, QueryBuilder,
     };
     pub use slabs_html::{
-        self as html, bug_report_widget, bug_report_widget_with_label, html as maud, htmx,
-        json_script, redirect_external, Flash, FlashKind, Markup,
+        self as html, html as maud, htmx, json_script, redirect_external, Flash, FlashKind, Markup,
     };
     pub use slabs_http::{client_ip, AppCtx, ClientIp, JobDef, ScheduleDef, SlabDef};
     pub use slabs_mail::Email;
@@ -153,7 +149,8 @@ impl SlabsApp {
     ///
     /// On shutdown signal, this marks the server as draining (causing `GET /health/ready` to
     /// return `503`), stops background workers from claiming new jobs via a `tokio::sync::watch`
-    /// channel, drains in-flight HTTP requests, and awaits running workers for up to 15 seconds.
+    /// channel, drains in-flight HTTP requests, awaits running workers for up to 15 seconds, and
+    /// checkpoints and closes the `SQLite` pools cleanly before exiting.
     pub async fn serve(self) -> SlabResult<()> {
         let addr = self.ctx.config.bind_addr.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -200,6 +197,8 @@ impl SlabsApp {
         {
             tracing::warn!("timed out waiting 15s for background workers to drain");
         }
+
+        self.ctx.db.checkpoint_and_close().await;
 
         serve_result.map_err(|e| SlabError::internal(format!("server error: {e}")))
     }

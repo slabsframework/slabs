@@ -41,8 +41,8 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (and `sl
    - Cookie or Bearer token: `let principal = ctx.auth.require_auth(&jar, &headers).await?;`
    - Write-scoped Bearer or cookie: `let principal = ctx.auth.require_write_auth(&jar, &headers).await?;`
    - Fixed-window in-memory rate limit (single-process, returns HTTP 429 with `Retry-After`): `ctx.rate_limit.check(&key, max_requests, window_secs)?;`
-3. **Built-in framework routes.** Every Slabs router mounts `GET /_slabs/health`, `GET /health/ready`, `GET /_slabs/metrics` (with per-route latency histograms), `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, `POST /_slabs/incidents/{id}/resolve`, `POST /_slabs/client-errors`, `GET /_slabs/manifest`, `GET /_slabs/openapi.json`, `GET /_slabs/mail`, `GET /_slabs/vendor/{*path}`, and `GET /assets/{hash}/{*path}`.
-4. **Fail-closed production defaults.** `AppEnv` (`SLABS_ENV=development|staging|production`) refuses to boot in `staging` or `production` without a random `SLABS_SECRET_KEY` of at least 32 bytes. Middleware applies gzip and brotli compression, ULID `X-Request-Id` (`req_...`), Fetch Metadata CSRF checks on state-changing browser requests, opt-in CORS via `SLABS_CORS_ORIGINS`, gated proxy header trust via `SLABS_TRUST_PROXY`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, a 25 MiB request body limit, and graceful shutdown on `SIGINT` and `SIGTERM`. Set `SLABS_LOG_FORMAT=json` for JSON logs.
+3. **Built-in framework routes.** Every Slabs router mounts `GET /_slabs/health`, `GET /health/ready`, `GET /_slabs/metrics` (with per-route latency histograms), `GET /_slabs/incidents`, `GET /_slabs/incidents/{id}`, `POST /_slabs/incidents/{id}/resolve`, `GET /_slabs/incidents/{id}/attachments/{blob_id}`, `GET /_slabs/manifest`, `GET /_slabs/openapi.json`, `GET /_slabs/mail`, `GET /_slabs/vendor/{*path}`, and `GET /assets/{hash}/{*path}`.
+4. **Fail-closed production defaults.** `AppEnv` (`SLABS_ENV=development|staging|production`) refuses to boot in `staging` or `production` without a random `SLABS_SECRET_KEY` of at least 32 bytes. Middleware applies gzip and brotli compression, ULID `X-Request-Id` (`req_...`), `slab_file`-tagged structured tracing spans, Fetch Metadata CSRF checks on state-changing browser requests, opt-in CORS via `SLABS_CORS_ORIGINS`, gated proxy header trust via `SLABS_TRUST_PROXY`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, configurable body limits (`SLABS_MAX_BODY_BYTES`, default 4 MiB), and graceful shutdown on `SIGINT` and `SIGTERM` with SQLite `PRAGMA wal_checkpoint(TRUNCATE)`. Set `SLABS_LOG_FORMAT=json` for JSON logs and `SLABS_INCIDENT_STALE_DAYS` (default 30) to tune automatic stale incident closing.
 5. **No panics or raw HTML escapes without justification.** Never call `.unwrap()` or `.expect()` outside `#[cfg(test)]` in `slabs/` or `jobs/`. Never call `PreEscaped(` outside `#[cfg(test)]` without a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
 
 ## Frontend rules
@@ -76,13 +76,14 @@ mise exec -- cargo fmt --all
 mise exec -- cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" mise exec -- cargo doc --workspace --no-deps
 
-# Create a new starter app, slab, background job, or deployment template
+# Create a new starter app, slab, bug-report slab, background job, or deployment template
 mise exec -- cargo run -p slabs-cli -- new app my_app
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new slab rooms rename_room --method patch --path /api/rooms/{room_id}
+mise exec -- cargo run -p slabs-cli -- --app-dir my_app new bug-report
 mise exec -- cargo run -p slabs-cli -- --app-dir my_app new job cleanup_sessions
-mise exec -- cargo run -p slabs-cli -- --app-dir my_app deploy init --target kamal
+mise exec -- cargo run -p slabs-cli -- --app-dir my_app deploy init --target kamal --db sqlite
 
-# Inspect live production incidents and per-route latency percentiles
+# Inspect active production incidents (`open` and `reopened`) and per-route latency percentiles
 mise exec -- cargo run -p slabs-cli -- incidents list --url http://127.0.0.1:3000
 mise exec -- cargo run -p slabs-cli -- incidents perf --url http://127.0.0.1:3000
 ```
