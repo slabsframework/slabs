@@ -1,10 +1,10 @@
-# The Slabs Doctrine
+# The Slabs Principles
 
-Slabs is a Rust web framework designed around a single observation: the abstractions that help humans navigate an MVC codebase in an IDE are the exact abstractions that slow down parallel AI agents and create merge conflicts.
+These are the core engineering choices behind Slabs: why we made them, what you get out of them, and the conventions you follow when building web applications with the framework.
 
-When ten contributors (human or AI) add ten endpoints to a conventional web app, they all edit `routes.rs`, `models/mod.rs`, `services/mod.rs`, and shared DTO files. They guess which callbacks fire on `save()`, hunt across six directories to trace one HTTP request, and spend more time resolving git conflicts than shipping behavior.
+Conventional MVC codebases are organized around abstractions that help a single developer browse a tree in an IDE, but those same abstractions slow down parallel teams and AI coding agents. When ten contributors add ten endpoints to a typical app, they all edit `routes.rs`, `models/mod.rs`, `services/mod.rs`, and shared DTO files. They guess which callbacks fire on `save()`, jump across six directories to trace one HTTP request, and spend time resolving merge conflicts instead of shipping features.
 
-Slabs takes the opposite path. Every design choice in the framework optimizes for local reasoning, compile-time verification, raw SQL clarity, and zero-conflict parallel authoring.
+Slabs makes a deliberate set of trade-offs in the other direction. Every choice below optimizes for local reasoning, compile-time verification, raw SQL clarity, and zero-conflict parallel authoring. Slabs works best when you commit to these principles end to end rather than fighting them with extra layers.
 
 ## 1. One use case is one self-contained slab
 
@@ -20,7 +20,7 @@ One file holds the complete vertical slice of a single Transaction Script:
 - Outbox side effects (`enqueue_in_tx`, `dispatch_in_tx`, `audit.record_in_tx`)
 - Co-located `#[cfg(test)] mod tests`
 
-Slabs forbids `models/`, `controllers/`, `repositories/`, and `services/` layers. Duplicating a five-line DTO or a three-line `SELECT` across two slabs costs almost nothing and keeps every file independent. Coupling twenty endpoints through a shared helper trait saves ten lines once and causes merge conflicts forever.
+Slabs forbids `models/`, `controllers/`, `repositories/`, and `services/` layers. Duplicating a five-line DTO or a three-line `SELECT` across two slabs costs almost nothing and keeps every file independent. Coupling dozens of endpoints through a shared helper trait saves ten lines once and causes merge conflicts forever.
 
 Draw one sharp line on duplication: **duplicate small read queries and DTOs freely, but never duplicate security invariants, rate limits, or multi-step write state machines across sibling API and HTML form slabs.** Either handle both JSON and HTML in one slab or place shared feature-local logic in `slabs/<feature>/_helpers.rs` (which `slabs-build` skips automatically) so a security fix never drifts between twins.
 
@@ -39,7 +39,7 @@ A three-line `build.rs` calls `slabs_build::discover()`, which walks `slabs/<fea
 - Compiled Tailwind CSS (`assets/styles/app.css`) is gitignored and built by `slabs dev` and `Dockerfile`, eliminating CSS merge conflicts across parallel UI branches.
 - Multiple slabs may register different HTTP verbs on the same path; `slabs-http` merges them into one Axum 0.8 `MethodRouter`, honoring per-slab `.max_body_bytes(...)` overrides independently.
 
-Twenty parallel agents can open twenty pull requests adding twenty slabs and merge all twenty without a single line of conflict.
+Dozens of parallel agents can open separate pull requests adding new slabs at the same time and merge them all without a single line of conflict.
 
 ## 3. Raw SQL is the clearest query language for agents
 

@@ -4,7 +4,7 @@
 
 A batteries-included Rust web framework built for parallel AI agents and humans. Every HTTP endpoint is a self-contained Transaction Script with raw SQL, explicit transactions, and compile-time discovery, so multiple contributors can ship features in parallel with zero merge conflicts.
 
-- **Architecture and philosophy:** [`DOCTRINE.md`](DOCTRINE.md)
+- **Architecture and principles:** [`PRINCIPLES.md`](PRINCIPLES.md)
 - **Live documentation site:** [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/) ([`sogamoso/slabs-docs`](https://github.com/sogamoso/slabs-docs))
 - **Full-stack example apps (Campfire, Fizzy, Writebook):** [`sogamoso/slabs-examples`](https://github.com/sogamoso/slabs-examples)
 - **Main crate (`crates.io`):** `slabs-framework` (imported in Rust as `slabs`, for example `use slabs::prelude::*;`)
@@ -96,10 +96,10 @@ async fn handle(
 
 ## Architecture
 
-Read [`DOCTRINE.md`](DOCTRINE.md) for the eight pillars behind Slabs. At the crate level, Slabs combines Axum 0.8 and SQLx 0.8 with explicit, low-level libraries attached to `AppCtx`:
+Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight engineering choices behind Slabs. At the crate level, Slabs combines Axum 0.8 and SQLx 0.8 with explicit, low-level libraries attached to `AppCtx`:
 
-- **Compile-time file discovery.** A one-line `build.rs` calls `slabs_build::discover()`, generating `$OUT_DIR/discovered_slabs.rs` from `slabs/<feature>/*.rs` and `jobs/*.rs`. `src/lib.rs` includes it with `slabs::discover_slabs!()` and passes `collect_slabs()`, `collect_jobs()`, and `sqlx::migrate!("./migrations")` into `SlabsApp::boot(...)`.
-- **Split SQLite WAL pools and PostgreSQL support.** `AppCtx.db` opens a 16-connection read-only pool (`ctx.db.reader()`) and a dedicated 1-connection writer pool (`ctx.db.writer()`, where `ctx.db.begin()` runs `BEGIN IMMEDIATE`). `slabs_db::PgDb` and `slabs db migrate` / `dump-schema` also support standalone PostgreSQL connections (`DATABASE_URL=postgres://...`).
+- **Compile-time file discovery.** A one-line `build.rs` calls `slabs_build::discover()`, generating `$OUT_DIR/discovered_slabs.rs` from `slabs/<feature>/*.rs` and `jobs/*.rs`. `src/lib.rs` includes it with `slabs::discover_slabs!()` and passes `collect_slabs()`, `collect_jobs()`, `collect_schedules()`, and `sqlx::migrate!("./migrations")` into `SlabsApp::boot(...)`.
+- **Split SQLite WAL pools behind a clean adapter boundary.** `AppCtx.db` opens a 16-connection read-only pool (`ctx.db.reader()`) and a dedicated 1-connection writer pool (`ctx.db.writer()`, where `ctx.db.begin()` runs `BEGIN IMMEDIATE`) via `SqliteAdapter`. `slabs db migrate` automatically refreshes `schema.sql` from an in-memory SQLite migration pass, and `slabs check` enforces `[SCHEMA]` drift checks and offline `[sql]` validation on every run.
 - **Optional compile-time SQL checks.** Write raw `sqlx::query` statements immediately, or run `slabs db prepare` to generate offline `.sqlx/` metadata for compile-time checked `sqlx::query!` and `sqlx::query_as!`.
 - **MIT-licensed HTML frontend with zero Node.** Render typed HTML in Rust with `maud!` and `html::document(title, &ctx.assets.stylesheet_urls(), &ctx.assets.behavior_urls(), body)`, render untrusted Markdown safely with `html::render_markdown(&text)`, style with standalone Tailwind CSS v4 and vendored Basecoat UI (shadcn tokens for plain HTML), update pages with HTMX 2, SSE, and Idiomorph (`hx-ext="morph"`), and handle local state with Alpine.js 3, native `<dialog>`, and `@view-transition { navigation: auto; }`.
 - **Fail-closed security and production defaults.** `AppEnv` (`SLABS_ENV=development|staging|production`) enforces a 32-byte random `SLABS_SECRET_KEY` in staging and production. Axum serves gzip and brotli compression, ULID `X-Request-Id` headers, Fetch Metadata CSRF protection, opt-in CORS (`SLABS_CORS_ORIGINS`), gated proxy trust (`SLABS_TRUST_PROXY`), `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, 4 MiB default body limits (`SLABS_MAX_BODY_BYTES`), `GET /health/ready`, `GET /_slabs/metrics`, explicit in-memory rate limiting (`ctx.rate_limit.check` and `check_pair`), `slab_file`-tagged structured JSON logging (`SLABS_LOG_FORMAT=json`), and graceful `SIGINT`/`SIGTERM` shutdown with SQLite `PRAGMA wal_checkpoint(TRUNCATE)`.
@@ -107,7 +107,7 @@ Read [`DOCTRINE.md`](DOCTRINE.md) for the eight pillars behind Slabs. At the cra
 
 ## Agent skills
 
-Slabs ships five procedural skills in [`skills/`](skills/) for AI coding agents working on Slabs applications (and `slabs new app` bundles all five into `.claude/skills/`):
+Slabs ships five procedural skills in [`skills/`](skills/) for AI coding agents working on Slabs applications (`slabs new app` writes them to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery across Claude Code, Codex, Antigravity, Pi, and other Agent Skills clients):
 
 | Skill | Purpose |
 | --- | --- |
@@ -124,7 +124,7 @@ Slabs ships five procedural skills in [`skills/`](skills/) for AI coding agents 
 | `slabs-framework` (`use slabs::...`) | Top-level facade, `prelude::*`, `discover_slabs!()`, `SlabsApp::boot`, `SlabsApp::serve`, and `init_tracing()`. |
 | `slabs-build` | Build-script scanner that generates `$OUT_DIR/discovered_slabs.rs` from `slabs/` and `jobs/`. |
 | `slabs-core` | Prefixed ULIDs (`id::new`), URL slugs (`slug::slugify`), fractional positions (`position::between`), SHA-256 `fingerprint`, `SlabError` HTTP mapping, `AppEnv`, `AppConfig`, and `AppManifest`. |
-| `slabs-db` | Split SQLite WAL pools, `PgDb` PostgreSQL pool, system migrations (including `slabs_incidents`), `QueryBuilder`, `explain_query_plan`, `fts5_query`, `AuditLog`, cursor pagination, and `dump_schema_sql`. |
+| `slabs-db` | Split SQLite WAL pools (`SqliteAdapter`), system migrations (including `slabs_incidents`), `QueryBuilder`, `explain_query_plan`, `fts5_query`, `AuditLog`, cursor pagination, and domain-only `dump_schema_sql`. |
 | `slabs-auth` | Async Argon2id password hashing, cookie sessions, single-use 6-character magic links, signed expiring tokens, and SHA-256 Bearer access tokens. |
 | `slabs-http` | Axum 0.8 router builder, `AppCtx`, `SlabDef`, `JobDef`, `ScheduleDef`, `RateLimiter`, Fetch Metadata CSRF, `/health/ready`, `/_slabs/metrics` with per-route histograms, `/_slabs/incidents`, vendored UI assets, and `slab_file`-tagged tracing middleware. |
 | `slabs-html` | Maud re-exports, HTML document shell, safe `render_markdown`, signed flash cookies, HTMX `HX-*` and `hx-swap-oob` helpers, and CSRF helpers. |
@@ -144,7 +144,7 @@ Run the CLI from this workspace with `mise exec -- cargo run -p slabs-cli -- [--
 
 | Command | Action |
 | --- | --- |
-| `slabs new app <name>` | Create a standalone PWA-ready Slabs app with `cargo-chef` + Litestream `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, bundled `.claude/skills/`, `seeds.sql`, gentle Clippy defaults, `CLAUDE.md`, and GitHub Actions CI. |
+| `slabs new app <name>` | Create a standalone PWA-ready Slabs app with `cargo-chef` + Litestream `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, bundled `.agents/skills/` (+ `.claude/skills` symlink), `seeds.sql`, gentle Clippy defaults, `CLAUDE.md`, and GitHub Actions CI. |
 | `slabs new slab <feature> <name> [--method <verb>] [--path <route>]` | Create `slabs/<feature>/<name>.rs` with validated identifiers, starter guard, and co-located test without editing any existing file. |
 | `slabs new bug-report [--feature support] [--name report_bug]` | Create an editable, zero-JS multipart user bug-report slab with Basecoat form helper, scoped attachment storage, and co-located tests. |
 | `slabs new job <name>` | Create `jobs/<name>.rs` without editing any existing file. |
@@ -152,13 +152,13 @@ Run the CLI from this workspace with `mise exec -- cargo run -p slabs-cli -- [--
 | `slabs check [--workspace] [--no-docs] [--changed [--base <ref>]] [--slab <feature>/<action>] [--explain] [--strict-explain]` | Run the 6-step CI suite (formatting, `[security]` static scan, optional SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, Rustdoc `-D warnings`, doctests, and `cargo nextest` or `cargo test`), or run sub-second selective verification on a single slab or git-modified slabs. |
 | `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>]` | Deterministically parse discovered slabs and jobs into an aligned architectural table or JSON snapshot (routes, auth guards, tables read/written, jobs enqueued, tests) and diff against a snapshot or git ref with `[SECURITY]` auth-weakening flags. |
 | `slabs doctor` | Verify Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and security scan summary. |
-| `slabs deploy init --target <kamal\|fly\|vps> [--db <sqlite\|postgres>]` | Generate database-aware zero-downtime deployment templates (`config/deploy.yml`, `fly.toml`, or `deploy/Caddyfile` + hardened `systemd` unit). |
+| `slabs deploy init --target <kamal\|fly\|vps>` | Generate zero-downtime SQLite deployment templates (`config/deploy.yml`, `fly.toml`, or `deploy/Caddyfile` + hardened `systemd` unit). |
 | `slabs incidents <list\|show\|resolve\|perf>` | Inspect active, open, reopened, resolved, or all incidents from `/_slabs/incidents`, view full detail and `repro_test` skeletons, mark incidents resolved with a commit SHA, or print per-route latency percentiles (`p50`/`p95`/`p99`/`max`) ranked slowest first from `/_slabs/metrics`. |
 | `slabs dev [--ephemeral]` | Run standalone Tailwind CSS v4 `--watch` alongside `cargo watch` (or `cargo run`), or boot an isolated migrated and seeded preview sandbox on a free localhost port with `--ephemeral` and delete it on exit. |
 | `slabs css [--watch]` | Compile `assets/input.css` to `assets/styles/app.css` with Tailwind CSS v4. |
-| `slabs db migrate` | Apply SQL migrations from `migrations/` to SQLite or PostgreSQL. |
-| `slabs db dump-schema` | Write the live database schema snapshot to `schema.sql`. |
-| `slabs db seed` | Apply an idempotent SQL seed script (`seeds.sql`) to SQLite or PostgreSQL. |
+| `slabs db migrate [--no-dump]` | Apply SQL migrations from `migrations/` and refresh `schema.sql` automatically (unless `--no-dump` or staging/production). |
+| `slabs db dump-schema` | Regenerate `schema.sql` deterministically from an ephemeral in-memory SQLite migration pass (zero live DB required). |
+| `slabs db seed` | Apply an idempotent SQL seed script (`seeds.sql`) to SQLite. |
 | `slabs db prepare` | Generate offline `.sqlx/` metadata for compile-time checked `sqlx::query!`. |
 | `slabs list` | Print all discovered slabs and jobs in an app directory. |
 
@@ -192,7 +192,7 @@ mise exec -- cargo nextest run --workspace
 
 ## Contributing, releasing, and security
 
-- Read [`DOCTRINE.md`](DOCTRINE.md), [`AGENTS.md`](AGENTS.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.
+- Read [`PRINCIPLES.md`](PRINCIPLES.md), [`AGENTS.md`](AGENTS.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.
 - Follow [`RELEASING.md`](RELEASING.md) to publish all 16 crates to `crates.io`.
 - Report security issues privately following [`SECURITY.md`](SECURITY.md).
 - Track releases in [`CHANGELOG.md`](CHANGELOG.md).

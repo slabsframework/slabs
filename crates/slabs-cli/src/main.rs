@@ -1496,11 +1496,12 @@ fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>
     fs::create_dir_all(dir.join("migrations"))?;
     fs::create_dir_all(dir.join("assets/styles"))?;
     fs::create_dir_all(dir.join(".github/workflows"))?;
-    fs::create_dir_all(dir.join(".claude/skills/add-slab"))?;
-    fs::create_dir_all(dir.join(".claude/skills/add-migration"))?;
-    fs::create_dir_all(dir.join(".claude/skills/review-slab"))?;
-    fs::create_dir_all(dir.join(".claude/skills/deploy-app"))?;
-    fs::create_dir_all(dir.join(".claude/skills/fix-incident"))?;
+    fs::create_dir_all(dir.join(".agents/skills/add-slab"))?;
+    fs::create_dir_all(dir.join(".agents/skills/add-migration"))?;
+    fs::create_dir_all(dir.join(".agents/skills/review-slab"))?;
+    fs::create_dir_all(dir.join(".agents/skills/deploy-app"))?;
+    fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
+    fs::create_dir_all(dir.join(".claude"))?;
 
     let cargo_toml = format!(
         r#"[package]
@@ -1986,7 +1987,7 @@ jobs:
 - One use case is one self-contained slab in `slabs/<feature>/<action>.rs` (auto-discovered at compile time).
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
-- Bundled agent skills live in `.claude/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`).
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`), with `.claude/skills` linked to `.agents/skills` for Claude Code.
 - Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs` before finishing changes.
 "
     );
@@ -2016,23 +2017,40 @@ jobs:
     fs::write(dir.join(".github/workflows/ci.yml"), ci_yml)?;
     fs::write(dir.join("AGENTS.md"), agents_md)?;
     fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
-    fs::write(dir.join(".claude/skills/add-slab/SKILL.md"), SKILL_ADD_SLAB)?;
-    fs::write(
-        dir.join(".claude/skills/add-migration/SKILL.md"),
-        SKILL_ADD_MIGRATION,
-    )?;
-    fs::write(
-        dir.join(".claude/skills/review-slab/SKILL.md"),
-        SKILL_REVIEW_SLAB,
-    )?;
-    fs::write(
-        dir.join(".claude/skills/deploy-app/SKILL.md"),
-        SKILL_DEPLOY_APP,
-    )?;
-    fs::write(
-        dir.join(".claude/skills/fix-incident/SKILL.md"),
-        SKILL_FIX_INCIDENT,
-    )?;
+    write_bundled_skills(dir)?;
+
+    Ok(())
+}
+
+fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let skills = [
+        ("add-slab", SKILL_ADD_SLAB),
+        ("add-migration", SKILL_ADD_MIGRATION),
+        ("review-slab", SKILL_REVIEW_SLAB),
+        ("deploy-app", SKILL_DEPLOY_APP),
+        ("fix-incident", SKILL_FIX_INCIDENT),
+    ];
+
+    for (skill_name, contents) in skills {
+        fs::write(
+            dir.join(".agents/skills").join(skill_name).join("SKILL.md"),
+            contents,
+        )?;
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../.agents/skills", dir.join(".claude/skills"))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        for (skill_name, contents) in skills {
+            let claude_skill_dir = dir.join(".claude/skills").join(skill_name);
+            fs::create_dir_all(&claude_skill_dir)?;
+            fs::write(claude_skill_dir.join("SKILL.md"), contents)?;
+        }
+    }
 
     Ok(())
 }
@@ -7801,11 +7819,11 @@ description: End-to-end procedure for creating a new self-contained HTTP Transac
 
 # Add a slab
 
-Follow every step in order. Do not create `models/`, `controllers/`, `repositories/`, `services/`, or a central `routes.rs`, and do not edit `src/lib.rs` to wire up the route.
+Follow every step in order. Do not create `models/`, `controllers/`, `repositories/`, `services/`, or a central `routes.rs`, and do not edit `src/lib.rs` to wire up routes, jobs, or schedules. See `PRINCIPLES.md` for the design rules behind this layout.
 
 ## 1. Inspect the schema
 
-Read `schema.sql` in the application directory before writing any SQL. Confirm exact table names, column types, foreign keys, and indexes.
+Read domain-only `schema.sql` in the application directory before writing any SQL. Confirm exact table names, column types, foreign keys, and indexes. (Framework `slabs_*` system tables are managed automatically.)
 
 ## 2. Create the slab file
 
@@ -7821,76 +7839,107 @@ Use Axum 0.8 path syntax: `{id}` for parameters and `{*path}` for wildcards. Nev
 
 Structure the file from top to bottom:
 
-1. `pub fn slab() -> SlabDef` with `.name("<feature>.<action>")` and `.summary("...")`.
+1. `pub fn slab() -> SlabDef` with `.name("<feature>.<action>")`, `.summary("...")`, and optional per-slab `.max_body_bytes(...)` to raise or lower the payload limit for upload or webhook endpoints without raising the app-wide cap.
 2. Local `Input` and `Output` structs: duplicate small read queries and DTOs freely across slabs instead of creating shared `models/` or `services/` abstractions, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
 3. `async fn handle(...)`:
    - Put authentication and rate-limit guards on line 1 (`ctx.auth.require_session(&jar).await?`, `require_admin`, `require_auth`, `require_write_auth`, and `ctx.rate_limit.check(&key, limit, window_secs)?` on auth or expensive routes).
-   - Verify resource ownership or role permissions against `session.user_id` before reading private data or mutating rows.
+   - Verify resource ownership or tenant/role permissions against `session.user_id` before reading private data or mutating rows (`slabs check` flags unguarded parameterized domain queries with `possible-idor`; annotate intentional public or shared access with `// slabs:allow-unscoped: <reason>`).
    - Validate and trim inputs, returning `SlabError::validation(field, message)`, `SlabError::ValidationErrors`, or `SlabError::bad_request(message)`.
-   - Never use `.unwrap()` or `.expect()` in request handler code; propagate errors with `?`.
+   - Never use `.unwrap()` or `.expect()` in request handler code; propagate errors with `?`. `slabs check` fails on `.unwrap()` and `.expect()` outside `#[cfg(test)]` in `slabs/` and `jobs/`.
    - For read-only `SELECT` queries, execute against `ctx.db.reader()`.
    - For any multi-step write or write with side effects, open `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE` on the single writer pool).
-   - Use parameterized `sqlx::query` / `sqlx::query_as` only. Escape FTS5 search terms with `slabs::db::fts5_query`.
-   - Enqueue background jobs inside the transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`.
+   - Use parameterized `sqlx::query` / `sqlx::query_as` only, matching every `?` placeholder 1:1 with `.bind(...)` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts automatically). Never build SQL strings with `format!(` or `+`. Escape FTS5 search terms with `slabs::db::fts5_query`.
+   - Enqueue background jobs inside the transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`. Never rely on `ctx.mail.send(...)` being atomic with `tx`; enqueue a job instead.
+   - For recurring background jobs in `jobs/<name>.rs`, export `pub fn schedule() -> ScheduleDef`; `slabs-build` auto-discovers it into `collect_schedules()` without editing `src/lib.rs`.
+   - For large uploads and downloads, use streaming blob APIs (`ctx.storage.put_stream(...)` / `put_stream_scoped(...)` and `ctx.storage.get_stream(...)`) paired with `.max_body_bytes(...)` instead of buffering entire files in memory.
    - For shared form edits where stale saves could overwrite concurrent changes, use the opt-in **Optimistic Offline Lock** pattern: add `version INTEGER NOT NULL DEFAULT 1` to the table, run `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?`, and return `SlabError::conflict("record was modified by another user")` (`409 Conflict`) when `res.rows_affected() == 0`. Skip this pattern for append-only rows, hot counters, or CRDT collaborative documents.
    - Commit with `tx.commit().await?;`.
-   - For HTML responses, render with `maud!`, `html::document(...)`, and `html::render_markdown(&untrusted_md)`. Avoid raw HTML; if a static snippet requires it, document why with `// slabs:allow-raw-html: <reason>`.
+   - For HTML responses, render with `maud!`, `html::document(title, &ctx.assets.stylesheet_urls(), &ctx.assets.behavior_urls(), body)`, and `html::render_markdown(&untrusted_md)` for user-authored Markdown. Avoid `PreEscaped(`; if a trusted static snippet requires it, document why on the same or preceding line with `// slabs:allow-raw-html: <reason>`.
 
 ## 4. Add a co-located test
 
-Add `#[cfg(test)] mod tests` at the bottom of the same slab file using `crate::test_app().await`.
+Add `#[cfg(test)] mod tests` at the bottom of the same slab file using `crate::test_app().await` with at least one `#[test]` or `#[tokio::test]`. Assert status codes, database state or JSON/HTML output, and at least one unauthorized or invalid-input case. `slabs check --slab` and `slabs check --changed` fail on zero tests when a targeted slab has no co-located test.
 
 ## 5. Verify before finishing
 
+Run these commands from the application directory:
+
 ```bash
+# Only needed if you added new Tailwind CSS classes in slabs/
 slabs css
+
 slabs fmt --check || slabs fmt
-# Fast single-slab verification while iterating:
+
+# Fast targeted verification while iterating on one slab (fails on 0 tests)
 slabs check --slab <feature>/<action> --explain
-# Full verification before opening a PR:
+
+# Or check only git-modified slabs (falls back to full suite if shared files changed)
+slabs check --changed --explain
+
+# Full verification before opening a pull request
 slabs check --no-docs --explain
 ```
 "#;
 
 const SKILL_ADD_MIGRATION: &str = r"---
 name: add-migration
-description: Procedure for adding or updating SQLite database schema migrations in a Slabs application and keeping schema.sql and offline SQLx metadata in sync.
+description: Procedure for adding SQLite database schema migrations in a Slabs application and keeping domain-only schema.sql and offline SQLx metadata in sync.
 ---
 
 # Add a database migration
 
-Follow every step in order so `migrations/`, `schema.sql`, and any `.sqlx/` cache stay consistent and rollbacks remain safe.
+Follow every step in order so `migrations/`, `schema.sql`, and any `.sqlx/` cache stay consistent and rollbacks remain safe. See `PRINCIPLES.md` for why raw SQL and `schema.sql` are the source of truth.
 
 ## 1. Check existing migrations
 
-List `migrations/` and read `schema.sql`. Do not modify an already-applied migration file; generate a new UTC-timestamped file with `slabs new migration <description>`.
+List `migrations/` and read `schema.sql` to see the current domain schema. Never modify an already-applied migration file; generate a new UTC-timestamped file with `slabs new migration <name>`.
 
 ## 2. Design for expand-and-contract rollbacks
 
-- **Expand first:** add nullable columns, defaults, new tables, and new indexes so the previous container image continues to work if you roll back.
-- **Contract later:** drop obsolete columns or tables in a follow-up migration after the new binary is stable.
+Production deployments may need to roll back to the previous container image in seconds. Avoid breaking the previous binary on the first deploy:
 
-## 3. Write the migration SQL
+- **Expand first:** add nullable columns, columns with `DEFAULT` values, new tables, and new indexes. Ship code that reads and writes both shapes if renaming or replacing a column.
+- **Contract later:** drop obsolete columns, tables, or tight constraints in a follow-up migration after the new binary is stable in production.
 
-Run `slabs new migration <description>` to create `migrations/<YYYYMMDDHHMMSS>_<description>.sql` (UTC timestamps prevent collisions between parallel agents). Avoid colliding with the 12 framework system tables (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`).
+## 3. Generate and write the migration SQL
 
-## 4. Apply migrations and refresh `schema.sql`
+Run:
 
-`slabs db migrate` refreshes `schema.sql` automatically from `migrations/` in local development (pass `--no-dump` or set `SLABS_ENV=staging|production` to skip). You can also regenerate `schema.sql` deterministically offline from `migrations/` without a live database:
+```bash
+slabs new migration <name>
+```
+
+This creates `migrations/<YYYYMMDDHHMMSS>_<slug>.sql` using a UTC timestamp so parallel agents never collide on migration numbers.
+
+- Use explicit `NOT NULL`, `PRIMARY KEY`, `FOREIGN KEY (...) REFERENCES ... ON DELETE CASCADE`, and indexes for common `WHERE` and `ORDER BY` columns.
+- Avoid colliding with the 12 framework system tables (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`).
+- For full-text search tables, use SQLite `CREATE VIRTUAL TABLE ... USING fts5(...)` and update the index inside the same `BEGIN IMMEDIATE` transaction.
+
+## 4. Apply migrations and keep `schema.sql` in sync
+
+`slabs db migrate` applies pending SQLite migrations and automatically refreshes domain-only `schema.sql` (excluding framework `slabs_*` system tables) in local development. Pass `--no-dump` (or set `SLABS_ENV=staging|production`) to skip writing `schema.sql`.
 
 ```bash
 slabs db migrate --database-url sqlite://dev.db?mode=rwc
-# Or regenerate schema.sql deterministically offline from migrations/:
+```
+
+You can also regenerate domain-only `schema.sql` deterministically offline from `migrations/` without a live database:
+
+```bash
 slabs db dump-schema
 ```
 
 ## 5. Refresh compile-time SQLx cache (if used)
 
+If the app uses `sqlx::query!` or `sqlx::query_as!` macros, regenerate `.sqlx/`:
+
 ```bash
 slabs db prepare
 ```
 
-## 6. Run the full verification suite
+## 6. Run the verification suite
+
+Every test boots a fresh in-memory SQLite database from `migrations/`, and `slabs check` automatically catches any `schema.sql` drift (`[SCHEMA]`) and validates static SQL queries against the schema:
 
 ```bash
 slabs check --no-docs
@@ -7904,49 +7953,59 @@ description: Audit a Slabs application or pull request for common agent and Rust
 
 # Review a slab
 
-Inspect every added or modified file in `slabs/` and `jobs/` against this checklist. Report concrete `file:line` references for every defect found.
+Inspect every added or modified file in `slabs/` and `jobs/` against this checklist and `PRINCIPLES.md`. Report concrete `file:line` references for every defect found.
 
 ## Architecture and discovery
 
 - No `models/`, `controllers/`, `repositories/`, `services/`, or central `routes.rs` directories were added.
-- `src/lib.rs` was not edited to register routes or jobs, and `test_app()` is gated behind `#[cfg(test)]`.
-- Helper files inside `slabs/` or `jobs/` start with `_`.
-- Duplicate small read queries and DTOs freely across slabs, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
-- Every route path uses Axum 0.8 `{param}` and `{*wildcard}` syntax.
+- `src/lib.rs` was not edited to register routes, jobs, or recurring schedules (`pub fn schedule() -> ScheduleDef` in `jobs/*.rs` is auto-discovered), and `test_app()` is gated behind `#[cfg(test)]`.
+- Helper files inside `slabs/` or `jobs/` start with `_` (so `slabs-build` skips them) rather than breaking discovery.
+- **Duplication boundary:** duplicate small read queries and DTOs freely across slabs, but **never** duplicate security invariants or multi-step write state machines across sibling API and HTML slabs (handle content negotiation in one slab or extract feature-local `slabs/<feature>/_helpers.rs`).
+- Every route path uses Axum 0.8 `{param}` and `{*wildcard}` syntax, never `:param` or `*wildcard`.
 
 ## Database and transactions
 
 - Read-only `SELECT` queries use `ctx.db.reader()`.
-- Multi-step writes and domain writes paired with jobs or webhooks use `let mut tx = ctx.db.begin().await?;`.
-- All SQL uses parameterized binds (`.bind(...)`), with zero dynamic string interpolation.
+- Multi-step writes and domain writes paired with jobs or webhooks use `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE`), never `ctx.db.pool()` across multiple statements.
+- All SQL uses parameterized binds (`.bind(...)`) with 1:1 `?` placeholder counts and zero `format!(` or `+` concatenation inside `sqlx::query(`, `sqlx::query_as(`, or `sqlx::raw_sql(` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts).
 - FTS5 search queries sanitize user input through `slabs::db::fts5_query`.
-- Shared form updates use an opt-in Optimistic Offline Lock (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` on `rows_affected() == 0`) or `fingerprint` check when stale writes could overwrite data.
-- `schema.sql` matches the latest SQL in `migrations/`.
+- `ctx.mail.send(...)` is not called inside a `tx` block with the expectation of rollback; atomic mail delivery enqueues a job via `ctx.jobs.enqueue_in_tx(&mut tx, ...)`.
+- Static read queries avoid unindexed full-table scans (`slabs check --explain` or `--strict-explain`), and any intentional table scan carries `// slabs:allow-scan: <reason>` on the same or preceding line.
+- Domain-only `schema.sql` matches the latest SQL in `migrations/` (zero `[SCHEMA]` drift errors).
 
-## Security and HTML
+## Security, payloads, and HTML
 
-- Protected endpoints call `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle`, and verify resource ownership against `session.user_id`.
+- Protected endpoints call `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle`, and verify resource ownership or tenant scoping against `session.user_id`. Review every `possible-idor` warning from `[security]` and add `// slabs:allow-unscoped: <reason>` only for genuinely public or shared resources.
 - Auth, magic-link, and expensive endpoints call `ctx.rate_limit.check(...)`.
-- User-authored Markdown uses `html::render_markdown(&text)` rather than raw HTML.
-- No hardcoded secrets exist anywhere in source or config files.
-- `Cargo.toml` enforces `unsafe_code = "forbid"`.
+- Upload and webhook slabs set explicit `.max_body_bytes(...)` limits and stream large blobs via `ctx.storage.put_stream(...)` / `get_stream(...)` instead of buffering entire payloads in RAM.
+- State-changing HTML form endpoints rely on Slabs Fetch Metadata CSRF checks and do not disable origin protections.
+- User-authored Markdown is rendered with `html::render_markdown(&text)` rather than `PreEscaped(`. Any legitimate `PreEscaped(` outside `#[cfg(test)]` has a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
+- Blob download slabs set safe `Content-Disposition` headers for untrusted uploads and do not serve user HTML or SVG inline under the app origin.
+- No hardcoded secrets (`sk_live_`, `re_` API keys, PEM `-----BEGIN ` headers, or `dev-only-change-me-in-production`) exist anywhere in source or config files.
+- `Cargo.toml` enforces `unsafe_code = "forbid"`, and no `unsafe {`, `unsafe fn`, or `#![allow(unsafe_code)]` appears in the codebase.
+- Shared form edits that risk overwriting concurrent updates use an opt-in Optimistic Offline Lock (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` `409 Conflict` when `rows_affected() == 0`) or a `fingerprint` check. Skip optimistic locks on append-only rows, hot counters, and CRDT collaborative documents.
 
 ## Reliability, formatting, and tests
 
-- No `.unwrap()` or `.expect()` calls appear outside `#[cfg(test)]` in `slabs/` or `jobs/`.
-- Every new slab includes a co-located `#[cfg(test)] mod tests` block using `crate::test_app().await`.
-- Run `slabs manifest --diff HEAD` (or `--diff origin/main`) to inspect route, auth, table, and job diffs and catch `[SECURITY]` auth downgrades.
-- Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs --strict-explain`.
+- No `.unwrap()` or `.expect(` calls appear outside `#[cfg(test)]` in `slabs/` or `jobs/`.
+- Every new or changed slab includes a co-located `#[cfg(test)] mod tests` block with at least one `#[test]` or `#[tokio::test]` using `crate::test_app().await` (enforced by fail-on-zero-tests in `slabs check --changed` / `--slab`).
+- Run `slabs manifest --diff HEAD` (or `--diff origin/main`) to review added, removed, and changed routes, tables, and jobs and confirm zero `[SECURITY]` auth guard downgrades.
+- Run `slabs fmt --check` (instead of `cargo fmt --check` alone, which skips `slabs/` and `jobs/`).
+- Run `slabs doctor` and `slabs check --no-docs --strict-explain` (add `--verbose` to expand all collapsed `[security]` warnings; runs `[security]` including `possible-idor`, `[sql]` schema + `?`/`.bind(...)` count + `[SCHEMA]` drift, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
 "#;
 
 const SKILL_DEPLOY_APP: &str = r#"---
 name: deploy-app
-description: Production deployment, zero-downtime rollout, and fast rollback procedure for a Slabs application on Kamal 2, Fly.io, or a bare Linux VPS with Caddy and systemd.
+description: Production deployment, zero-downtime single-writer SQLite rollout, post-deploy verification, and fast rollback procedure for a Slabs application on Kamal 2, Fly.io, Railway, Render, or a bare Linux VPS with Caddy and systemd.
 ---
 
 # Deploy a Slabs application
 
+Follow this checklist before every production release and keep the rollback steps ready before running the deploy command. See `PRINCIPLES.md` for why Slabs ships as a single static binary backed by SQLite and boring infrastructure.
+
 ## 1. Pre-flight verification
+
+Run every local gate before building an image:
 
 ```bash
 slabs doctor
@@ -7954,21 +8013,107 @@ slabs check --no-docs
 slabs css
 ```
 
-Confirm `SLABS_ENV=production`, `SLABS_SECRET_KEY` (>= 32 random bytes), `SLABS_COOKIE_SECURE=true`, `SLABS_TRUST_PROXY=true`, and optional `SLABS_CORS_ORIGINS` are configured.
+Confirm all required production environment variables are set in your target secret store:
 
-## 2. Expand-and-contract migrations and backup
+- `SLABS_ENV=production` (enables fail-closed boot checks)
+- `SLABS_SECRET_KEY` (at least 32 random bytes, for example `openssl rand -hex 32`; Slabs refuses to boot in `staging` or `production` with a short or default key)
+- `SLABS_COOKIE_SECURE=true` (requires HTTPS for session and flash cookies)
+- `SLABS_TRUST_PROXY=true` (only when running behind a trusted reverse proxy such as `kamal-proxy`, Fly Proxy, Railway, Render, or Caddy)
+- `SLABS_METRICS_TOKEN` (protects `/_slabs/metrics` and `/_slabs/incidents` for post-deploy verification and incident triage)
+- `SLABS_CORS_ORIGINS` (comma-separated allowlist only if cross-origin browser requests are required; leave unset to disallow cross-origin CORS)
 
-Ensure new migrations keep the previous container image functional during a rollback, and back up SQLite (`sqlite3 /data/<app>.db "VACUUM INTO '/data/backup-pre-deploy.db'"` or verify `litestream snapshots`) before migrating.
+## 2. Check migrations for expand-and-contract safety
 
-## 3. Immutable SHA tags and deploy target
+Verify that any new SQL file in `migrations/` keeps the previous container image functional if you need to roll back immediately:
 
-Generate config once via `slabs deploy init --target kamal|fly|vps` and tag images with the git SHA, never `:latest`.
+- Add nullable columns, defaults, or new tables first.
+- Never drop or rename an actively read column in the same deploy that stops reading it; remove old schema elements in a later deploy.
 
-- Single-volume SQLite + Litestream runs one writer at a time (Kamal 2 `boot.limit: 1` + `proxy.buffering` on `/health/ready` + 20s `SIGTERM` drain, or Fly.io `strategy = "immediate"`). On `SIGTERM`, Slabs drains active requests and runs `PRAGMA wal_checkpoint(TRUNCATE)` before exit.
+## 3. Back up SQLite before migrating
 
-## 4. Verify and roll back fast if needed
+Take an explicit pre-deploy backup so point-in-time recovery does not depend on luck:
 
-Check `GET /health/ready` and `GET /_slabs/metrics`. Roll back immediately on failure with `kamal rollback <sha>`, `fly releases rollback`, or flipping `/opt/<app>/current` and restarting `systemd`.
+- **SQLite on volume:**
+  ```bash
+  sqlite3 /data/<app>.db "VACUUM INTO '/data/backup-pre-deploy.db'"
+  ```
+- **SQLite with Litestream:** confirm the replica is current before deploying:
+  ```bash
+  litestream snapshots /data/<app>.db
+  ```
+
+## 4. Generate target config and tag images with a git SHA
+
+If you have not generated deployment config yet, run one of:
+
+```bash
+slabs deploy init --target kamal
+slabs deploy init --target fly
+slabs deploy init --target vps
+```
+
+Always tag Docker images with the immutable git commit SHA (never `:latest`) and pass `SLABS_GIT_SHA` so metrics and incidents report the exact deployed revision:
+
+```bash
+SHA=$(git rev-parse --short HEAD)
+docker build --build-arg SLABS_GIT_SHA="${SHA}" -t "registry.example.com/<app>:${SHA}" .
+docker push "registry.example.com/<app>:${SHA}"
+```
+
+## 5. Single-writer SQLite rollout and container runtime
+
+Only one writer process may mount `/data/<app>.db` at a time. Never run two active containers against the same SQLite volume. On `SIGTERM`, Slabs drains active requests and runs `PRAGMA wal_checkpoint(TRUNCATE)` before exiting so the replacement container opens a clean WAL:
+
+- **Kamal 2:** keep `boot.limit: 1`, `proxy.buffering` enabled, and `drain_timeout: 20`. `kamal-proxy` holds incoming HTTP requests with zero dropped connections while the old container drains on `SIGTERM` and the replacement passes `GET /health/ready`.
+- **Fly.io:** keep `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"`, `kill_timeout = "20s"`, `/data` mount, and the `/health/ready` HTTP check.
+- **Railway / Render (single-replica PaaS):** attach one persistent volume mounted at `/data`. The scaffolded `docker-entrypoint.sh` honors `PORT` automatically (binding `0.0.0.0:$PORT` when `SLABS_BIND` is unset), fixes `/data` ownership once at boot, and immediately drops privileges to non-root user `10001:10001` via `setpriv --reuid=10001 --regid=10001 --clear-groups`.
+- **Bare VPS (Caddy + systemd):** place the new binary at `/opt/<app>/releases/<sha>/<app>`, flip `/opt/<app>/current` atomically with `ln -sfn`, and run `systemctl restart <app>`. `systemd` sends `SIGTERM` with `TimeoutStopSec=20s` and `ReadWritePaths=/data`, and Caddy checks `health_uri /health/ready`.
+
+## 6. Post-deploy verification
+
+Immediately after traffic shifts to the new revision, run all four checks against production:
+
+```bash
+curl -fsS https://<domain>/health/ready
+curl -fsS -H "Authorization: Bearer $SLABS_METRICS_TOKEN" https://<domain>/_slabs/metrics
+slabs incidents list --url https://<domain>
+slabs incidents perf --url https://<domain>
+```
+
+Confirm:
+
+- `/health/ready` returns `200 OK` and `/_slabs/metrics` reports healthy status on the new `SLABS_GIT_SHA`.
+- `slabs incidents list --url https://<domain>` reports **0 new `open` incidents** on the deployed `SLABS_GIT_SHA`.
+- `slabs incidents perf --url https://<domain>` shows expected latency percentiles with no new regressions.
+
+If any check fails, roll back immediately using Step 7 before investigating further.
+
+## 7. Fast rollback procedure
+
+If `/health/ready` fails, new `open` incidents appear, error rates spike, or latency regresses, roll back immediately to the previous SHA:
+
+- **Kamal 2:**
+  ```bash
+  kamal rollback <previous-sha>
+  ```
+- **Fly.io:**
+  ```bash
+  fly releases list
+  fly releases rollback <version>
+  ```
+- **Railway / Render:** redeploy the previous immutable release from the dashboard or CLI.
+- **Bare VPS (systemd):**
+  ```bash
+  ln -sfn /opt/<app>/releases/<previous-sha> /opt/<app>/current
+  systemctl restart <app>
+  ```
+
+If a bad write corrupted SQLite data, stop the service first, then restore from Litestream or the pre-deploy backup:
+
+```bash
+litestream restore -timestamp <RFC3339-before-deploy> -o /data/<app>.db /data/<app>.db
+# Or copy /data/backup-pre-deploy.db back into place before restarting.
+```
 "#;
 
 const SKILL_FIX_INCIDENT: &str = r"---
@@ -7978,44 +8123,83 @@ description: Closed-loop procedure for triaging, reproducing, and fixing product
 
 # Fix an incident
 
-Follow every step in order to turn a production error or slow route into a verified pull request with a co-located regression test.
+Follow every step in order to turn a production error or slow route into a verified pull request with a co-located regression test. Do not guess across the whole codebase; use the incident metadata to jump straight to the owning slab or job file. See `PRINCIPLES.md` for why each endpoint is a self-contained Transaction Script.
 
 ## 1. Pull active incidents and slowest routes
+
+Set `SLABS_URL` and `SLABS_METRICS_TOKEN` (or pass `--url` and `--token`), then pull both active incidents (`open` and `reopened`) and live per-route latency percentiles:
 
 ```bash
 slabs incidents list --json
 slabs incidents perf --json
 ```
 
-`slabs incidents list` defaults to `--status active` (`open` and `reopened`). Pass `--status open|reopened|resolved|all` when needed. Prioritize active runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`) by occurrence count, then inspect `slow_request`, `slow_job`, and the slowest `p95` routes.
+`slabs incidents list` defaults to `--status active` (returning `open` and `reopened` incidents). Pass `--status open|reopened|resolved|all` when inspecting specific states. Prioritize active runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`) by occurrence count, then inspect `slow_request`, `slow_job`, and the slowest `p95` routes in the performance report.
 
 ## 2. Inspect the single incident
+
+Fetch the full record for the target incident:
 
 ```bash
 slabs incidents show <id>
 ```
 
-Record `source_file` (for example `slabs/rooms/send_message.rs` or `jobs/send_email.rs`), `route_pattern`, `git_sha`, `fingerprint`, `context_json`, `detail`, `repro_hint`, and `repro_test`.
+Record these fields before opening any source file:
+
+- `source_file`: the exact slab or job file that owns the behavior (for example `slabs/rooms/send_message.rs` or `jobs/send_email.rs`).
+- `route_pattern`: the matched Axum route pattern, if applicable.
+- `git_sha`: the deployed commit where the incident occurred.
+- `fingerprint`: the deduplication key to reference in your commit message and pull request.
+- `context_json`, `detail`, `repro_hint`, and `repro_test`: request parameters, status, latency, backtrace excerpt, curl hint, and a ready-to-paste failing test skeleton.
 
 ## 3. Read only that single source file and `schema.sql`
 
-Read only `source_file` and `schema.sql`. Do not scan unrelated slabs or extract shared helper layers.
+Because each Slabs endpoint or background job is a self-contained Transaction Script, read only:
+
+1. The `source_file` reported by the incident.
+2. Domain-only `schema.sql` in the application directory.
+
+Avoid scanning unrelated slabs or introducing shared helper abstractions to fix a localized bug.
 
 ## 4. Diagnose the root cause
 
-- **Runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`):** check bounds checks, SQL constraints, invalid job JSON payloads, and unhandled upstream errors.
-- **Performance bottlenecks (`slow_request`, `slow_job`, high `p95`):** run `Db::explain_query_plan` in a test to spot SQLite `SCAN` full table scans, remove N+1 queries inside loops, switch unbounded queries to `CursorPage`, and move CPU-heavy work into `tokio::task::spawn_blocking`.
+Match the incident kind to its failure class:
+
+- **Runtime errors (`http_5xx`, `panic`, `job_dead`, `user_bug_report`):**
+  - Check slice indexing, integer conversions, and `Option`/`Result` handling for panic paths or missing `?` conversions to `SlabError`.
+  - Check SQLite constraint violations (`UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`) against `schema.sql`.
+  - For `job_dead` records, check invalid JSON payloads, payload deserialization, idempotency, and unhandled upstream or SMTP/HTTP errors.
+  - For `user_bug_report` records submitted via your app's bug-report slab, inspect the reporter metadata, sanitized `referer_path`, and scoped attachments in `context_json`.
+  - Correlate structured `tracing` logs by filtering on `slab_file` and `X-Request-Id`.
+- **Performance bottlenecks (`slow_request`, `slow_job`, high `p95` latency):**
+  - Run `slabs check --slab <feature>/<action> --explain` or `Db::explain_query_plan` inside a test to spot SQLite `SCAN` full table scans that need a covering or composite index.
+  - Check for N+1 queries executed inside loops and replace them with a single parameterized `JOIN` or `WHERE ... IN (...)` query.
+  - Check for unbounded `SELECT` queries and switch them to keyset pagination (`CursorPage`).
+  - Verify CPU-heavy work (password hashing, image decoding, archive generation) runs inside `tokio::task::spawn_blocking`.
 
 ## 5. Add a failing co-located test first
 
-Paste and complete the `repro_test` skeleton from `slabs incidents show <id>` inside `#[cfg(test)] mod tests` in `source_file` using `crate::test_app().await` so it reproduces the failure or asserts an indexed query plan (`USING INDEX`).
+Open the `#[cfg(test)] mod tests` block at the bottom of the same `source_file` and paste the `repro_test` skeleton from `slabs incidents show <id>` (using `crate::test_app().await`):
+
+- For runtime errors, reproduce the failing request, payload, or job input and assert the expected status code and state.
+- For performance bottlenecks, run `explain_query_plan` on the slow query and assert it uses an index (`USING INDEX`) rather than scanning the full table (`SCAN`).
+
+Run the targeted slab check and confirm it fails before editing production code:
+
+```bash
+slabs check --slab <feature>/<action> --explain
+```
 
 ## 6. Implement the fix, verify, open a PR, and resolve
 
-1. Patch `source_file` (and add an expand-and-contract migration plus `slabs db dump-schema` if adding an index).
-2. Run `slabs check`.
-3. Open a pull request citing the incident ID and fingerprint.
-4. Mark the incident resolved after deploy:
+1. Apply the minimal fix inside `source_file`. If the fix adds a database index, follow `add-migration`: generate a UTC-timestamped file with `slabs new migration <name>` and apply it with `slabs db migrate` (which automatically refreshes domain-only `schema.sql`, or run `slabs db dump-schema` offline).
+2. Run targeted verification first, then the full suite:
+   ```bash
+   slabs check --slab <feature>/<action> --explain
+   slabs check --no-docs --explain
+   ```
+3. Open a pull request that cites both the incident ID (`inc_...`) and `fingerprint` in the description.
+4. After deploying the fix to production, mark the incident resolved with the deployed commit SHA:
    ```bash
    slabs incidents resolve <id> --sha <git_sha>
    ```
@@ -8667,27 +8851,84 @@ ENV SLABS_ENV=development
         let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(ci.contains("permissions:\n  contents: read"));
 
+        let agents_md = fs::read_to_string(app_dir.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains(".agents/skills/"));
+        assert!(agents_md.contains(".claude/skills"));
+
+        #[cfg(unix)]
+        {
+            let claude_skills_link = fs::read_link(app_dir.join(".claude/skills")).unwrap();
+            assert_eq!(claude_skills_link, Path::new("../.agents/skills"));
+        }
+
+        let skill_names = [
+            "add-slab",
+            "add-migration",
+            "review-slab",
+            "deploy-app",
+            "fix-incident",
+        ];
+        for skill in skill_names {
+            let agents_path = app_dir.join(".agents/skills").join(skill).join("SKILL.md");
+            let claude_path = app_dir.join(".claude/skills").join(skill).join("SKILL.md");
+            assert!(
+                agents_path.exists(),
+                "expected canonical skill at {}",
+                agents_path.display()
+            );
+            assert!(
+                claude_path.exists(),
+                "expected Claude skill at {}",
+                claude_path.display()
+            );
+            assert_eq!(
+                fs::read_to_string(&agents_path).unwrap(),
+                fs::read_to_string(&claude_path).unwrap(),
+                "skill `{skill}` must match between .agents/skills and .claude/skills"
+            );
+        }
+
         let add_slab_skill =
-            fs::read_to_string(app_dir.join(".claude/skills/add-slab/SKILL.md")).unwrap();
+            fs::read_to_string(app_dir.join(".agents/skills/add-slab/SKILL.md")).unwrap();
         assert!(add_slab_skill.contains("slabs/<feature>/_helpers.rs"));
         assert!(add_slab_skill.contains("security invariants"));
-        assert!(app_dir
-            .join(".claude/skills/add-migration/SKILL.md")
-            .exists());
         let review_slab_skill =
-            fs::read_to_string(app_dir.join(".claude/skills/review-slab/SKILL.md")).unwrap();
+            fs::read_to_string(app_dir.join(".agents/skills/review-slab/SKILL.md")).unwrap();
         assert!(review_slab_skill.contains("slabs/<feature>/_helpers.rs"));
         assert!(review_slab_skill.contains("security invariants"));
-        assert!(app_dir.join(".claude/skills/deploy-app/SKILL.md").exists());
-        assert!(app_dir
-            .join(".claude/skills/fix-incident/SKILL.md")
-            .exists());
 
         let create_slab = fs::read_to_string(app_dir.join("slabs/pages/create_item.rs")).unwrap();
         assert!(create_slab.contains("let session = ctx.auth.require_session(&jar).await?;"));
         assert!(create_slab.contains("#[cfg(test)]"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundled_skills_match_repo_skill_files_byte_for_byte() {
+        let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        if !skills_dir.is_dir() {
+            // Packaged outside the workspace (for example `cargo publish --verify`).
+            return;
+        }
+        let bundled = [
+            ("add-slab", SKILL_ADD_SLAB),
+            ("add-migration", SKILL_ADD_MIGRATION),
+            ("review-slab", SKILL_REVIEW_SLAB),
+            ("deploy-app", SKILL_DEPLOY_APP),
+            ("fix-incident", SKILL_FIX_INCIDENT),
+        ];
+        for (name, constant) in bundled {
+            let path = skills_dir.join(name).join("SKILL.md");
+            let on_disk = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            assert_eq!(
+                constant,
+                on_disk,
+                "bundled SKILL constant for `{name}` drifted from {}",
+                path.display()
+            );
+        }
     }
 
     #[test]

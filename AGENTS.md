@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Slabs is an MIT-licensed Rust web framework built around self-contained Transaction Scripts, raw SQL, and compile-time file discovery. Read [`DOCTRINE.md`](DOCTRINE.md) for the architectural principles, and follow these rules when modifying core crates in `crates/` or building applications on Slabs.
+Slabs is an MIT-licensed Rust web framework built around self-contained Transaction Scripts, raw SQL, and compile-time file discovery. Read [`PRINCIPLES.md`](PRINCIPLES.md) for our engineering choices and rules, and follow these conventions when modifying core crates in `crates/` or building applications on Slabs.
 
 ## Core architecture rules
 
@@ -12,7 +12,7 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 ## Agent skills in this repository
 
-Five procedural skills live in `skills/` for multi-step Slabs workflows (and `slabs new app` bundles all five into `.claude/skills/`):
+Five procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery):
 
 - [`skills/add-slab/SKILL.md`](skills/add-slab/SKILL.md): end-to-end procedure for authoring and testing a new slab.
 - [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): expand-and-contract schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
@@ -22,7 +22,7 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (and `sl
 
 ## Database and transaction rules
 
-1. **Read `schema.sql` first.** `schema.sql` is the single-file domain ground truth for every application table, column, index, and trigger (FTS5 shadow tables and `slabs_*` system tables are stripped automatically). Refresh it after migrations with `slabs db dump-schema`.
+1. **Read `schema.sql` first.** `schema.sql` is the single-file domain ground truth for every application table, column, index, and trigger (FTS5 shadow tables and `slabs_*` system tables are stripped automatically). `slabs db migrate` updates `schema.sql` automatically in dev, `slabs db dump-schema` regenerates it deterministically in memory, and `slabs check` fails on `[SCHEMA]` drift.
 2. **Use parameterized SQL only.** Use `sqlx::query` / `sqlx::query_as`. `slabs check` validates every static `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, and `REPLACE` statement and chained `?`/`.bind(...)` count offline against `migrations/` or `schema.sql` (opt out only when strictly needed with `// slabs:allow-sql: <reason>`). Never interpolate untrusted input into SQL strings with `format!(` or `+`. Escape FTS5 search input with `slabs::db::fts5_query`.
 3. **Use the right SQLite WAL pool.** `AppCtx.db` is SQLite (`slabs_db::Db`) behind an explicit `DbAdapter` boundary (`SqliteAdapter`). File-backed SQLite databases open two pools:
    - `ctx.db.reader()` is a 16-connection `read_only(true)` pool for concurrent `SELECT` queries.

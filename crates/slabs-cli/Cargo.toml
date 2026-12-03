@@ -14,6 +14,7 @@ description = "CLI for Slabs: scaffold apps/slabs/jobs, run security & CI checks
 [[bin]]
 name = "slabs"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 clap.workspace = true
