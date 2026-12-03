@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/sogamoso/slabs/actions/workflows/ci.yml"><img src="https://github.com/sogamoso/slabs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://crates.io/crates/slabs-framework"><img src="https://img.shields.io/crates/v/slabs-framework.svg" alt="crates.io" /></a>
+  <a href="https://docs.rs/slabs-framework/latest/slabs/"><img src="https://docs.rs/slabs-framework/badge.svg" alt="docs.rs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/crates/l/slabs-framework.svg" alt="License: MIT" /></a>
 </p>
 
@@ -28,7 +29,7 @@ Slabs pairs Axum, SQLx, and SQLite WAL with built-in tools for common web applic
 
 ## Learning Slabs
 
-Visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/) or read the [documentation](https://sogamoso.github.io/slabs-docs/) to get started. Follow [build your first app](https://sogamoso.github.io/slabs-docs/getting-started/first-app.html) to create a working application in ten minutes.
+Visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/), read the [documentation](https://sogamoso.github.io/slabs-docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/) to get started. Follow [build your first app](https://sogamoso.github.io/slabs-docs/getting-started/first-app.html) to create a working application in ten minutes.
 
 Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework. Browse complete applications, including Campfire, Fizzy, and Writebook, in the [reference applications repository](https://github.com/sogamoso/slabs-reference-apps). Track version history and upgrade notes on [GitHub Releases](https://github.com/sogamoso/slabs/releases).
 
