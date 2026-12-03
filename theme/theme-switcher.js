@@ -419,6 +419,108 @@
     }
   }
 
+  function setupCollapsibleSidebar() {
+    var chapterList =
+      document.querySelector("#mdbook-sidebar ol.chapter") ||
+      document.querySelector(".sidebar ol.chapter");
+    if (!chapterList || chapterList.getAttribute("data-slabs-collapsible") === "true") {
+      return;
+    }
+
+    var children = Array.prototype.slice.call(chapterList.children);
+    var groups = [];
+    var currentGroup = null;
+
+    for (var i = 0; i < children.length; i++) {
+      var el = children[i];
+      if (el.classList.contains("part-title")) {
+        currentGroup = {
+          partLi: el,
+          title: (el.textContent || "").trim(),
+          items: [],
+        };
+        groups.push(currentGroup);
+      } else if (el.tagName === "LI") {
+        // mdBook emits an empty <li class="chapter-item"> before each <li class="part-title">.
+        var isEmpty = !el.querySelector("a") && !(el.textContent || "").trim();
+        if (isEmpty) {
+          el.remove();
+          continue;
+        }
+        if (currentGroup) {
+          currentGroup.items.push(el);
+        } else {
+          el.classList.add("slabs-top-link");
+        }
+      }
+    }
+
+    if (groups.length === 0) return;
+
+    var anyActiveGroup = false;
+    var sectionEntries = groups.map(function (group, idx) {
+      var hasActive = group.items.some(function (item) {
+        return !!item.querySelector("a.active");
+      });
+      if (hasActive) anyActiveGroup = true;
+      return { group: group, idx: idx, hasActive: hasActive };
+    });
+
+    function setSectionOpen(sectionLi, toggleBtn, listEl, isOpen) {
+      sectionLi.classList.toggle("is-open", isOpen);
+      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      listEl.hidden = !isOpen;
+    }
+
+    sectionEntries.forEach(function (entry) {
+      var group = entry.group;
+      var sectionLi = document.createElement("li");
+      sectionLi.className = "slabs-sidebar-section";
+
+      var listId = "slabs-sidebar-section-" + entry.idx;
+
+      var toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "slabs-section-toggle";
+      toggleBtn.setAttribute("aria-controls", listId);
+
+      var titleSpan = document.createElement("span");
+      titleSpan.className = "slabs-section-title";
+      titleSpan.textContent = group.title;
+
+      toggleBtn.appendChild(titleSpan);
+      toggleBtn.insertAdjacentHTML(
+        "beforeend",
+        '<svg class="slabs-section-chevron" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+          '<path d="M6.25 11L9.25 8L6.25 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>' +
+          "</svg>"
+      );
+
+      var listEl = document.createElement("ul");
+      listEl.id = listId;
+      listEl.className = "slabs-section-items";
+
+      group.items.forEach(function (item) {
+        listEl.appendChild(item);
+      });
+
+      var startOpen = entry.hasActive || (!anyActiveGroup && entry.idx === 0);
+      setSectionOpen(sectionLi, toggleBtn, listEl, startOpen);
+
+      toggleBtn.addEventListener("click", function () {
+        var isOpen = toggleBtn.getAttribute("aria-expanded") === "true";
+        setSectionOpen(sectionLi, toggleBtn, listEl, !isOpen);
+      });
+
+      sectionLi.appendChild(toggleBtn);
+      sectionLi.appendChild(listEl);
+
+      group.partLi.parentNode.replaceChild(sectionLi, group.partLi);
+    });
+
+    chapterList.setAttribute("data-slabs-collapsible", "true");
+  }
+
   function init() {
     // Remove mdBook's multi-theme picker, edit pencil button, and top-bar print icon (and their wrapper links) from the DOM.
     ["mdbook-theme-toggle", "mdbook-theme-list", "git-edit-button", "print-button"].forEach(
@@ -489,6 +591,7 @@
       updateGithubSourceLink(loc, DEFAULT_VERSIONS.latest);
     }
 
+    setupCollapsibleSidebar();
     renderPageNavAndFooter(loc);
 
     // Apply initial theme preference (defaults to system).

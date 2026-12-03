@@ -1,4 +1,4 @@
-# Slabs documentation
+# Introduction
 
 Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQLite queries, explicit transactions, and server-rendered HTML. This site documents Slabs `v0.9.0`, starting with Getting Started, Architectural Principles, The Basics, and Digging Deeper, followed by Database, Security, Tutorials, and Reference. For the project overview, visit the [Slabs homepage](https://sogamoso.github.io/slabs-website/).
 
