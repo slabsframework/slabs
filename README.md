@@ -2,8 +2,6 @@
   <img src="assets/slabs-logo.svg" alt="Slabs" height="52" />
 </p>
 
-# Slabs
-
 A batteries-included Rust web framework built for parallel AI agents and humans. Every HTTP endpoint is a self-contained Transaction Script with raw SQL, explicit transactions, and compile-time discovery, so multiple contributors can ship features in parallel with zero merge conflicts.
 
 - **Architecture and philosophy:** [`DOCTRINE.md`](DOCTRINE.md)
