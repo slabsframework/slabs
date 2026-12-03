@@ -1,10 +1,10 @@
-# System SQLite tables, built-in routes, middleware, and error codes
+# System tables, built-in routes, middleware, and error codes
 
-This reference documents the eleven framework-owned database tables, the routes mounted automatically by `build_router`, the Tower middleware stack order, and the HTTP responses produced by `SlabError`.
+This reference lists the eleven framework-owned database tables, the built-in routes mounted by `build_router`, the Tower middleware stack order, and the HTTP responses produced by `SlabError`.
 
 ## System database tables
 
-`Db::init_system_tables()`, `Db::migrate()`, and `Db::migrate_dir()` create these eleven tables idempotently (and `PgDb` creates PostgreSQL equivalents using `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN`). Applications define their own `users` table in `migrations/`.
+`Db::init_system_tables()`, `Db::migrate()`, and `Db::migrate_dir()` create these eleven tables idempotently. `PgDb` creates PostgreSQL equivalents using `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN`. Applications define their own `users` table in `migrations/`.
 
 | Table | Primary key and key columns | Indexes | Owned by |
 | --- | --- | --- | --- |
@@ -22,29 +22,38 @@ This reference documents the eleven framework-owned database tables, the routes 
 
 ## Built-in routes
 
-`slabs_http::build_router` mounts these endpoints on every Slabs application alongside your discovered slabs:
+`slabs_http::build_router` mounts these endpoints alongside your discovered slabs:
 
-| Method | Path | Behavior |
-| --- | --- | --- |
-| `GET` | `/_slabs/health` | Runs `SELECT 1` via `ctx.db.ping()` and returns `{"status": "ok", "app": "<app_name>"}`. |
-| `GET` | `/_slabs/manifest` | Returns the JSON `AppManifest` containing `app_name`, all registered `routes` (`RouteMeta`), and all registered `jobs` (`JobMeta`). |
-| `GET` | `/_slabs/openapi.json` | Returns the OpenAPI 3.1.0 JSON document produced by `AppManifest::to_openapi_3_1()`, including path parameters and any `input_schema` / `output_schema` attached to slabs. |
-| `GET` | `/_slabs/mail` | Returns up to 50 recent messages from `slabs_mail_outbox` as `{"emails": [...]}`. |
-| `GET` | `/_slabs/vendor/{*path}` | Serves embedded MIT assets (`basecoat.min.css`, `basecoat.min.js`, `htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`, `alpine.min.js`) with `Cache-Control: public, max-age=86400`. |
-| `GET` | `/assets/{hash}/{*path}` | Serves content-hashed static files from `ctx.assets` with `Cache-Control: public, max-age=31536000, immutable`. Returns HTTP 404 if the path or 12-character SHA-256 hash does not match. |
+| Method | Path | Availability | Behavior |
+| --- | --- | --- | --- |
+| `GET` | `/health` and `/_slabs/health` | Always | Runs `SELECT 1` via `ctx.db.ping()` and returns `{"status": "ok", "app": "<app_name>"}`. |
+| `GET` | `/health/live` | Always | Liveness probe returning `200 OK` JSON `{"status": "ok"}`. |
+| `GET` | `/health/ready` | Always | Readiness probe returning `503 Service Unavailable` when draining after `SIGTERM` or when `SELECT 1` fails, otherwise `200 OK`. |
+| `GET` | `/_slabs/metrics` | Always (token-gated in staging/prod) | Returns Prometheus text (or JSON when `Accept: application/json`) covering HTTP counts, average latency, job queue stats, and active realtime topics. In `staging` and `production`, returns `404` unless `SLABS_METRICS_TOKEN` is set, and requires `Authorization: Bearer <token>` verified in constant time. |
+| `GET` | `/_slabs/manifest` | `development` and `test` only | Returns the JSON `AppManifest` containing `app_name`, registered `routes` (`RouteMeta`), and registered `jobs` (`JobMeta`). |
+| `GET` | `/_slabs/openapi.json` | `development` and `test` only | Returns the OpenAPI 3.1.0 JSON document produced by `AppManifest::to_openapi_3_1()`. |
+| `GET` | `/_slabs/mail` | `development` and `test` only | Returns up to 50 recent messages from `slabs_mail_outbox` as `{"emails": [...]}`. |
+| `GET` | `/_slabs/vendor/{*path}` | Always | Serves embedded MIT assets (`basecoat.min.css`, `basecoat.min.js`, `htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`, `alpine.min.js`, `sw-register.js`) with `ETag` and `Cache-Control: public, max-age=86400`. |
+| `GET` | `/assets/{hash}/{*path}` | Always | Serves content-hashed static files from `ctx.assets` with `Cache-Control: public, max-age=31536000, immutable` and a sandbox CSP on SVG, HTML, and XHTML assets. Returns HTTP 404 when the path or 12-character SHA-256 hash does not match. |
 
 ## Middleware stack order
 
-`build_router` wraps every route in the following Tower layers, ordered from outermost (first to run on incoming requests) to innermost:
+`build_router` wraps every route in these Tower layers from outermost (first to run on incoming requests) to innermost:
 
-1. `SetRequestIdLayer`: generates a time-sortable ULID `X-Request-Id` (`req_<ulid>`) when absent.
-2. `TraceLayer::new_for_http()`: emits HTTP request and response tracing spans.
-3. `PropagateRequestIdLayer`: copies `X-Request-Id` onto the HTTP response.
-4. `CorsLayer::permissive()`: sets permissive CORS headers.
-5. `SetResponseHeaderLayer`: sets `X-Frame-Options: SAMEORIGIN` if not already present.
-6. `SetResponseHeaderLayer`: sets `X-Content-Type-Options: nosniff` if not already present.
-7. `RequestBodyLimitLayer`: enforces a 25 MiB request body cap (`25 * 1024 * 1024` bytes).
-8. `CompressionLayer`: compresses responses with gzip and brotli (`br`).
+1. `sanitize_request_id_middleware` strips malformed incoming `X-Request-Id` headers longer than 64 bytes or containing characters outside `[A-Za-z0-9_-]`.
+2. `SetRequestIdLayer` generates a time-sortable ULID `X-Request-Id` (`req_<ulid>`) when absent.
+3. `TraceLayer::new_for_http()` emits HTTP request and response tracing spans.
+4. `PropagateRequestIdLayer` copies `X-Request-Id` onto the HTTP response.
+5. `metrics_middleware` records total request count, 5xx count, and latency milliseconds for `/_slabs/metrics`.
+6. Optional `CorsLayer` mounts only when `SLABS_CORS_ORIGINS` is non-empty. It restricts cross-origin access to that allowlist with `allow_credentials(true)`.
+7. Optional `Strict-Transport-Security: max-age=31536000; includeSubDomains` mounts when `cookie_secure` is `true`.
+8. `Permissions-Policy: camera=(), microphone=(), geolocation=()` is set if absent.
+9. `Referrer-Policy: strict-origin-when-cross-origin` is set if absent.
+10. `X-Frame-Options: SAMEORIGIN` is set if absent.
+11. `X-Content-Type-Options: nosniff` is set if absent.
+12. `csrf_middleware` enforces Fetch Metadata (`Sec-Fetch-Site: cross-site`) and `Origin` checks on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `SLABS_CSRF_ENFORCE=true`. Requests with `Authorization: Bearer` headers and `/webhooks*` or `/api/webhooks*` routes bypass this check.
+13. `RequestBodyLimitLayer` enforces `SLABS_MAX_BODY_BYTES` (default 4 MiB).
+14. `CompressionLayer` compresses responses with gzip and brotli (`br`).
 
 ## `SlabError` HTTP mapping
 
@@ -66,4 +75,4 @@ Every slab returns `SlabResult<T>` (`Result<T, SlabError>`). `SlabError::into_re
 
 ## Built-in background job
 
-`JobRegistry::new` registers `"slabs.deliver_webhook"` on the `"webhooks"` queue automatically unless your app defines a job with the same name. When `SLABS_WEBHOOKS_LIVE` is true, it calls `ctx.webhooks.deliver_http(delivery_id, ctx.config.webhooks_allow_local)`. Otherwise it records HTTP 200 in `slabs_webhook_deliveries` without outbound network I/O.
+`JobRegistry::new` registers `"slabs.deliver_webhook"` on the `"webhooks"` queue automatically unless your app defines a job with the same name. When `SLABS_WEBHOOKS_LIVE` is `true`, it calls `ctx.webhooks.deliver_http(delivery_id, ctx.config.webhooks_allow_local)`. Otherwise it records HTTP 200 in `slabs_webhook_deliveries` without outbound network I/O.

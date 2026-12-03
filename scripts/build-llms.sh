@@ -14,7 +14,7 @@ LLMS_FULL="$BOOK_DIR/llms-full.txt"
 cat <<EOF > "$LLMS_TXT"
 # Slabs Documentation
 
-> MIT-licensed, batteries-included Rust web framework built for parallel AI agents and humans.
+> MIT-licensed, batteries-included Rust web framework (v0.3.0) built for parallel AI agents and humans.
 
 - Site: $BASE_URL/
 - Full concatenated handbook: $BASE_URL/llms-full.txt
@@ -49,6 +49,7 @@ emit_section "How-to guides" \
     "how-to/authentication-and-rate-limits.md" \
     "how-to/compile-time-sql-and-postgres.md" \
     "how-to/agent-skills.md" \
+    "how-to/incidents-and-performance.md" \
     "how-to/formatting-linting-ci.md" \
     "how-to/pwa-and-production-deploy.md"
 
@@ -58,6 +59,7 @@ emit_section "Reference" \
     "reference/system-tables-and-routes.md"
 
 emit_section "Explanation" \
+    "explanation/doctrine.md" \
     "explanation/transaction-scripts-for-agents.md" \
     "explanation/sqlite-wal-split-pools.md" \
     "explanation/html-over-the-wire.md" \

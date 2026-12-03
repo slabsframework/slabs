@@ -1,10 +1,10 @@
 # Write an atomic transaction with a background job
 
-Use this guide when an HTTP endpoint must update one or more domain tables and also schedule asynchronous work (sending email, computing aggregates, or calling external APIs) so that either both commit or both roll back.
+Use this guide when an HTTP endpoint must update one or more domain tables and schedule background work (email, webhooks, or audit logs) so both commit together or both roll back together.
 
 ## Open a `BEGIN IMMEDIATE` transaction
 
-Call `ctx.db.begin().await?` at the start of the write section. In Slabs, `begin()` opens a `BEGIN IMMEDIATE` transaction on the dedicated single-connection SQLite writer pool. Pass `&mut *tx` to `sqlx::query` and `&mut tx` to `ctx.jobs.enqueue_in_tx`.
+Call `ctx.db.begin().await?` at the start of the write section. `begin()` opens a `BEGIN IMMEDIATE` transaction on the single-connection SQLite writer pool. Pass `&mut *tx` to `sqlx::query` and `&mut tx` to `ctx.jobs.enqueue_in_tx`.
 
 ```rust
 // slabs/orders/place_order.rs
@@ -77,7 +77,7 @@ If any query fails before `tx.commit().await?`, SQLite rolls back both the `orde
 
 ## Customize queue name, retries, or delay
 
-Use `enqueue_with_options_in_tx` when a job needs a non-default queue, a custom `max_attempts`, or a delay in seconds:
+Use `enqueue_with_options_in_tx` when a job needs a named queue, a custom `max_attempts`, or a delay in seconds:
 
 ```rust
 ctx.jobs
@@ -92,11 +92,11 @@ ctx.jobs
     .await?;
 ```
 
-Failed jobs retry with exponential backoff (`2^attempts` seconds, capped at 1024 seconds). Once `attempts >= max_attempts`, the worker sets the job `status` to `"dead"`.
+Failed jobs retry with exponential backoff (`2^attempts` seconds, capped at 1024 seconds). Once `attempts >= max_attempts`, the worker marks the job `status` as `"dead"`.
 
-## Dispatch webhooks in the same transaction
+## Dispatch outbound webhooks in the same transaction
 
-If your app notifies external webhook subscribers, call `ctx.webhooks.dispatch_in_tx` before committing:
+Call `ctx.webhooks.dispatch_in_tx` before committing when an action notifies external webhook subscribers:
 
 ```rust
 ctx.webhooks
@@ -109,11 +109,11 @@ ctx.webhooks
     .await?;
 ```
 
-`dispatch_in_tx` inserts signed rows into `slabs_webhook_deliveries` and enqueues `"slabs.deliver_webhook"` jobs on the `"webhooks"` queue inside the same transaction.
+`dispatch_in_tx` inserts HMAC-SHA256 signed rows into `slabs_webhook_deliveries` and enqueues `"slabs.deliver_webhook"` jobs on the `"webhooks"` queue inside the same transaction. During live HTTP delivery (`SLABS_WEBHOOKS_LIVE=true`), `slabs-webhooks` uses a custom SSRF-safe DNS resolver that blocks loopback, private, link-local, metadata, and IPv4-mapped IPv6 addresses at connect time, disables HTTP redirects, enforces a 10-second timeout, and caps response reads at 2 KiB.
 
 ## Write the matching background job
 
-Create `jobs/send_order_receipt.rs`. `slabs-build` discovers every `.rs` file in `jobs/` automatically and registers it with `JobRegistry`.
+Create `jobs/send_order_receipt.rs`. `slabs-build` discovers every `.rs` file in `jobs/` at compile time and registers it with `JobRegistry`.
 
 ```rust
 // jobs/send_order_receipt.rs
@@ -156,7 +156,7 @@ async fn run(ctx: AppCtx, payload: Value) -> SlabResult<()> {
 }
 ```
 
-Never call `ctx.mail.send(...)` directly inside a database transaction. `Mailer::send` performs network I/O when Resend or SMTP is configured and writes to `slabs_mail_outbox` outside your transaction. Always enqueue a job inside `tx` and send email from the job handler.
+Never call `ctx.mail.send(...)` inside an open database transaction. `Mailer::send` performs network I/O when Resend or SMTP is configured and writes to `slabs_mail_outbox` outside your transaction. Always enqueue a job inside `tx` and send email from the job handler.
 
 ## Attach a recurring schedule
 
@@ -175,7 +175,7 @@ let app = app.with_schedules(vec![
 
 ## Drain jobs synchronously in tests
 
-In your co-located `#[tokio::test]`, call `app.drain_jobs().await` to execute every ready queued job immediately, or `app.run_job_now("job_name", payload).await` to invoke one handler directly:
+In your co-located `#[tokio::test]`, call `app.drain_jobs().await` to execute every ready queued job right away, or call `app.run_job_now("job_name", payload).await` to invoke one handler directly:
 
 ```rust
 let processed = app.drain_jobs().await;
@@ -188,7 +188,7 @@ assert!(emails[0].subject.contains("confirmed"));
 
 ## Validate multiple input fields at once
 
-When an endpoint accepts several fields, accumulate all errors in one pass with `Validate::new()` instead of failing on the first invalid field. Calling `.finish()?` returns `Ok(())` when empty or `Err(SlabError::ValidationErrors(...))` (HTTP `422 Unprocessable Entity`):
+When an endpoint accepts several fields, collect all errors in one pass with `Validate::new()`. Calling `.finish()?` returns `Ok(())` when every check passes or `Err(SlabError::ValidationErrors(...))` (HTTP `422 Unprocessable Entity`):
 
 ```rust
 let mut v = Validate::new();
@@ -200,7 +200,7 @@ v.required("sku", &input.sku)
 v.finish()?;
 ```
 
-Available methods on `Validate` include `required`, `min_len`, `max_len`, `email`, `url`, `one_of`, `check`, `push`, `is_empty`, `errors`, and `finish`. When validation fails, Slabs responds with HTTP 422 and deterministic key ordering:
+`Validate` supports `required`, `min_len`, `max_len`, `email`, `url`, `one_of`, `check`, `push`, `is_empty`, `errors`, and `finish`. When validation fails, Slabs responds with HTTP 422 and sorted field keys:
 
 ```json
 {
@@ -214,7 +214,7 @@ Available methods on `Validate` include `required`, `min_len`, `max_len`, `email
 
 ## Paginate lists with keyset cursors
 
-Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `Query(page): Query<Pagination>` (`limit: Option<u32>`, `cursor: Option<String>`), fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the vector to `CursorPage::from_rows`:
+Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `Query(page): Query<Pagination>`, fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the `Vec` to `CursorPage::from_rows`:
 
 ```rust
 use axum::{extract::{Query, State}, Json};
@@ -262,11 +262,11 @@ async fn handle(
 }
 ```
 
-`CursorPage::from_rows` truncates `rows` to `limit`, sets `has_more` to `true` when the extra row was present, and sets `next_cursor` from the last retained row (or `None` on the final page).
+`CursorPage::from_rows` truncates `rows` to `limit`, sets `has_more` to `true` when the extra row existed, and sets `next_cursor` from the last retained row (or `None` on the final page).
 
 ## Record transactional audit logs
 
-Call `ctx.audit.record_in_tx` inside your open transaction to record an immutable audit entry in `slabs_audit_log` atomically with your domain write. If the transaction rolls back, the audit row rolls back too.
+Call `ctx.audit.record_in_tx` inside an open transaction to write an immutable entry into `slabs_audit_log` atomically with your domain update. If the transaction rolls back, the audit row rolls back too.
 
 ```rust
 let mut tx = ctx.db.begin().await?;
@@ -291,11 +291,11 @@ ctx.audit
 tx.commit().await?;
 ```
 
-`record_in_tx` returns the generated `aud_<ulid>` ID. Read history on the concurrent read pool with `ctx.audit.list_for_target("room", &room_id, 50).await?` or across all resources with `ctx.audit.list_recent(50).await?`. Both return `Vec<AuditEntry>`.
+`record_in_tx` returns the generated `aud_<ulid>` ID. Read audit history on the read pool with `ctx.audit.list_for_target("room", &room_id, 50).await?` or `ctx.audit.list_recent(50).await?`. Both return `Vec<AuditEntry>`.
 
-## Verify inbound webhooks and prevent replays
+## Verify inbound webhooks and block replays
 
-When your app receives webhooks from external providers (such as Stripe, GitHub, or another Slabs app), verify the raw request bytes before parsing JSON, enforce a timestamp window, and claim an idempotency key inside the same database transaction as your domain mutation:
+When your app receives webhooks from external providers (such as Stripe, GitHub, or another Slabs app), verify the raw request bytes before parsing JSON, check the timestamp window, and claim an idempotency key inside the same database transaction as your domain update:
 
 ```rust
 use axum::{
@@ -345,7 +345,6 @@ async fn handle(
         .await?;
 
     if !claimed {
-        // Duplicate delivery; return 200 OK without repeating side effects.
         tx.commit().await?;
         return Ok(StatusCode::OK);
     }
@@ -356,4 +355,4 @@ async fn handle(
 }
 ```
 
-Pass `""` as the `prefix` argument to `verify_incoming_hmac_sha256` when a provider sends a raw hex digest without `"sha256="`. `claim_idempotency_in_tx` executes `INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, created_at)` on `tx`, returning `Ok(true)` on the first claim and `Ok(false)` on replays. If `tx` rolls back before commit, the key is released so the provider can retry cleanly.
+Pass `""` as the `prefix` argument to `verify_incoming_hmac_sha256` when a provider sends a raw hex digest without `"sha256="`. `claim_idempotency_in_tx` runs `INSERT OR IGNORE INTO slabs_idempotency_keys` on `tx`. It returns `Ok(true)` on the first claim and `Ok(false)` on replays. If `tx` rolls back before commit, the key is released so the provider can retry cleanly.

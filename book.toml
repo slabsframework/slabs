@@ -1,6 +1,6 @@
 [book]
 title = "Slabs Documentation"
-description = "Diataxis documentation for the Slabs Rust web framework"
+description = "Documentation for Slabs, a batteries-included Rust web framework built for parallel AI agents and humans."
 authors = ["Sebastian Sogamoso"]
 language = "en"
 src = "docs"

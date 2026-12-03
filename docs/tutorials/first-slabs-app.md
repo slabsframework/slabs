@@ -1,33 +1,38 @@
 # Build your first Slabs app in 10 minutes
 
-In this tutorial, you create a working note-taking application with Slabs. You set up a project, add a SQLite migration, write two self-contained HTTP endpoints, add co-located tests, and run the server in your browser.
+You are going to build a working note-taking app from scratch. By the end of this tutorial, you will have a SQLite migration, two self-contained HTTP endpoints with co-located tests, and a running local server with live HTMX form updates.
 
 ## Prerequisites
 
-Install [mise](https://mise.jdx.dev/) so you have the pinned versions of `rust`, standalone `tailwindcss` v4, and `cargo-nextest`. If you are working inside the Slabs workspace, install the toolchain once:
+Install [mise](https://mise.jdx.dev/) so you have pinned versions of `rust`, standalone `tailwindcss` v4, and `cargo-nextest`. Install the `slabs` CLI from crates.io (or run it directly inside the Slabs workspace):
 
 ```bash
-mise install
+cargo install slabs-cli
 ```
 
 ## Create a new application
 
-Generate a standalone project with the `slabs` CLI:
+Generate a standalone project and run `slabs doctor` to verify your toolchain and defaults:
 
 ```bash
-mise exec -- cargo run -p slabs-cli -- new app quicknotes
+slabs new app quicknotes
 cd quicknotes
+slabs doctor
 ```
 
-Inspect the generated layout:
+Look at the files `slabs new app` created:
 
-- `Cargo.toml`: declares `slabs-framework` (imported in Rust as `slabs`), `slabs-build`, `axum`, `maud`, `sqlx`, and gentle Clippy lints (`unsafe_code = "forbid"`, `dbg_macro`, `todo`, `unimplemented`, `await_holding_lock`, `await_holding_refcell_ref`).
-- `build.rs`: calls `slabs_build::discover();` so Cargo discovers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time.
-- `src/lib.rs`: invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, and exports `boot` and `test_app`.
-- `src/main.rs`: calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and starts the HTTP server.
-- `assets/input.css`: imports Tailwind CSS v4 and scans `../slabs` for utility classes.
+| File | Role |
+| --- | --- |
+| `Cargo.toml` | Declares `slabs-framework = "0.3"` (imported in Rust as `slabs`), `slabs-build = "0.3"`, `axum`, `maud`, `sqlx`, and safety lints including `unsafe_code = "forbid"`. |
+| `build.rs` | Calls `slabs_build::discover();` so Cargo registers every `.rs` file in `slabs/<feature>/` and `jobs/` at compile time. |
+| `src/lib.rs` | Invokes `slabs::discover_slabs!();`, defines `MIGRATOR`, and exports `boot` plus a `#[cfg(test)]` `test_app` helper. |
+| `src/main.rs` | Calls `slabs::init_tracing()`, loads `AppConfig::from_env("quicknotes")`, boots the app, and binds the HTTP server. |
+| `assets/input.css` | Imports Tailwind CSS v4 and scans `../slabs` for utility classes. |
+| `Dockerfile` and `litestream.yml` | Multi-stage `cargo-chef` container build with pinned Litestream `v0.3.13` replication and `docker-entrypoint.sh`. |
+| `.claude/skills/` | Four bundled agent skills for authoring slabs, migrations, reviews, and deploys. |
 
-Notice there is no `routes.rs`, `models/`, or `controllers/` directory.
+There is no `routes.rs`, `models/`, or `controllers/` folder anywhere in the tree.
 
 ## Add a SQL migration
 
@@ -44,18 +49,18 @@ CREATE INDEX IF NOT EXISTS idx_notes_created_at
     ON notes (created_at DESC);
 ```
 
-Apply the migration to a local SQLite database and capture the full schema snapshot in `schema.sql`:
+Apply the migration to a local SQLite database and write the full schema snapshot to `schema.sql`:
 
 ```bash
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db migrate
 DATABASE_URL="sqlite://quicknotes.db?mode=rwc" slabs db dump-schema
 ```
 
-Open `schema.sql`. It lists both your `notes` table and the eleven system tables created by Slabs (`slabs_sessions`, `slabs_jobs`, `slabs_audit_log`, and others). Always read `schema.sql` before writing new SQL queries.
+Open `schema.sql`. It contains your `notes` table and the eleven system tables owned by Slabs (`slabs_sessions`, `slabs_jobs`, `slabs_audit_log`, and eight others). Read `schema.sql` before writing any new SQL query.
 
 ## Write a slab to list notes
 
-Create `slabs/notes/list_notes.rs`. Do not edit `src/lib.rs` or any router file; `slabs-build` registers this file automatically on the next build.
+Create `slabs/notes/list_notes.rs`. Do not edit `src/lib.rs` or any router file. `slabs-build` discovers and registers this file on the next build.
 
 ```rust
 use axum::extract::State;
@@ -135,15 +140,15 @@ mod tests {
 }
 ```
 
-Look closely at three details in this file:
+Three mechanisms are at work in this file:
 
-1. `ctx.db.reader()` runs the `SELECT` on the 16-connection read-only SQLite WAL pool.
+1. `ctx.db.reader()` executes the `SELECT` on the 16-connection read-only SQLite WAL pool.
 2. `html::document(...)` loads Basecoat UI, HTMX 2, SSE, Idiomorph, Alpine.js 3, and your compiled Tailwind stylesheet from `/_slabs/vendor/` and `/assets/{hash}/...`.
-3. `#[cfg(test)] mod tests` boots an isolated in-memory SQLite database via `crate::test_app().await`.
+3. `#[cfg(test)] mod tests` boots an isolated in-memory SQLite database through `crate::test_app().await`.
 
 ## Write a slab to create a note
 
-Create `slabs/notes/create_note.rs`. It validates form input, generates a prefixed ULID with `id::new("nte")`, inserts the row inside an explicit `BEGIN IMMEDIATE` transaction, and returns an HTML fragment for HTMX to prepend to `#notes-list`.
+Create `slabs/notes/create_note.rs`. It validates form input, generates a prefixed ULID with `id::new("nte")`, inserts the row inside a `BEGIN IMMEDIATE` transaction, and returns an HTML fragment that HTMX prepends to `#notes-list`.
 
 ```rust
 use axum::{extract::State, http::StatusCode, Form};
@@ -214,13 +219,13 @@ mod tests {
 }
 ```
 
-## Format, test, and run the server
+## Format, check, and run the server
 
-Format both `src/` and the auto-discovered `slabs/` directory, then run the test suite:
+Format both `src/` and the auto-discovered `slabs/` directory, then run the full 6-step `slabs check` gate (formatting, static `[security]` scan, Clippy, Rustdoc, doctests, and parallel tests):
 
 ```bash
 slabs fmt
-mise exec -- cargo nextest run
+slabs check --no-docs
 ```
 
 Compile Tailwind CSS and start the live development server:
@@ -229,12 +234,12 @@ Compile Tailwind CSS and start the live development server:
 slabs dev
 ```
 
-Visit `http://127.0.0.1:3000`. Submit a note, see HTMX prepend it without a full page reload, and inspect `http://127.0.0.1:3000/_slabs/manifest` to view the JSON route manifest for your app.
+Open `http://127.0.0.1:3000`. Submit a note and watch HTMX prepend it without a full page reload. In development mode (`SLABS_ENV=development`), visit `http://127.0.0.1:3000/_slabs/manifest` to inspect the JSON route manifest and `http://127.0.0.1:3000/health/ready` to check database readiness.
 
-## What you learned
+## What you built
 
-- `slabs-build` discovers every `.rs` file in `slabs/<feature>/` automatically without a central route registry.
-- `ctx.db.reader()` handles concurrent reads, while `ctx.db.begin().await?` opens a `BEGIN IMMEDIATE` write transaction.
-- Every slab carries its own input validation, SQL, HTML template, and isolated `#[tokio::test]` tests.
+- `slabs-build` discovered every `.rs` file in `slabs/<feature>/` at compile time without a central router file.
+- `ctx.db.reader()` ran reads concurrently, and `ctx.db.begin().await?` opened a `BEGIN IMMEDIATE` write transaction.
+- Each slab carried its own input validation, SQL, HTML template, and isolated `#[tokio::test]` tests.
 
-Next, follow [Add live updates with SSE, HTMX, and Idiomorph](/docs/tutorials/realtime-htmx-sse) to push real-time DOM updates to connected browsers.
+Next, follow [Add live updates with SSE, HTMX, and Idiomorph](realtime-htmx-sse.md) to push live DOM updates and online presence to every connected browser.

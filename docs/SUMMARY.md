@@ -13,6 +13,7 @@
 - [Authenticate with sessions, magic links, and Bearer tokens](how-to/authentication-and-rate-limits.md)
 - [Verify raw SQL at compile time and connect PostgreSQL](how-to/compile-time-sql-and-postgres.md)
 - [Use Slabs agent skills in your workflow](how-to/agent-skills.md)
+- [Track incidents, bug reports, and performance](how-to/incidents-and-performance.md)
 - [Format, lint, and test Slabs apps in CI](how-to/formatting-linting-ci.md)
 - [Ship a Progressive Web App and deploy to production](how-to/pwa-and-production-deploy.md)
 
@@ -24,6 +25,7 @@
 
 # Explanation
 
+- [The Slabs doctrine](explanation/doctrine.md)
 - [Why Transaction Scripts work for parallel AI agents](explanation/transaction-scripts-for-agents.md)
 - [SQLite WAL split pools and BEGIN IMMEDIATE](explanation/sqlite-wal-split-pools.md)
 - [HTML over the wire with Maud, Tailwind v4, Basecoat, HTMX, and Alpine](explanation/html-over-the-wire.md)

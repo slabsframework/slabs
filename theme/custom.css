@@ -4,7 +4,10 @@
 }
 
 /* ==========================================================================
-   Tokyo Night (Dark) & Tokyo Day (Light) — folke/tokyonight.nvim
+   Rust Foundation Brand Guide Theme (Light & Dark)
+   Core:      Rust Dark Blue #1E2650, Rust Orange #D34516
+   Secondary: Rust Blue #28607F, Rust Silver #67737A
+   Specialty: Rust Green #61784D
    Explicit px typography everywhere (mdBook sets html { font-size: 62.5% })
    ========================================================================== */
 :root {
@@ -23,120 +26,118 @@
 }
 
 /* ==========================================================================
-   Dark Theme — Tokyo Night (folke/tokyonight.nvim night palette)
+   Dark Theme (deep Rust Dark Blue #121730 + Rust Orange #D34516 / #E86436)
    ========================================================================== */
 .coal,
 .navy,
 .ayu {
-  --bg: #1a1b26;
-  --fg: #c0caf5;
-  --sidebar-bg: #16161e;
-  --sidebar-fg: #a9b1d6;
-  --sidebar-non-existant: #565f89;
-  --sidebar-active: #7aa2f7;
-  --sidebar-spacer: #292e42;
-  --scrollbar: #3b4261;
-  --icons: #737aa2;
-  --icons-hover: #c0caf5;
-  --links: #7aa2f7;
-  --inline-code-color: #c0caf5;
-  --theme-popup-bg: #16161e;
-  --theme-popup-border: #292e42;
-  --theme-hover: #292e42;
-  --quote-bg: #16161e;
-  --quote-border: #7aa2f7;
-  --table-border-color: #292e42;
-  --table-header-bg: #16161e;
-  --table-alternate-bg: #1f2335;
-  --searchbar-border-color: #292e42;
-  --searchbar-bg: #16161e;
-  --searchbar-fg: #c0caf5;
+  --bg: #121730;
+  --fg: #E9ECF5;
+  --sidebar-bg: #0D1126;
+  --sidebar-fg: #B8C0D9;
+  --sidebar-non-existant: #67737A;
+  --sidebar-active: #E86436;
+  --sidebar-spacer: #26305E;
+  --scrollbar: #2E3A6E;
+  --icons: #98A4AE;
+  --icons-hover: #FFFFFF;
+  --links: #EB6E42;
+  --inline-code-color: #E9ECF5;
+  --theme-popup-bg: #0D1126;
+  --theme-popup-border: #26305E;
+  --theme-hover: #212B57;
+  --quote-bg: #182042;
+  --quote-border: #D34516;
+  --table-border-color: #26305E;
+  --table-header-bg: #0D1126;
+  --table-alternate-bg: #151C3B;
+  --searchbar-border-color: #26305E;
+  --searchbar-bg: #0D1126;
+  --searchbar-fg: #E9ECF5;
   --searchbar-shadow-color: rgba(0, 0, 0, 0.55);
-  --searchresults-header-fg: #a9b1d6;
-  --searchresults-border-color: #292e42;
-  --searchresults-li-bg: #24283b;
-  --search-mark-bg: rgba(122, 162, 247, 0.28);
+  --searchresults-header-fg: #B8C0D9;
+  --searchresults-border-color: #26305E;
+  --searchresults-li-bg: #182042;
+  --search-mark-bg: rgba(211, 69, 22, 0.30);
 
-  --slabs-card-bg: #1f2335;
-  --slabs-card-hover: #292e42;
-  --slabs-border: #292e42;
-  --slabs-muted: #9aa5ce;
-  --slabs-heading: #dce3ff;
-  --slabs-accent: #7aa2f7;
-  --slabs-accent-fg: #15161e;
-  --slabs-accent-soft: rgba(122, 162, 247, 0.14);
-  --slabs-orange: #ff9e64;
-  --slabs-orange-soft: rgba(255, 158, 100, 0.14);
-  --slabs-code-bg: #16161e;
+  --slabs-heading: #FFFFFF;
+  --slabs-muted: #98A4AE;
+  --slabs-border: #26305E;
+  --slabs-card-bg: #182042;
+  --slabs-card-hover: #212B57;
+  --slabs-accent: #D34516;
+  --slabs-accent-fg: #FFFFFF;
+  --slabs-accent-soft: rgba(211, 69, 22, 0.18);
+  --slabs-blue: #4E93B8;
+  --slabs-blue-soft: rgba(78, 147, 184, 0.16);
+  --slabs-code-bg: #0E1329;
 
-  /* Tokyo Night syntax tokens */
-  --hl-comment: #565f89;
-  --hl-keyword: #bb9af7;
-  --hl-string: #9ece6a;
-  --hl-func: #7aa2f7;
-  --hl-type: #2ac3de;
-  --hl-number: #ff9e64;
-  --hl-attr: #7dcfff;
-  --hl-red: #f7768e;
-  --hl-yellow: #e0af68;
+  /* Rust Foundation syntax tokens (Dark) */
+  --hl-comment: #7D8B94;
+  --hl-keyword: #EB6E42;
+  --hl-string: #9CC280;
+  --hl-func: #7FB8D6;
+  --hl-type: #A3C48A;
+  --hl-number: #F08A60;
+  --hl-attr: #7FB8D6;
+  --hl-var: #EB6E42;
 }
 
 /* ==========================================================================
-   Light Theme — Tokyo Day (folke/tokyonight.nvim day palette)
+   Light Theme (Pure White #FFFFFF + Rust Dark Blue #1E2650 + Rust Orange #D34516)
    ========================================================================== */
 .light,
 .rust {
-  --bg: #e1e2e7;
-  --fg: #343b58;
-  --sidebar-bg: #d5d6db;
-  --sidebar-fg: #4c567a;
-  --sidebar-non-existant: #848cb5;
-  --sidebar-active: #2e7de9;
-  --sidebar-spacer: #c4c8da;
-  --scrollbar: #b4b5b9;
-  --icons: #6172b0;
-  --icons-hover: #1e2948;
-  --links: #2e7de9;
-  --inline-code-color: #2a3654;
-  --theme-popup-bg: #ebecf0;
-  --theme-popup-border: #c4c8da;
-  --theme-hover: #d0d5e3;
-  --quote-bg: #ebecf0;
-  --quote-border: #2e7de9;
-  --table-border-color: #c4c8da;
-  --table-header-bg: #d5d6db;
-  --table-alternate-bg: #e8e9ed;
-  --searchbar-border-color: #c4c8da;
-  --searchbar-bg: #ebecf0;
-  --searchbar-fg: #343b58;
-  --searchbar-shadow-color: rgba(52, 59, 88, 0.12);
-  --searchresults-header-fg: #4c567a;
-  --searchresults-border-color: #c4c8da;
-  --searchresults-li-bg: #d5d6db;
-  --search-mark-bg: rgba(46, 125, 233, 0.2);
+  --bg: #FFFFFF;
+  --fg: #1E2650;
+  --sidebar-bg: #F6F7FA;
+  --sidebar-fg: #343E6B;
+  --sidebar-non-existant: #67737A;
+  --sidebar-active: #D34516;
+  --sidebar-spacer: #DCE0E8;
+  --scrollbar: #C5CBD8;
+  --icons: #556169;
+  --icons-hover: #1E2650;
+  --links: #D34516;
+  --inline-code-color: #1E2650;
+  --theme-popup-bg: #FFFFFF;
+  --theme-popup-border: #DCE0E8;
+  --theme-hover: #EEF0F6;
+  --quote-bg: #F7F8FB;
+  --quote-border: #D34516;
+  --table-border-color: #DCE0E8;
+  --table-header-bg: #F6F7FA;
+  --table-alternate-bg: #F9FAFC;
+  --searchbar-border-color: #DCE0E8;
+  --searchbar-bg: #F7F8FB;
+  --searchbar-fg: #1E2650;
+  --searchbar-shadow-color: rgba(30, 38, 80, 0.10);
+  --searchresults-header-fg: #343E6B;
+  --searchresults-border-color: #DCE0E8;
+  --searchresults-li-bg: #F7F8FB;
+  --search-mark-bg: rgba(211, 69, 22, 0.18);
 
-  --slabs-card-bg: #ebecf0;
-  --slabs-card-hover: #d8dce8;
-  --slabs-border: #c4c8da;
-  --slabs-muted: #566185;
-  --slabs-heading: #1f2740;
-  --slabs-accent: #2e7de9;
-  --slabs-accent-fg: #ffffff;
-  --slabs-accent-soft: rgba(46, 125, 233, 0.12);
-  --slabs-orange: #b15c00;
-  --slabs-orange-soft: rgba(177, 92, 0, 0.12);
-  --slabs-code-bg: #ebecf0;
+  --slabs-heading: #151B3A;
+  --slabs-muted: #556169;
+  --slabs-border: #DCE0E8;
+  --slabs-card-bg: #F7F8FB;
+  --slabs-card-hover: #EEF0F6;
+  --slabs-accent: #D34516;
+  --slabs-accent-fg: #FFFFFF;
+  --slabs-accent-soft: rgba(211, 69, 22, 0.10);
+  --slabs-blue: #28607F;
+  --slabs-blue-soft: rgba(40, 96, 127, 0.10);
+  --slabs-code-bg: #F4F5F9;
 
-  /* Tokyo Day syntax tokens */
-  --hl-comment: #848cb5;
-  --hl-keyword: #9854f1;
-  --hl-string: #587539;
-  --hl-func: #2e7de9;
-  --hl-type: #007197;
-  --hl-number: #b15c00;
-  --hl-attr: #007197;
-  --hl-red: #f52a65;
-  --hl-yellow: #8c6c3e;
+  /* Rust Foundation syntax tokens (Light) */
+  --hl-comment: #67737A;
+  --hl-keyword: #D34516;
+  --hl-string: #4D633B;
+  --hl-func: #1E2650;
+  --hl-type: #28607F;
+  --hl-number: #B0360E;
+  --hl-attr: #28607F;
+  --hl-var: #D34516;
 }
 
 /* ==========================================================================
@@ -223,7 +224,7 @@ pre,
 }
 
 /* ==========================================================================
-   Sidebar Navigation (readable px sizing + Tokyo Night/Day pill active state)
+   Sidebar Navigation (explicit px sizing + Rust Orange active state)
    ========================================================================== */
 .sidebar {
   border-right: 1px solid var(--slabs-border);
@@ -281,7 +282,7 @@ pre,
 }
 
 /* ==========================================================================
-   Code Blocks, Tokyo Night/Day Syntax Highlighting, Tables & Callouts
+   Code Blocks, Rust Foundation Syntax Highlighting, Tables & Callouts
    ========================================================================== */
 :not(pre) > code {
   background-color: var(--slabs-code-bg);
@@ -350,7 +351,7 @@ pre > code {
 
 .hljs-deletion,
 .hljs-variable {
-  color: var(--hl-red) !important;
+  color: var(--hl-var) !important;
 }
 
 table {
@@ -397,34 +398,31 @@ blockquote {
 }
 
 /* ==========================================================================
-   Landing Page Hero & Diataxis Quadrant Grid
+   Landing Page Hero, Pathway Grids & Reference App Cards
    ========================================================================== */
 .slabs-hero {
   background: var(--slabs-card-bg);
   border: 1px solid var(--slabs-border);
   border-radius: 12px;
-  padding: 26px 28px;
-  margin-bottom: 32px;
+  padding: 28px 30px;
+  margin-bottom: 34px;
 }
 
-.slabs-hero-header {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  margin-bottom: 14px;
-}
-
-.slabs-hero-logo {
-  flex-shrink: 0;
+.slabs-hero-wordmark {
+  display: block;
+  height: 54px;
+  width: auto;
+  max-width: 100%;
   background: transparent;
   border: none;
+  margin-bottom: 16px;
 }
 
 .slabs-badges {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 16px;
 }
 
 .slabs-badge {
@@ -440,21 +438,31 @@ blockquote {
 }
 
 .slabs-badge-accent {
-  border-color: var(--slabs-orange);
-  background: var(--slabs-orange-soft);
-  color: var(--slabs-orange);
+  border-color: var(--slabs-accent);
+  background: var(--slabs-accent-soft);
+  color: var(--sidebar-active);
 }
 
-.slabs-hero h1 {
+.slabs-badge-blue {
+  border-color: var(--slabs-blue);
+  background: var(--slabs-blue-soft);
+  color: var(--slabs-blue);
+}
+
+.slabs-hero-lead {
+  font-size: 20px !important;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--slabs-heading) !important;
   margin-top: 0;
-  margin-bottom: 0;
-  font-size: 32px;
+  margin-bottom: 8px !important;
+  line-height: 1.35 !important;
 }
 
 .slabs-hero p {
   color: var(--slabs-muted);
   margin-top: 0;
-  margin-bottom: 20px;
+  margin-bottom: 22px;
   font-size: 16px;
   line-height: 1.65;
 }
@@ -468,7 +476,7 @@ blockquote {
 .slabs-btn {
   display: inline-flex;
   align-items: center;
-  padding: 8px 16px;
+  padding: 9px 16px;
   border-radius: 7px;
   font-size: 14px;
   font-weight: 600;
@@ -502,8 +510,16 @@ blockquote {
   margin: 18px 0 32px;
 }
 
-@media (max-width: 680px) {
-  .slabs-grid {
+.slabs-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin: 18px 0 32px;
+}
+
+@media (max-width: 720px) {
+  .slabs-grid,
+  .slabs-grid-3 {
     grid-template-columns: 1fr;
   }
 }
@@ -529,8 +545,12 @@ blockquote {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--slabs-accent);
+  color: var(--sidebar-active);
   margin-bottom: 6px;
+}
+
+.slabs-card-kicker-blue {
+  color: var(--slabs-blue);
 }
 
 .slabs-card-title {
@@ -552,7 +572,7 @@ blockquote {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
+  padding: 16px 20px;
   border-radius: 10px;
   border: 1px solid var(--slabs-border);
   background: var(--slabs-card-bg);

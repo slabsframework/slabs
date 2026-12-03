@@ -1,40 +1,42 @@
-# Use Slabs Agent Skills with `AGENTS.md` and `CLAUDE.md`
+# Use Slabs agent skills in your workflow
 
-Use this guide to pair Slabs' always-on rules in `AGENTS.md` and `CLAUDE.md` with its three procedural Agent Skills in `skills/`.
+Pair always-on repository rules in `AGENTS.md` and `CLAUDE.md` with the five procedural skills in `skills/`. Every new project created by `slabs new app` bundles all five skills under `.claude/skills/`.
 
 ## Why static rules live in `AGENTS.md` and `CLAUDE.md`
 
-Coding agents load `AGENTS.md` (and Claude Code loads `CLAUDE.md`) on every session. Keep static repository invariants in `AGENTS.md` and point `CLAUDE.md` at it with a single line:
+Coding agents load `AGENTS.md` (and Claude Code loads `CLAUDE.md`) at the start of every session. Keep short repository invariants in `AGENTS.md` and point `CLAUDE.md` at it with one line:
 
 ```markdown
 @AGENTS.md
 ```
 
-This layout keeps one source of truth across tools without duplicating instructions. Reserve `AGENTS.md` for short rules that apply to every edit:
+This keeps one source of truth across coding tools with no duplicated instructions. Reserve `AGENTS.md` for rules that apply to every edit:
 
 - One endpoint per file under `slabs/<feature>/<action>.rs` and one background job per file under `jobs/<name>.rs`.
 - No `models/`, `controllers/`, `repositories/`, `services/`, or central `routes.rs`.
 - Pool selection (`ctx.db.reader()` for reads, `ctx.db.begin().await?` for multi-step writes) and parameterized SQL.
-- Explicit line-1 auth and rate-limit guards, safe Markdown rendering (`html::render_markdown`), and lint commands.
+- Explicit line-1 auth and rate-limit guards, safe Markdown rendering (`html::render_markdown`), and verification commands (`slabs doctor`, `slabs check`).
 
-Multi-step procedures do not belong in `AGENTS.md`. Putting long checklists into the root instruction file inflates every session's prompt even when the agent is doing unrelated work. Move repeatable workflows into focused `SKILL.md` files that agents load on demand.
+Multi-step procedures do not belong in `AGENTS.md`. Putting long checklists into the root file inflates every session prompt even when an agent is doing unrelated work. Move repeatable workflows into focused `SKILL.md` files that agents load on demand.
 
-## The three Slabs Agent Skills
+## The five Slabs agent skills
 
-The [Slabs repository](https://github.com/sogamoso/slabs) ships three focused Agent Skills under `skills/`:
+The [Slabs repository](https://github.com/sogamoso/slabs) ships five skills under `skills/`, and `slabs new app` copies all five into `.claude/skills/`:
 
 | Skill file | When to use it | What it enforces |
 | --- | --- | --- |
-| `skills/add-slab/SKILL.md` | Adding any new HTTP endpoint, HTML page, or HTMX fragment handler. | Inspect `schema.sql`, create `slabs/<feature>/<action>.rs` with Axum 0.8 `{param}` syntax, put auth and rate-limit guards on line 1, use `ctx.db.reader()` or `BEGIN IMMEDIATE` transactions, enqueue jobs/webhooks inside `tx`, render user Markdown with `html::render_markdown`, write a co-located `#[cfg(test)] mod tests`, and run `slabs css`, `slabs fmt`, `cargo clippy`, and `cargo nextest run`. |
-| `skills/add-migration/SKILL.md` | Adding or changing SQLite or PostgreSQL tables, columns, indexes, or FTS5 virtual tables. | Create a new numbered `migrations/<NNNN>_<description>.sql` without editing applied migrations, avoid colliding with the eleven `slabs_*` system tables, run `slabs db migrate` and `slabs db dump-schema` to refresh `schema.sql`, update `.sqlx/` with `slabs db prepare` when using compile-time macros, and run `cargo nextest run`. |
-| `skills/review-slab/SKILL.md` | Auditing a pull request or completed feature before merging or handing off. | Check for stray MVC directories or `src/lib.rs` route edits, leading `_` prefixes on helper files, Axum 0.8 syntax, `ctx.db.reader()` vs `BEGIN IMMEDIATE`, parameterized binds, `fts5_query` escaping, atomic job enqueueing instead of in-tx `ctx.mail.send`, line-1 auth and rate limits, `html::render_markdown`, `fingerprint` checks on optimistic updates, co-located tests, and `slabs fmt --check`. |
+| `skills/add-slab/SKILL.md` | Adding a new HTTP endpoint, HTML page, or HTMX fragment handler. | Inspect `schema.sql`, create `slabs/<feature>/<action>.rs` with Axum 0.8 `{param}` syntax, put auth and rate-limit guards on line 1, use `ctx.db.reader()` or `BEGIN IMMEDIATE` transactions, enqueue jobs and webhooks inside `tx`, render user Markdown with `html::render_markdown`, write co-located tests, and run `slabs css` and `slabs check`. |
+| `skills/add-migration/SKILL.md` | Adding or changing SQLite or PostgreSQL tables, columns, indexes, or FTS5 tables. | Create a numbered `migrations/<NNNN>_<description>.sql` without editing applied migrations, follow expand-and-contract safety, avoid colliding with the twelve `slabs_*` system tables, run `slabs db migrate` and `slabs db dump-schema` to refresh `schema.sql`, update `.sqlx/` with `slabs db prepare` when using macros, and run `cargo nextest run`. |
+| `skills/review-slab/SKILL.md` | Auditing a pull request or completed feature before merging. | Check for stray MVC folders or `src/lib.rs` route edits, leading `_` prefixes on helper files, Axum 0.8 syntax, `ctx.db.reader()` vs `BEGIN IMMEDIATE`, parameterized binds, `fts5_query` escaping, atomic job enqueues instead of in-tx `ctx.mail.send`, line-1 auth and rate limits, `html::render_markdown`, `BlobMeta::into_safe_response`, `json_script`, `fingerprint` checks on optimistic updates, co-located tests, and `slabs check`. |
+| `skills/deploy-app/SKILL.md` | Shipping a release or rolling back a production deploy on Kamal 2, Fly.io, or a Linux VPS. | Run `slabs doctor`, `slabs check --no-docs`, and `slabs css`, verify `SLABS_ENV=production` and a 32-byte `SLABS_SECRET_KEY`, confirm expand-and-contract migrations, take a pre-deploy SQLite or Litestream backup, tag Docker images with an immutable git SHA, respect SQLite single-writer rollout limits, check `/health/ready` and `/_slabs/metrics`, and keep rollback commands ready. |
+| `skills/fix-incident/SKILL.md` | Triaging and fixing open runtime errors, slow routes, slow jobs, or user bug reports from `slabs_incidents`. | Pull `slabs incidents list --json` and `slabs incidents perf --json`, inspect `slabs incidents show <id>`, read only the reported `source_file` and `schema.sql`, write a failing co-located test (using `Db::explain_query_plan` for slow queries), fix the bug, run `slabs check`, and resolve with `slabs incidents resolve <id> --sha <sha>`. See [Track incidents, bug reports, and performance](incidents-and-performance.md). |
 
-## Copy or reference skills in your own Slabs app
+## Use skills in an existing Slabs app
 
-1. Keep `AGENTS.md` at your application root with your project's commands, schema notes, and architecture rules.
+1. Keep `AGENTS.md` at your application root with your commands, schema notes, and architecture rules.
 2. Add `CLAUDE.md` at your application root containing `@AGENTS.md`.
-3. Copy `skills/add-slab/`, `skills/add-migration/`, and `skills/review-slab/` from `sogamoso/slabs` into your app's `skills/` directory (or link them into your agent's global skills folder) so every agent working on the repo runs the same build, migration, and review steps.
+3. Copy `skills/add-slab/`, `skills/add-migration/`, `skills/review-slab/`, `skills/deploy-app/`, and `skills/fix-incident/` from `sogamoso/slabs` into `.claude/skills/` (or link them into your agent's global skills folder) so every agent follows the same build, migration, review, deployment, and incident-triage procedures.
 
 ## Keep skills focused as your app grows
 
-Add a new skill only for a repeatable, multi-step procedure with clear verification commands (for example, adding a webhook event or deploying a release). Keep each `SKILL.md` short, concrete, and scoped to one job. Put one-line constraints that always apply back into `AGENTS.md`.
+Add a new skill only for a repeatable, multi-step procedure with clear verification commands (such as adding a billing webhook or rotating keys). Keep each `SKILL.md` short, concrete, and scoped to one task. Move one-line rules that apply to every edit back into `AGENTS.md`.

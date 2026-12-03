@@ -1,4 +1,4 @@
-// Keep only System, Light (Tokyo Day), and Dark (Tokyo Night) in the mdBook theme picker.
+// Keep only System, Light, and Dark in the mdBook theme picker (Rust Foundation palette).
 (function () {
   function configureThemeMenu() {
     var autoBtn = document.getElementById("mdbook-theme-default_theme");

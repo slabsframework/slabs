@@ -1,6 +1,6 @@
 # Verify raw SQL at compile time and connect PostgreSQL
 
-By default, Slabs slabs use runtime-bound `sqlx::query` and `sqlx::query_as` calls so every slab compiles immediately without a running database. When you want compile-time SQL type and column verification, generate offline `.sqlx/` metadata with `slabs db prepare`. When you need a networked PostgreSQL database alongside or instead of SQLite, connect with `slabs_db::PgDb`.
+Slabs endpoints use runtime-bound `sqlx::query` and `sqlx::query_as` calls by default so every file compiles without a running database. When you want compile-time SQL type and column verification, generate offline `.sqlx/` metadata with `slabs db prepare`. When you need a networked PostgreSQL database alongside or instead of SQLite, connect with `slabs_db::PgDb`.
 
 ## Enable compile-time SQL checks with `slabs db prepare`
 
@@ -36,7 +36,7 @@ let row = sqlx::query!(
 
 ### 3. Generate offline `.sqlx/` metadata
 
-Run `slabs db prepare`. When `DATABASE_URL` is omitted, `slabs db prepare` creates a temporary SQLite file, runs `Db::init_system_tables()` and your `migrations/` directory, runs `cargo sqlx prepare`, and cleans up the temporary file:
+Run `slabs db prepare`. When `DATABASE_URL` is omitted, `slabs db prepare` creates a temporary SQLite file, runs `Db::init_system_tables()` and your `migrations/` directory, executes `cargo sqlx prepare`, and deletes the temporary file:
 
 ```bash
 slabs db prepare
@@ -49,7 +49,7 @@ slabs --app-dir examples/fizzy db prepare --package fizzy
 DATABASE_URL="postgres://user:pass@localhost:5432/app" slabs db prepare
 ```
 
-Commit the generated `.sqlx/` directory to git. During CI builds (`SQLX_OFFLINE=true`), `rustc` verifies every `sqlx::query!` call against `.sqlx/` with no database connection required.
+Commit the generated `.sqlx/` directory to git. During CI builds (`SQLX_OFFLINE=true`), `rustc` verifies every `sqlx::query!` call against `.sqlx/` without a database connection.
 
 ## Migrate and dump a PostgreSQL database
 
@@ -60,7 +60,7 @@ DATABASE_URL="postgres://user:pass@localhost:5432/mydb" slabs db migrate
 DATABASE_URL="postgres://user:pass@localhost:5432/mydb" slabs db dump-schema
 ```
 
-`PgDb::migrate` applies `POSTGRES_SYSTEM_SCHEMA_SQL` (creating all eleven `slabs_*` system tables with `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` columns) before running your SQL files in `migrations/`. `PgDb::dump_schema_sql` exports all `public` tables and indexes from `information_schema.columns` and `pg_indexes`, skipping internal `_sqlx_%` tables.
+`PgDb::migrate` applies `POSTGRES_SYSTEM_SCHEMA_SQL` (creating all eleven `slabs_*` system tables with `TIMESTAMPTZ`, `JSONB`, `BIGINT`, and `BOOLEAN` columns) before running your SQL files in `migrations/`. `PgDb::dump_schema_sql` exports all `public` tables and indexes from `information_schema.columns` and `pg_indexes`. It skips internal `_sqlx_%` tables.
 
 ## Connect `PgDb` in Rust
 
@@ -84,7 +84,7 @@ async fn load_accounts(database_url: &str) -> SlabResult<Vec<(String, String)>> 
 }
 ```
 
-`PgDb::connect` configures a `PgPool` with up to 20 connections and a 5-second acquire timeout. Open transactions with `let mut tx = pg.begin().await?;` and check connectivity with `pg.ping().await?`.
+`PgDb::connect` configures a `PgPool` with up to 20 connections and a 5-second acquire timeout. Open transactions with `let mut tx = pg.begin().await?;` and verify connectivity with `pg.ping().await?`.
 
 ## Escape FTS5 search queries safely
 

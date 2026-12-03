@@ -1,18 +1,19 @@
 # Add live updates with SSE, HTMX, and Idiomorph
 
-In this tutorial, you extend a Slabs application so changes made in one browser tab appear immediately in every other open tab. You connect an SSE endpoint using `ctx.realtime.sse_stream`, broadcast rendered Maud HTML with `ctx.realtime.publish_html`, and update the DOM cleanly using HTMX 2 and Idiomorph.
+Extend your Slabs app so changes made in one browser tab appear immediately in every other open tab. You will add an SSE stream with `ctx.realtime.sse_stream`, broadcast Maud HTML fragments with `ctx.realtime.publish_html`, morph regions in place with Idiomorph, track online participants with `ctx.realtime.track_presence`, and guard WebSocket upgrades with `validate_ws_origin`.
 
 ## How Slabs realtime works
 
-`AppCtx.realtime` is an in-process broadcast hub backed by `tokio::sync::broadcast`. Each named topic (for example `"board:brd_123"` or `"room:rm_456"`) maintains a 256-message ring buffer.
+`AppCtx.realtime` is an in-process broadcast hub backed by `tokio::sync::broadcast`. Each named topic (such as `"board:brd_123"` or `"room:rm_456"`) holds a 256-message ring buffer.
 
 - `ctx.realtime.sse_stream(topic)` returns an Axum `Sse` response with a 15-second `"ping"` keep-alive comment. Slow receivers skip lagged events instead of disconnecting.
-- `ctx.realtime.publish_html(topic, event, html)` pushes an HTML fragment to every subscriber listening on `topic`.
-- `html::document(...)` already loads `/_slabs/vendor/htmx.min.js`, `/_slabs/vendor/htmx-ext-sse.js`, and `/_slabs/vendor/idiomorph-ext.min.js`, and attaches `hx-ext="morph"` on `<body>`.
+- `ctx.realtime.publish_html(topic, event, html)` pushes an HTML fragment to every subscriber on `topic`.
+- `ctx.realtime.track_presence(topic, user_id, meta)` registers an online participant and returns a `PresenceGuard` that removes the entry automatically when the connection drops.
+- `html::document(...)` loads `/_slabs/vendor/htmx.min.js`, `/_slabs/vendor/htmx-ext-sse.js`, and `/_slabs/vendor/idiomorph-ext.min.js`, and attaches `hx-ext="morph"` on `<body>`.
 
-## Step 1: Add an SSE stream slab
+## Step 1. Add an SSE stream slab
 
-Create `slabs/realtime/notes_sse.rs`. Check authentication or access permissions first if the stream is private, then return `ctx.realtime.sse_stream(...)`.
+Create `slabs/realtime/notes_sse.rs`. Check authentication or room permissions first on private streams, then return `ctx.realtime.sse_stream(...)`.
 
 ```rust
 use axum::{extract::State, response::IntoResponse};
@@ -42,11 +43,11 @@ mod tests {
 }
 ```
 
-## Step 2: Publish HTML after the database commit
+## Step 2. Publish HTML after the database commit
 
-Publish to `ctx.realtime` only after `tx.commit().await?` succeeds. That ensures browsers never receive an event for a transaction that rolled back.
+Publish to `ctx.realtime` only after `tx.commit().await?` succeeds. Browsers will never receive an event for a transaction that rolled back.
 
-Update your mutation slab (`slabs/notes/create_note.rs`):
+Update `slabs/notes/create_note.rs`:
 
 ```rust
 use axum::{extract::State, http::StatusCode, Form};
@@ -100,9 +101,9 @@ async fn handle(
 }
 ```
 
-Returning `StatusCode::NO_CONTENT` from the form submission lets the SSE stream insert the new element once for both the sender and every other connected viewer, preventing duplicate rows.
+Returning `StatusCode::NO_CONTENT` from the form post lets the SSE stream insert the new element once for both the sender and every other connected viewer, so the page never renders duplicate rows.
 
-## Step 3: Connect HTMX SSE in your page slab
+## Step 3. Connect HTMX SSE in your page slab
 
 In `slabs/notes/list_notes.rs`, add `hx-ext="sse"`, `sse-connect="/notes/stream"`, and `sse-swap="note_created"` to the list container:
 
@@ -122,12 +123,12 @@ section id="notes-list"
 }
 ```
 
-## Step 4: Morph updated regions with Idiomorph
+## Step 4. Morph updated regions with Idiomorph
 
-When an event replaces an entire card, form, or modal body instead of appending a new row, use `hx-swap="morph:innerHTML"` or `hx-swap="morph:outerHTML"`. Idiomorph diffs the incoming HTML against the live DOM and updates only the changed attributes and text nodes. Open inputs keep focus, and scroll positions stay put.
+When an event replaces a card, form, or modal body instead of appending a new row, use `hx-swap="morph:innerHTML"` or `hx-swap="morph:outerHTML"`. Idiomorph diffs the incoming HTML against the live DOM and patches only changed attributes and text nodes. Open inputs keep focus and scroll positions stay put.
 
 ```rust
-// Replace an existing card element in place when its status changes
+// Replace an existing board region in place when its columns change
 ctx.realtime.publish_html(
     &format!("board:{board_id}"),
     "board_updated",
@@ -147,9 +148,41 @@ div id="board-columns"
 }
 ```
 
-## Step 5: Test realtime broadcasts in isolation
+## Step 5. Track online presence and guard WebSockets
 
-You do not need a browser to verify SSE broadcasts. Subscribe to the topic on `app.ctx.realtime` before calling the mutation slab:
+In Slabs `v0.3.0`, `ctx.realtime` includes in-memory presence tracking for rooms, boards, and collaborative documents. Hold the returned `PresenceGuard` for the lifetime of the connection so the participant is removed automatically on disconnect.
+
+```rust
+use serde_json::json;
+
+let _presence = ctx.realtime.track_presence(
+    &format!("room:{room_id}"),
+    &session.user_id,
+    json!({ "name": user_name }),
+);
+
+// List currently connected participants on the topic
+let online: Vec<PresenceEntry> = ctx
+    .realtime
+    .list_presence(&format!("room:{room_id}"));
+```
+
+If a slab upgrades a connection to a WebSocket, validate the browser `Origin` header before accepting the upgrade to block Cross-Site WebSocket Hijacking (CSWSH):
+
+```rust
+use axum::http::HeaderMap;
+use slabs::prelude::*;
+
+if !validate_ws_origin(&headers, &ctx.config.cors_origins) {
+    return Err(SlabError::forbidden("cross-origin websocket blocked"));
+}
+```
+
+`validate_ws_origin` requires a valid `Origin` header matching either the request `Host` or an explicit origin configured in `SLABS_CORS_ORIGINS`.
+
+## Step 6. Test realtime broadcasts and presence in isolation
+
+You do not need a browser to verify SSE broadcasts or presence tracking. Subscribe to the topic on `app.ctx.realtime` before calling the mutation slab:
 
 ```rust
 #[tokio::test]

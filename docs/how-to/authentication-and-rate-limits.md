@@ -1,23 +1,27 @@
 # Authenticate with sessions, magic links, and Bearer tokens
 
-Slabs provides explicit authentication helpers on `ctx.auth` and in-memory fixed-window rate limiting on `ctx.rate_limit`. Authentication never runs in hidden middleware; you call the exact check you want on line 1 of each slab handler.
+Slabs puts explicit authentication helpers on `ctx.auth` and fixed-window rate limiting on `ctx.rate_limit`. Authentication never hides in route-group middleware. You call the exact guard you need on line 1 of each slab handler.
 
 ## Choose an authentication guard
 
 | Guard | Accepts | On failure |
 | --- | --- | --- |
-| `ctx.auth.optional_session(&jar).await?` | `slabs_session` cookie | Returns `Ok(None)` |
-| `ctx.auth.require_session(&jar).await?` | Valid `slabs_session` cookie | HTTP 401 `Unauthorized` |
+| `ctx.auth.optional_session(&jar).await?` | Active session cookie | Returns `Ok(None)` |
+| `ctx.auth.require_session(&jar).await?` | Valid session cookie | HTTP 401 `Unauthorized` |
 | `ctx.auth.require_admin(&jar).await?` | Valid session with `role == "admin"` | HTTP 401 or HTTP 403 `Forbidden` |
-| `ctx.auth.optional_auth(&jar, &headers).await?` | `Authorization: Bearer` token or `slabs_session` cookie | Returns `Ok(None)` |
-| `ctx.auth.require_auth(&jar, &headers).await?` | Valid Bearer token or `slabs_session` cookie | HTTP 401 `Unauthorized` |
+| `ctx.auth.optional_auth(&jar, &headers).await?` | `Authorization: Bearer` token or session cookie | Returns `Ok(None)` |
+| `ctx.auth.require_auth(&jar, &headers).await?` | Valid Bearer token or session cookie | HTTP 401 `Unauthorized` |
 | `ctx.auth.require_write_auth(&jar, &headers).await?` | Valid Bearer token (`permission == "write"`) or session | HTTP 401 or HTTP 403 `Forbidden` |
 
-Note one important rule: if a request includes an `Authorization: Bearer ...` header, `optional_auth`, `require_auth`, and `require_write_auth` validate only that Bearer token. They do not fall back to the session cookie when the Bearer token is invalid.
+When a request includes an `Authorization: Bearer ...` header, `optional_auth`, `require_auth`, and `require_write_auth` validate only that Bearer token. They never fall back to the session cookie if the Bearer token is invalid.
 
-## Sign up and sign in with Argon2id passwords and cookies
+When `cookie_secure` is `true` (the default in `staging` and `production`), Slabs names the session cookie `__Host-slabs_session` (`Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain` attribute). In local development over HTTP (`cookie_secure == false`), the cookie name is `slabs_session`.
 
-Your application owns its `users` table in `migrations/`. Use `ctx.auth.hash_password` (Argon2id with a random OS salt) and `ctx.auth.create_session_in_tx` to create a user and session cookie atomically:
+## Hash and verify passwords asynchronously with Argon2id
+
+Your application owns its `users` table in `migrations/`. In `v0.3.0`, `ctx.auth.hash_password`, `ctx.auth.verify_password`, and `ctx.auth.verify_password_constant_time` are `async` functions. They offload Argon2id onto `tokio::task::spawn_blocking` with a concurrency semaphore and a 1024-byte password cap so slow hashes never block the async runtime.
+
+Create a user and session cookie atomically inside one transaction:
 
 ```rust
 use axum::{extract::State, http::StatusCode, Json};
@@ -41,7 +45,7 @@ async fn handle(
     ctx.rate_limit.check(&format!("auth:signup:{email}"), 5, 300)?;
 
     let user_id = id::new("usr");
-    let password_hash = ctx.auth.hash_password(&input.password)?;
+    let password_hash = ctx.auth.hash_password(&input.password).await?;
     let now = Utc::now().to_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
@@ -66,13 +70,11 @@ async fn handle(
 }
 ```
 
-To verify a password during sign-in, call `ctx.auth.verify_password(&input.password, &stored_hash)`. To sign out, call `let clear = ctx.auth.destroy_session(&jar).await?;` and return `jar.add(clear)`.
-
-In production behind HTTPS, set `SLABS_COOKIE_SECURE=true` so cookies carry the `Secure` attribute alongside `HttpOnly` and `SameSite=Lax`.
+During sign-in, prefer `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?`. When `stored_hash` is `None`, it still runs an Argon2id check against a dummy hash so callers cannot measure response timing to enumerate registered emails. To verify against a known hash directly, call `ctx.auth.verify_password(&input.password, &stored_hash).await?`. To sign out, call `let clear = ctx.auth.destroy_session(&jar).await?;` and return `jar.add(clear)`.
 
 ## Sign in with single-use 6-character magic links
 
-`issue_magic_link` generates a 6-character code from an unambiguous alphabet (omitting `0`, `O`, `1`, and `I`) and stores only its SHA-256 hash in `slabs_magic_links`:
+`issue_magic_link` generates a 6-character code from an unambiguous alphabet (omitting `0`, `O`, `1`, and `I`) and stores only a keyed domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
 
 ```rust
 // Step 1: Issue code and send email
@@ -90,12 +92,16 @@ ctx.mail
     .await?;
 ```
 
-When the user submits the code, call `consume_magic_link`. It strips non-alphanumeric characters, uppercases the input, hashes with SHA-256, and executes `DELETE ... RETURNING`, guaranteeing every code works at most once:
+When the user submits the code, pass `email`, `purpose`, and the submitted code to `consume_magic_link`. It strips non-alphanumeric characters, uppercases the code, verifies the keyed HMAC for `(email, purpose)`, and executes `DELETE ... RETURNING` so every code works at most once. After 5 failed attempts within 15 minutes for the same `(email, purpose)`, Slabs locks out the pair and deletes any pending codes.
 
 ```rust
 // Step 2: Consume code atomically and start a session
-ctx.rate_limit.check("magic:consume", 20, 60)?;
-let consumed = ctx.auth.consume_magic_link(&input.code).await?;
+ctx.rate_limit.check(&format!("magic:consume:{email}"), 20, 60)?;
+let consumed = ctx
+    .auth
+    .consume_magic_link(&email, "sign_in", &input.code)
+    .await?
+    .ok_or_else(|| SlabError::unauthorized("invalid or expired code"))?;
 
 // Look up or create the user for consumed.email, then create a session:
 let (_session, cookie) = ctx.auth.create_session(&user_id, &role, 30).await?;
@@ -133,23 +139,22 @@ async fn handle(
 }
 ```
 
-## Protect forms with CSRF tokens
+## Rely on built-in CSRF, CORS, safe redirects, and safe blob responses
 
-For browser forms that mutate state without `application/json`, mint an HMAC-signed token bound to the current session ID (or `"anon"` before sign-in) and verify it on submission:
+Slabs `v0.3.0` ships defense-in-depth protections enabled by default in `slabs-http`, `slabs-html`, and `slabs-storage`:
 
-```rust
-// Render form
-let token = html::csrf_token(&ctx.auth, &session.id);
-
-// Verify on POST
-html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?;
-```
+- Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. Requests authenticated with `Authorization: Bearer` and inbound webhook paths (`/webhooks*`, `/api/webhooks*`) are exempt.
+- Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
+- For explicit double-submit form tokens, call `html::csrf_token(&ctx.auth, &session.id)` when rendering and `html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?` on submission.
+- `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. For deliberate external URLs, call `redirect_external(url)` explicitly.
+- `json_script("boot-data", &payload)?` renders `<script type="application/json">` with `<`, `>`, `&`, U+2028, and U+2029 escaped so user data cannot break out of the script tag.
+- `BlobMeta::into_safe_response(bytes, allow_inline_passive)` sets `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and forces `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
 
 ## Mint and verify purpose-bound signed tokens
 
 Use `ctx.auth.sign_token` and `ctx.auth.verify_token` for stateless, expiring tokens such as password resets, email verification links, and signed blob download URLs. `sign_token` encodes `{"p": purpose, "exp": unix_ts, "d": payload}` as unpadded URL-safe base64 and appends `.<hex_hmac_sig>` signed with `SLABS_SECRET_KEY`.
 
-Because `purpose` is checked inside the signed envelope, a token minted for `"email_verify"` fails verification on `"password_reset"` or `"blob_download"`. `verify_token` returns HTTP `401 Unauthorized` when the format, HMAC signature, payload shape, purpose, or expiration check fails.
+Because `purpose` sits inside the signed envelope, a token minted for `"email_verify"` fails verification on `"password_reset"` or `"blob_download"`. `verify_token` returns HTTP `401 Unauthorized` when the format, HMAC signature, payload shape, purpose, or expiration check fails.
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -171,31 +176,31 @@ let token = ctx.auth.sign_token(
 let claims: ResetClaims = ctx.auth.verify_token("password_reset", &input.token)?;
 ```
 
-You can use the same pattern for time-limited blob downloads:
+You can pair the same token flow with `BlobMeta::into_safe_response` for time-limited downloads:
 
 ```rust
-// Mint a 5-minute download token for a blob ID
-let token = ctx
-    .auth
-    .sign_token("blob_download", &blob_id, Duration::from_secs(300))?;
-let download_url = format!("/downloads/{blob_id}?token={token}");
-
-// In the download slab handler:
 let signed_blob_id: String = ctx.auth.verify_token("blob_download", &query.token)?;
 if signed_blob_id != path_blob_id {
     return Err(SlabError::unauthorized("token does not match blob"));
 }
+
+let (meta, bytes) = ctx
+    .storage
+    .get(&path_blob_id)
+    .await?
+    .ok_or_else(|| SlabError::not_found("blob not found"))?;
+Ok(meta.into_safe_response(bytes, true))
 ```
 
-When you need signing or verification outside a database context (such as in standalone unit tests), construct a stateless handle with `Auth::for_signing(secret_key, cookie_secure)`.
+When you need signing or verification without a database handle (such as in unit tests), construct a stateless handle with `Auth::for_signing(secret_key, cookie_secure)`.
 
 ## Show one-shot flash banners across redirects
 
-Use `Flash`, `htmx::flash_redirect`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in the database.
+Use `Flash`, `htmx::flash_redirect`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in SQLite.
 
-`Flash` provides four constructors: `Flash::success`, `Flash::info`, `Flash::warning`, and `Flash::error`. Slabs serializes the message into an HMAC-signed `slabs_flash` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` when `SLABS_COOKIE_SECURE=true`).
+`Flash` has four constructors (`Flash::success`, `Flash::info`, `Flash::warning`, `Flash::error`). Slabs serializes the message into an HMAC-signed `slabs_flash` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=60`, and `Secure` when `cookie_secure` is `true`).
 
-In your mutation slab, return `htmx::flash_redirect`. It sets the signed cookie and responds with HTTP `303 See Other` carrying both `Location` and `HX-Redirect`, so standard HTML form posts and HTMX requests both follow the redirect cleanly:
+In your mutation slab, return `htmx::flash_redirect`. It sets the signed cookie and responds with HTTP `303 See Other` carrying both `Location` and `HX-Redirect`, so plain form posts and HTMX requests follow the redirect identically:
 
 ```rust
 // slabs/settings/update_profile.rs
@@ -216,7 +221,7 @@ async fn handle(
 }
 ```
 
-In the destination `GET` slab, call `htmx::take_flash(&ctx.auth, jar)` to verify and clear the cookie in one step, render `html::flash_banner(flash.as_ref())`, and return the updated `jar` alongside your page so the browser deletes the cookie:
+In the destination `GET` slab, call `htmx::take_flash(&ctx.auth, jar)` to verify and clear the cookie in one step, render `html::flash_banner(flash.as_ref())`, and return the updated `jar` alongside your page:
 
 ```rust
 // slabs/settings/show_settings.rs
@@ -243,14 +248,22 @@ async fn handle(
 }
 ```
 
-`html::flash_banner` renders a Basecoat `<div class="alert" role="status">` (with `data-variant="destructive"` for `FlashKind::Error`) when `flash` is `Some`, or empty markup when `None`. If a cookie is tampered with or malformed, `take_flash` discards it and returns `None`.
+`html::flash_banner` renders a Basecoat `<div class="alert" role="status">` (with `data-variant="destructive"` for `FlashKind::Error`) when `flash` is `Some`, or empty markup when `None`. Tampered or expired cookies are discarded silently.
 
-## Enforce rate limits
+## Enforce rate limits with proxy-aware client IPs
 
-Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler. When the key hits `max_requests` within `window_secs`, Slabs returns HTTP 429 (`SlabError::TooManyRequests`) with a `Retry-After` header and JSON payload:
+Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler. When a key exceeds `max_requests` within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
+
+For unauthenticated endpoints such as login or password reset, extract the caller IP with `client_ip(&headers, peer, ctx.config.trust_proxy)`:
 
 ```rust
-ctx.rate_limit.check(&format!("cards:create:{}", principal.user_id), 60, 60)?;
+use axum::extract::ConnectInfo;
+use std::net::SocketAddr;
+
+let ip = client_ip(&headers, Some(peer), ctx.config.trust_proxy);
+ctx.rate_limit.check(&format!("auth:signin:{ip}"), 10, 300)?;
 ```
 
-`RateLimiter` stores fixed-window counters in process memory and prunes expired keys opportunistically once the map exceeds 10,000 entries.
+When `SLABS_TRUST_PROXY=false` (the default), `client_ip` ignores forwarding headers and uses the socket peer address so callers cannot spoof `X-Forwarded-For`. When `SLABS_TRUST_PROXY=true` behind a trusted reverse proxy (such as `kamal-proxy`, Fly Proxy, or Caddy), `client_ip` reads `CF-Connecting-IP`, `Fly-Client-IP`, or the rightmost valid IP in `X-Forwarded-For`.
+
+`RateLimiter` stores fixed-window counters in process memory (capped at 50,000 entries) and prunes expired keys every 5 seconds.

@@ -1,66 +1,142 @@
 <div class="slabs-hero">
-  <div class="slabs-hero-header">
-    <img src="assets/slabs-logo.svg" alt="Slabs logo" width="56" height="56" class="slabs-hero-logo" />
-    <div>
-      <div class="slabs-badges">
-        <span class="slabs-badge slabs-badge-accent">slabs-framework</span>
-        <span class="slabs-badge">MIT License</span>
-        <span class="slabs-badge">Rust 1.85+</span>
-        <span class="slabs-badge">Zero Node / npm</span>
-        <span class="slabs-badge">Agent-First</span>
-      </div>
-      <h1>Slabs Documentation</h1>
-    </div>
+  <img src="assets/slabs-logo.svg" alt="Slabs" height="54" class="slabs-hero-wordmark" />
+  <div class="slabs-badges">
+    <span class="slabs-badge slabs-badge-accent">v0.3.0</span>
+    <span class="slabs-badge slabs-badge-blue">slabs-framework</span>
+    <span class="slabs-badge">MIT License</span>
+    <span class="slabs-badge">Rust 1.85+</span>
+    <span class="slabs-badge">Zero Node</span>
   </div>
-  <p>A batteries-included Rust web framework built around self-contained Transaction Scripts, raw SQL, split SQLite WAL pools, and compile-time file discovery.</p>
+  <p class="slabs-hero-lead">Everything you need to build and ship web apps in Rust.</p>
+  <p>Every HTTP endpoint in Slabs is one self-contained file with raw SQL, explicit transactions, and compile-time discovery. Humans and parallel AI agents can ship twenty endpoints at once with zero merge conflicts.</p>
   <div class="slabs-actions">
-    <a class="slabs-btn slabs-btn-primary" href="tutorials/first-slabs-app.html">Start the 10-minute tutorial</a>
-    <a class="slabs-btn" href="https://github.com/sogamoso/slabs">Framework on GitHub</a>
-    <a class="slabs-btn" href="https://github.com/sogamoso/slabs-examples">Example apps</a>
+    <a class="slabs-btn slabs-btn-primary" href="tutorials/first-slabs-app.html">Build your first app</a>
+    <a class="slabs-btn" href="explanation/doctrine.html">Read the doctrine</a>
+    <a class="slabs-btn" href="https://github.com/sogamoso/slabs">Source on GitHub</a>
   </div>
 </div>
 
-## Explore by Diataxis quadrant
+## Get started
+
+Install the CLI, generate a standalone application, and run the health check before writing your first endpoint:
+
+```bash
+cargo install slabs-cli
+slabs new app my_app
+cd my_app
+slabs doctor
+slabs dev
+```
+
+`slabs new app` creates a working project with `slabs-framework` `0.3`, compile-time slab discovery, Tailwind CSS v4, a `cargo-chef` and Litestream `Dockerfile`, bundled `.claude/skills/`, and a GitHub Actions CI workflow. In Rust code, `slabs-framework` exposes the `slabs` crate name (`use slabs::prelude::*;`).
+
+## Follow a tutorial
+
+Start here if you want to build something real and see every piece run together.
 
 <div class="slabs-grid">
   <a class="slabs-card" href="tutorials/first-slabs-app.html">
-    <div class="slabs-card-kicker">Tutorials</div>
-    <div class="slabs-card-title">Learn by building</div>
-    <div class="slabs-card-desc">Build your first Slabs app in 10 minutes, then add live SSE updates with HTMX and Idiomorph.</div>
+    <div class="slabs-card-kicker">Tutorial 1</div>
+    <div class="slabs-card-title">Build your first Slabs app in 10 minutes</div>
+    <div class="slabs-card-desc">Generate a project, write a SQLite migration, add two endpoints with co-located tests, and run the dev server.</div>
   </a>
-  <a class="slabs-card" href="how-to/atomic-transactions-and-jobs.html">
-    <div class="slabs-card-kicker">How-to guides</div>
-    <div class="slabs-card-title">Solve specific tasks</div>
-    <div class="slabs-card-desc">Atomic transactions with jobs, sessions and Bearer auth, compile-time SQL, PostgreSQL, agent skills, and CI.</div>
-  </a>
-  <a class="slabs-card" href="reference/crates-and-appctx.html">
-    <div class="slabs-card-kicker">Reference</div>
-    <div class="slabs-card-title">Look up exact APIs</div>
-    <div class="slabs-card-desc">All 16 workspace crates, AppCtx fields, CLI subcommands, environment variables, system tables, and error codes.</div>
-  </a>
-  <a class="slabs-card" href="explanation/transaction-scripts-for-agents.html">
-    <div class="slabs-card-kicker">Explanation</div>
-    <div class="slabs-card-title">Understand the design</div>
-    <div class="slabs-card-desc">Why Transaction Scripts fit parallel AI agents, SQLite WAL split pools, zero-Node HTML, glossary, and ADRs.</div>
+  <a class="slabs-card" href="tutorials/realtime-htmx-sse.html">
+    <div class="slabs-card-kicker">Tutorial 2</div>
+    <div class="slabs-card-title">Add live updates with SSE, HTMX, and Idiomorph</div>
+    <div class="slabs-card-desc">Stream server-rendered HTML fragments to connected tabs, morph the DOM in place, and track online presence.</div>
   </a>
 </div>
 
-## Install
+## Read the guides
 
-```bash
-cargo add slabs-framework
-cargo install slabs-cli
-slabs new app my_app
-```
+Jump straight to a task when you know what you need to build, lock down, or deploy.
 
-In Rust code, `slabs-framework` exposes the `slabs` library name (`use slabs::prelude::*;`).
+<div class="slabs-grid">
+  <a class="slabs-card" href="how-to/atomic-transactions-and-jobs.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Atomic transactions and background jobs</div>
+    <div class="slabs-card-desc">Commit domain writes, queued jobs, audit entries, and signed webhooks together inside BEGIN IMMEDIATE.</div>
+  </a>
+  <a class="slabs-card" href="how-to/authentication-and-rate-limits.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Auth, CSRF, and rate limits</div>
+    <div class="slabs-card-desc">Use async Argon2id, __Host-slabs_session cookies, magic links, Bearer tokens, Fetch Metadata CSRF, and client IP limits.</div>
+  </a>
+  <a class="slabs-card" href="how-to/compile-time-sql-and-postgres.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Compile-time SQL and PostgreSQL</div>
+    <div class="slabs-card-desc">Generate offline .sqlx metadata with slabs db prepare, connect PgDb, and escape SQLite FTS5 search queries.</div>
+  </a>
+  <a class="slabs-card" href="how-to/pwa-and-production-deploy.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Deploy to production and roll back fast</div>
+    <div class="slabs-card-desc">Configure SLABS_ENV, run slabs doctor, generate Kamal, Fly.io, or VPS configs, replicate SQLite with Litestream, and monitor /health/ready.</div>
+  </a>
+  <a class="slabs-card" href="how-to/formatting-linting-ci.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Format, scan, lint, and test in CI</div>
+    <div class="slabs-card-desc">Run the 6-step slabs check suite with static security scanning, Clippy, Rustdoc, and parallel cargo-nextest runs.</div>
+  </a>
+  <a class="slabs-card" href="how-to/agent-skills.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Use Slabs agent skills</div>
+    <div class="slabs-card-desc">Pair AGENTS.md with five focused skills covering slabs, migrations, code review, deploys, and incident fixes.</div>
+  </a>
+  <a class="slabs-card" href="how-to/incidents-and-performance.html">
+    <div class="slabs-card-kicker">How-to</div>
+    <div class="slabs-card-title">Track incidents, bug reports, and performance</div>
+    <div class="slabs-card-desc">Collect errors, slow routes, and user bug reports in slabs_incidents, inspect /_slabs/metrics, and fix issues with the CLI and webhooks.</div>
+  </a>
+</div>
 
-## For AI coding agents
+## Study reference apps
+
+Real applications teach faster than isolated snippets. Three full-stack apps rebuilt from Ruby on Rails live in [`sogamoso/slabs-examples`](https://github.com/sogamoso/slabs-examples).
+
+<div class="slabs-grid-3">
+  <a class="slabs-card" href="https://github.com/sogamoso/slabs-examples/tree/main/campfire">
+    <div class="slabs-card-kicker slabs-card-kicker-blue">Group chat</div>
+    <div class="slabs-card-title">Campfire</div>
+    <div class="slabs-card-desc">27 slabs and 2 jobs. Live SSE rooms, FTS5 message search, emoji boosts, file uploads, and webhook bots.</div>
+  </a>
+  <a class="slabs-card" href="https://github.com/sogamoso/slabs-examples/tree/main/fizzy">
+    <div class="slabs-card-kicker slabs-card-kicker-blue">Kanban tracker</div>
+    <div class="slabs-card-title">Fizzy</div>
+    <div class="slabs-card-desc">28 slabs and 2 jobs. Passwordless magic links, Bearer API tokens, native dialog modals with Idiomorph, and signed webhooks.</div>
+  </a>
+  <a class="slabs-card" href="https://github.com/sogamoso/slabs-examples/tree/main/writebook">
+    <div class="slabs-card-kicker slabs-card-kicker-blue">Publishing</div>
+    <div class="slabs-card-title">Writebook</div>
+    <div class="slabs-card-desc">25 slabs and 1 job. Markdown pages, picture uploads, SHA-256 conflict checks, fractional ordering, and porter FTS5 search.</div>
+  </a>
+</div>
+
+## Read the doctrine and dive deeper
+
+Understand why Slabs rejects MVC layers, hidden callbacks, and Node build chains, or look up exact APIs and system tables.
+
+<div class="slabs-grid">
+  <a class="slabs-card" href="explanation/doctrine.html">
+    <div class="slabs-card-kicker">Doctrine</div>
+    <div class="slabs-card-title">The Slabs doctrine</div>
+    <div class="slabs-card-desc">Eight architectural rules that keep endpoints local, transactions explicit, builds fast, and rollbacks predictable.</div>
+  </a>
+  <a class="slabs-card" href="reference/crates-and-appctx.html">
+    <div class="slabs-card-kicker slabs-card-kicker-blue">Reference</div>
+    <div class="slabs-card-title">Crates, AppCtx, CLI, and system tables</div>
+    <div class="slabs-card-desc">Exact signatures for all 16 crates, CLI subcommands, environment variables, built-in routes, middleware, and error codes.</div>
+  </a>
+</div>
+
+## For AI agents
+
+Point your coding agent directly at the plain-text index, the single-file Markdown handbook, or any page's raw Markdown source under `raw/`.
 
 <div class="slabs-agent-bar">
-  <span>Point your coding agent directly at the static plain-text handbook or structured index.</span>
+  <span>Static Markdown exports are generated on every build for direct context loading.</span>
   <div class="slabs-actions">
     <a class="slabs-btn" href="llms.txt">llms.txt</a>
     <a class="slabs-btn" href="llms-full.txt">llms-full.txt</a>
+    <a class="slabs-btn" href="raw/explanation/doctrine.md">raw/doctrine.md</a>
   </div>
 </div>
