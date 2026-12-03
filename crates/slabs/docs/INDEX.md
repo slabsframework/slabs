@@ -10,7 +10,7 @@ Read any topic directly with `slabs docs read <topic>` or open the files below.
 ## Getting Started
 
 - `getting-started/first-app.md`: Build your first Slabs app in 10 minutes
-- `getting-started/principles.md`: The Slabs principles
+- `getting-started/principles.md`: Architectural principles
 - `getting-started/directory-structure.md`: Directory structure and Transaction Scripts
 - `getting-started/development.md`: Development, checks, and CI
 - `getting-started/deployment.md`: Deployment and PWA

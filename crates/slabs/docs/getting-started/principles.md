@@ -1,4 +1,4 @@
-# The Slabs principles
+# Architectural principles
 
 These are the core engineering choices behind Slabs: why we made them, what you get out of them, and the conventions to follow when building web applications with the framework.
 
