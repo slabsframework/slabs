@@ -157,11 +157,15 @@ pre,
   font-family: var(--slabs-font-mono) !important;
 }
 
+.content {
+  padding-bottom: 0 !important;
+}
+
 .content main {
   font-size: 16px;
   line-height: 1.72;
   padding-top: 24px;
-  padding-bottom: 64px;
+  padding-bottom: 24px;
 }
 
 .content p,
@@ -273,36 +277,44 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  margin: 0 12px 0 0;
 }
 
-.menu-bar .right-buttons #git-repository-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 30px;
-  width: 30px;
-  padding: 0;
-  line-height: 1;
-}
-
-.slabs-topbar-controls .slabs-search-toggle {
+.slabs-topbar-controls .slabs-search-toggle,
+.slabs-topbar-controls .slabs-git-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 30px;
   height: 30px;
-  padding: 0;
-  margin: 0;
+  padding: 0 !important;
+  margin: 0 !important;
   border-radius: 6px;
   border: 1px solid var(--slabs-border);
   background: var(--slabs-surface);
   color: var(--fg);
-  line-height: 1;
+  line-height: 1 !important;
+  text-decoration: none !important;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
+.slabs-topbar-controls .slabs-search-toggle .fa-svg,
+.slabs-topbar-controls .slabs-git-link .fa-svg,
+.slabs-topbar-controls .slabs-git-link i {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0 !important;
+  margin: 0 !important;
+  line-height: 1 !important;
+}
+
 .slabs-topbar-controls .slabs-search-toggle:hover,
-.slabs-topbar-controls .slabs-search-toggle:focus-visible {
+.slabs-topbar-controls .slabs-search-toggle:focus-visible,
+.slabs-topbar-controls .slabs-git-link:hover,
+.slabs-topbar-controls .slabs-git-link:focus-visible {
   background: var(--slabs-surface-hover);
   border-color: var(--slabs-accent);
   color: var(--slabs-heading);
@@ -313,7 +325,7 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin-right: 4px;
+  margin-right: 0;
 }
 
 .slabs-home-link {
@@ -621,9 +633,7 @@ nav.nav-wrapper {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-  margin-top: 48px;
-  padding-top: 24px;
-  border-top: 1px solid var(--slabs-border);
+  margin-top: 44px;
 }
 
 .slabs-page-nav-card {
@@ -671,8 +681,9 @@ nav.nav-wrapper {
 }
 
 .slabs-doc-footer {
-  margin-top: 36px;
-  padding-top: 20px;
+  margin-top: 28px;
+  padding-top: 22px;
+  border-top: 1px solid var(--slabs-border);
   text-align: center;
   font-size: 14px;
   color: var(--slabs-muted);

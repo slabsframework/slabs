@@ -81,6 +81,11 @@ emit_section "Reference" \
 
 echo "Generated $LLMS_TXT, $LLMS_FULL, and raw Markdown copies in $BOOK_DIR/raw/"
 
+if [ "${SLABS_SKIP_PDF:-0}" != "1" ] && [ -f "scripts/build-pdf.sh" ]; then
+    PDF_LABEL="${SLABS_PDF_VERSION:-v0.9.0}"
+    sh scripts/build-pdf.sh "$BOOK_DIR" "$PDF_LABEL"
+fi
+
 if [ -f "versions.json" ]; then
     cp "versions.json" "$BOOK_DIR/versions.json"
 fi
@@ -170,7 +175,15 @@ build_version() {
         if [ "$dest_dir" != "$ABS_BOOK_DIR" ]; then
             target_base="$BASE_URL/$ver"
         fi
-        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_DOCS_BASE_URL="$target_base" sh scripts/build-llms.sh "$dest_dir")
+        # Ensure current build-pdf.sh is available even for archived tags
+        if [ -f "scripts/build-pdf.sh" ]; then
+            mkdir -p "$tmp_dir/scripts"
+            cp -f "scripts/build-pdf.sh" "$tmp_dir/scripts/build-pdf.sh"
+        fi
+        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_PDF_VERSION="$ver" SLABS_DOCS_BASE_URL="$target_base" sh scripts/build-llms.sh "$dest_dir")
+        if [ ! -f "$dest_dir/slabs-docs.pdf" ] && [ -f "scripts/build-pdf.sh" ]; then
+            sh scripts/build-pdf.sh "$dest_dir" "$ver"
+        fi
     else
         mkdir -p "$dest_dir/raw"
         for item in introduction.md getting-started basics database security operations reference tutorials how-to explanation; do
@@ -178,6 +191,9 @@ build_version() {
                 cp -R "$tmp_dir/docs/$item" "$dest_dir/raw/"
             fi
         done
+        if [ -f "scripts/build-pdf.sh" ]; then
+            sh scripts/build-pdf.sh "$dest_dir" "$ver"
+        fi
     fi
 
     rm -rf "$tmp_dir"

@@ -337,19 +337,25 @@
       var linksRow = document.createElement("p");
       linksRow.className = "slabs-doc-footer-links";
 
-      var llmsHref = (loc.versionRoot || "") + "/llms.txt";
-      var pdfHref = (loc.versionRoot || "") + "/print.html";
+      var pageRawPath = resolveDocSourcePath(loc.pagePath).replace(/^docs\//, "");
+      var pageLlmsHref = (loc.versionRoot || "") + "/raw/" + pageRawPath;
+      var fullLlmsHref = (loc.versionRoot || "") + "/llms-full.txt";
+      var pdfHref = (loc.versionRoot || "") + "/slabs-docs.pdf";
 
       var items = [
-        { text: "Crate", href: CRATE_URL },
-        { text: "View llms.txt", href: llmsHref },
-        { text: "Download PDF version", href: pdfHref },
+        { text: "Crates.io", href: CRATE_URL },
+        { text: "View this page's llms.txt", href: pageLlmsHref },
+        { text: "View llms-full.txt", href: fullLlmsHref },
+        { text: "Download PDF version", href: pdfHref, download: "slabs-docs.pdf" },
       ];
 
       items.forEach(function (item) {
         var a = document.createElement("a");
         a.href = item.href;
         a.textContent = item.text;
+        if (item.download) {
+          a.setAttribute("download", item.download);
+        }
         linksRow.appendChild(a);
       });
 
@@ -362,12 +368,7 @@
       mdbookLink.textContent = "mdBook";
       metaRow.appendChild(mdbookLink);
 
-      metaRow.appendChild(document.createTextNode(" (" + MDBOOK_VERSION + ") for the "));
-
-      var rustLink = document.createElement("a");
-      rustLink.href = "https://www.rust-lang.org/";
-      rustLink.textContent = "Rust programming language";
-      metaRow.appendChild(rustLink);
+      metaRow.appendChild(document.createTextNode(" (" + MDBOOK_VERSION + ")"));
 
       footer.appendChild(linksRow);
       footer.appendChild(metaRow);
@@ -376,11 +377,16 @@
   }
 
   function init() {
-    // Remove mdBook's multi-theme picker, edit pencil button, and top-bar print icon from the DOM.
+    // Remove mdBook's multi-theme picker, edit pencil button, and top-bar print icon (and their wrapper links) from the DOM.
     ["mdbook-theme-toggle", "mdbook-theme-list", "git-edit-button", "print-button"].forEach(
       function (id) {
         var el = document.getElementById(id);
-        if (el) el.remove();
+        if (!el) return;
+        if ((id === "git-edit-button" || id === "print-button") && el.parentElement && el.parentElement.tagName === "A") {
+          el.parentElement.remove();
+        } else {
+          el.remove();
+        }
       }
     );
 
@@ -408,6 +414,15 @@
 
       var themeToggle = createThemeToggle();
       controls.appendChild(themeToggle);
+
+      var gitRepoEl =
+        document.getElementById("git-repository-button") ||
+        rightButtons.querySelector('a[href*="github.com/sogamoso/slabs-docs"]');
+      var gitRepoLink = gitRepoEl ? gitRepoEl.closest("a") || gitRepoEl : null;
+      if (gitRepoLink) {
+        gitRepoLink.classList.add("slabs-git-link");
+        controls.appendChild(gitRepoLink);
+      }
 
       rightButtons.insertBefore(controls, rightButtons.firstChild);
 
