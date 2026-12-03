@@ -44,7 +44,7 @@ This documentation covers Slabs `v0.8.0`. Use the version selector in the top ba
 
 - Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.
 - Framework source lives at [sogamoso/slabs](https://github.com/sogamoso/slabs).
-- Example applications live at [sogamoso/slabs-examples](https://github.com/sogamoso/slabs-examples).
+- Reference applications live at [sogamoso/slabs-reference-apps](https://github.com/sogamoso/slabs-reference-apps).
 - Documentation source lives at [sogamoso/slabs-docs](https://github.com/sogamoso/slabs-docs).
 
 ## Machine-readable exports for AI agents

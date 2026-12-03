@@ -59,7 +59,7 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (`slabs 
 2. **Always run `slabs fmt` instead of `cargo fmt` alone.** Because `slabs/` and `jobs/` are loaded via `include!(concat!(env!("OUT_DIR"), "/discovered_slabs.rs"))`, `cargo fmt` does not traverse them. Run `slabs fmt` (or `slabs fmt --check`) in Slabs applications to format both the crate and every discovered slab and job file.
 3. **Two-tier Clippy and idiomatic Rust policy:**
    - **Core crates (`crates/*`):** Inherit `[workspace.lints]` with `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, and `clippy::pedantic`. Every public item must have concise Rustdocs, every public type must implement `Debug`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` must pass.
-   - **Apps (`slabs new app` and `slabs-examples`):** Use gentle guardrails (`unsafe_code = "forbid"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`).
+   - **Apps (`slabs new app` and `slabs-reference-apps`):** Use gentle guardrails (`unsafe_code = "forbid"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`).
 
 ## Commands
 
@@ -111,7 +111,7 @@ Every framework release must be verified and dogfooded across all three reposito
    - Commit, tag `vX.Y.Z`, push `main` and the tag, and publish the GitHub Release (which triggers CI and the idempotent topological publish to crates.io).
 2. **`sogamoso/slabs-docs` (documentation site):**
    - Update affected docs pages, rebuild with `mise exec -- mdbook build && sh scripts/build-llms.sh book`, verify 0 broken internal links, commit, and push to deploy GitHub Pages.
-3. **`sogamoso/slabs-examples` (mandatory dogfooding):**
+3. **`sogamoso/slabs-reference-apps` (mandatory dogfooding):**
    - Upgrade `campfire`, `fizzy`, and `writebook` to the new release (crates.io `version = "X.Y.Z"` once live, or `tag = "vX.Y.Z"` until crates.io finishes publishing).
-   - Adopt new framework capabilities and guardrails in the example apps (for example, regenerating `schema.sql`, using new APIs, removing obsolete workarounds).
-   - Run the new `slabs check --no-docs --strict-explain` against the full `slabs-examples` workspace, verify all tests and Clippy pass, commit, push, and confirm CI is green.
+   - Adopt new framework capabilities and guardrails in the reference apps (for example, regenerating `schema.sql`, using new APIs, removing obsolete workarounds).
+   - Run the new `slabs check --no-docs --strict-explain` inside each standalone app directory (`campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.
