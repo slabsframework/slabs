@@ -4,6 +4,20 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-04
+
+### Added
+
+- **Dedicated off-path SQLite WAL checkpointer (`slabs-db`, `slabs-framework`):** File-backed writer pools now set `PRAGMA wal_autocheckpoint = 0` so HTTP writes never stall on inline checkpoints. Added `WalCheckpointStats`, `Db::checkpoint_passive`, `Db::checkpoint_restart`, and `Db::spawn_wal_checkpointer_with_shutdown` (running `PASSIVE` at 4 MiB and `RESTART` at 40 MiB on a dedicated 1-connection pool), automatically spawned by `SlabsApp::serve` and verified under 32-writer / 20-reader contention.
+- **Injectable `Clock` across `AppCtx` (`slabs-core`, `slabs-auth`, `slabs-cache`, `slabs-jobs`, `slabs-http`, `slabs-framework`):** Added `Clock` (`system`, `fixed`, `now`, `now_rfc3339`, `advance`, `set`, `reset`) exposed on `ctx.clock`, `slabs::Clock`, and `slabs::prelude::Clock`, and wired into session expiry, cache TTLs, and delayed job scheduling.
+- **Time-travel & side-effect test helpers (`slabs-test`):** Added `TestApp::advance_time(Duration)`, `TestApp::enqueued_jobs()`, `TestApp::audit_entries(limit)`, and `slabs_test::eventually(timeout, condition)` for deterministic tests without fixed sleeps.
+- **Stricter Clippy & `slabs check` guardrails (`slabs-cli`):** `slabs new app` now denies `let_underscore_must_use`, `unused_result_ok`, and `core::result::Result::unwrap_or_default` (via `clippy.toml` with a prescriptive `reason`), configures `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), and `slabs check` adds `junk-drawer-module` (Error), `oversized-slab` (Warning, >600 non-test lines), and `test-sleep` (Warning).
+- **Workspace MSRV & API-compat Clippy config (`clippy.toml`, `Cargo.toml`):** Added root `clippy.toml` (`msrv = "1.85"`, `avoid-breaking-exported-api = true`), `unexpected_cfgs` (`cfg(docsrs)`), and `flate2` `zlib-rs` + `runtime_detection` for SIMD-accelerated HTTP gzip compression.
+
+### Fixed
+
+- **Clean starter `schema.sql` (`slabs-cli`):** `slabs new app` now writes the canonical empty domain schema snapshot matching `Db::dump_schema_sql()`, so newly generated apps pass `slabs check --no-docs` immediately with zero `[SCHEMA]` drift.
+
 ## [0.11.0] - 2026-12-04
 
 ### Added

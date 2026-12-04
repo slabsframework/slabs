@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -61,19 +61,19 @@ debug = false
 
 [workspace.dependencies]
 # Internal crates (version + path required for crates.io workspace publishing)
-slabs-core = { version = "0.11.0", path = "crates/slabs-core" }
-slabs-db = { version = "0.11.0", path = "crates/slabs-db" }
-slabs-auth = { version = "0.11.0", path = "crates/slabs-auth" }
-slabs-html = { version = "0.11.0", path = "crates/slabs-html" }
-slabs-jobs = { version = "0.11.0", path = "crates/slabs-jobs" }
-slabs-mail = { version = "0.11.0", path = "crates/slabs-mail" }
-slabs-storage = { version = "0.11.0", path = "crates/slabs-storage" }
-slabs-cache = { version = "0.11.0", path = "crates/slabs-cache" }
-slabs-realtime = { version = "0.11.0", path = "crates/slabs-realtime" }
-slabs-webhooks = { version = "0.11.0", path = "crates/slabs-webhooks" }
-slabs-assets = { version = "0.11.0", path = "crates/slabs-assets" }
-slabs-http = { version = "0.11.0", path = "crates/slabs-http" }
-slabs-test = { version = "0.11.0", path = "crates/slabs-test" }
+slabs-core = { version = "0.12.0", path = "crates/slabs-core" }
+slabs-db = { version = "0.12.0", path = "crates/slabs-db" }
+slabs-auth = { version = "0.12.0", path = "crates/slabs-auth" }
+slabs-html = { version = "0.12.0", path = "crates/slabs-html" }
+slabs-jobs = { version = "0.12.0", path = "crates/slabs-jobs" }
+slabs-mail = { version = "0.12.0", path = "crates/slabs-mail" }
+slabs-storage = { version = "0.12.0", path = "crates/slabs-storage" }
+slabs-cache = { version = "0.12.0", path = "crates/slabs-cache" }
+slabs-realtime = { version = "0.12.0", path = "crates/slabs-realtime" }
+slabs-webhooks = { version = "0.12.0", path = "crates/slabs-webhooks" }
+slabs-assets = { version = "0.12.0", path = "crates/slabs-assets" }
+slabs-http = { version = "0.12.0", path = "crates/slabs-http" }
+slabs-test = { version = "0.12.0", path = "crates/slabs-test" }
 
 # Async & HTTP
 axum = { version = "0.8", features = ["ws", "multipart"] }

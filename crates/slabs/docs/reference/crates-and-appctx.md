@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.11.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.12.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
 
 ## Rustdoc API reference
 
@@ -93,7 +93,7 @@ Enable image decoding and thumbnail resizing by turning on the `images` feature 
 
 ```toml
 [dependencies]
-slabs = { package = "slabs-framework", version = "0.11", features = ["images"] }
+slabs = { package = "slabs-framework", version = "0.12", features = ["images"] }
 ```
 
 With `images` enabled, `ctx.storage.put_resized_image(filename, data, max_width, max_height)` decodes uploaded bytes on a blocking worker thread, scales the image to fit within `max_width` by `max_height` while keeping aspect ratio, re-encodes as PNG, normalizes the filename extension to `.png`, and saves it through `Storage::put`.

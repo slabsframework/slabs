@@ -1,4 +1,4 @@
-# Slabs v0.11.0 offline documentation
+# Slabs v0.12.0 offline documentation
 
 Bundled Markdown guides matching the exact `slabs-framework` version pinned in `Cargo.lock`.
 Read any topic directly with `slabs docs read <topic>` or open the files below.
