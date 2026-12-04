@@ -16,6 +16,32 @@ In Slabs, the server owns the database, validation, authorization, and HTML rend
 4. HTMX 2, SSE, and Idiomorph (`/_slabs/vendor/htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`) drive partial page updates (`hx-get`, `hx-post`, `hx-target`, `hx-push-url`), out-of-band updates (`htmx::oob`, `htmx::oob_replace`, `htmx::oob_delete`), live server pushes (`sse-connect`, `sse-swap`), and DOM diffing (`hx-swap="morph:innerHTML"`). `html::document` enables `hx-ext="morph"` on `<body>` and links `/_slabs/vendor/basecoat.min.css` in `<head>`.
 5. Alpine.js 3 (`/_slabs/vendor/alpine.min.js`) and native HTML elements handle transient browser-only state such as keyboard shortcuts (`@keydown.window`), dropdown toggles, and copy buttons. Modals and popovers use native `<dialog>` and the HTML `popover` attribute instead of custom focus-trap libraries.
 
+## Build pages with `html::Page`, `slabs new slab --html`, and `slabs/_layout.rs`
+
+Scaffold a server-rendered HTML or HTMX fragment slab directly with `--html`:
+
+```bash
+slabs new slab products list_products --method get --path /products --html
+slabs new slab products create_product --method post --path /products --html
+```
+
+Use `html::Page` when you need to customize `<html lang>`, theme (`html::Theme::Dark`, `html::Theme::Light`, or `html::Theme::System`), `<meta name="theme-color">`, `<meta name="description">`, or `<body>` classes while keeping strict CSP compliance and zero inline scripts or styles:
+
+```rust
+let page = html::Page::new("Store", body)
+    .lang("en")
+    .theme(html::Theme::Light)
+    .theme_color("#D34516")
+    .description("Handmade camp gear")
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render();
+```
+
+`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` with the default dark theme.
+
+When several features share an application-wide shell (such as a navigation bar or footer), place that helper in `slabs/_layout.rs` instead of creating a `views/` directory. `slabs-build` declares top-level `_`-prefixed files in `slabs/` as `pub mod _layout;` inside `discovered_slabs` without registering any route, so any slab can call `crate::discovered_slabs::_layout::shell(...)`.
+
 ## Safe JSON embedding and guarded redirects
 
 Two `slabs-html` helpers prevent common frontend injection and redirect bugs:
@@ -27,7 +53,7 @@ Two `slabs-html` helpers prevent common frontend injection and redirect bugs:
 
 A single slab can serve both full browser navigations and partial HTMX swaps by checking `htmx::is_htmx(&headers)`:
 
-- On a normal browser request, return the full `html::document(...)` shell with sidebar, navigation bar, and article content.
+- On a normal browser request, return the full `html::Page` (or `html::document(...)`) shell with sidebar, navigation bar, and article content.
 - On an HTMX click (`HX-Request: true` with `hx-target="#doc-article"` and `hx-push-url="true"`), return only the `<article>` fragment plus an `htmx::oob_replace` for the sidebar active link or document `<title>`.
 
 Direct URLs, browser back/forward buttons, and search engine crawlers work cleanly because every link is a standard `<a href="...">` upgraded with `hx-get`.

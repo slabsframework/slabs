@@ -101,7 +101,7 @@ Never call `.unwrap()` or `.expect()` in handler code outside `#[cfg(test)]`; `s
 
 ## Share feature-local helpers without creating `models/`
 
-Duplicate small `SELECT` queries and DTO structs freely across slabs. When two slabs in the same feature share a security invariant or multi-step write state machine, put the shared function in `slabs/<feature>/_helpers.rs`. Files prefixed with `_` are ignored by `slabs-build` discovery and imported locally with `super::_helpers::...`.
+Duplicate small `SELECT` queries and DTO structs freely across slabs. When two slabs in the same feature share a security invariant or multi-step write state machine, put the shared function in `slabs/<feature>/_helpers.rs`. `slabs-build` declares `_`-prefixed files inside `slabs/<feature>/` as `pub mod _helpers;` (imported via `super::_helpers::...`) and top-level `_`-prefixed files in `slabs/` (such as `slabs/_layout.rs`) as `pub mod _layout;` (imported via `crate::discovered_slabs::_layout::...`) without registering them as routes.
 
 ## Co-locate tests in the same file
 

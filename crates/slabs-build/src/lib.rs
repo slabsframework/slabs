@@ -5,7 +5,7 @@
 //! - [`discover`]: a single-call `build.rs` entry point that scans `slabs/<feature>/*.rs` and
 //!   `jobs/*.rs` under `CARGO_MANIFEST_DIR` and writes `$OUT_DIR/discovered_slabs.rs`.
 //! - Generated items in `$OUT_DIR/discovered_slabs.rs` (included via `slabs::discover_slabs!()`):
-//!   - `pub mod discovered_slabs`: one submodule per feature directory containing `#[path = "..."] pub mod <stem>;` for each discovered slab and any `_`-prefixed feature-local helper module (such as `_helpers.rs`).
+//!   - `pub mod discovered_slabs`: any top-level `_`-prefixed helper modules in `slabs/` (such as `slabs/_layout.rs`) plus one submodule per feature directory containing `#[path = "..."] pub mod <stem>;` for each discovered slab and any `_`-prefixed feature-local helper module (such as `_helpers.rs`).
 //!   - `pub mod discovered_jobs`: `#[path = "..."] pub mod <stem>;` for each discovered job.
 //!   - `pub fn collect_slabs() -> Vec<::slabs::SlabDef>`: calls `slab()` on every discovered slab in sorted order (excluding `_`-prefixed helper modules).
 //!   - `pub fn collect_jobs() -> Vec<::slabs::JobDef>`: calls `job()` on every discovered job in sorted order.
@@ -19,6 +19,9 @@
 //!   `pub fn schedule() -> ScheduleDef` to auto-register a recurring schedule via `collect_schedules()`.
 //! - Feature names and slab/job file stems must match `^[a-z][a-z0-9_]*$` and must not be Rust strict or
 //!   reserved keywords.
+//! - `_`-prefixed `.rs` files at the root of `slabs/` (such as `slabs/_layout.rs`) are declared as
+//!   `pub mod _layout;` inside `discovered_slabs` so any slab can import them via
+//!   `crate::discovered_slabs::_layout::...`, without calling `slab()` or registering them in `collect_slabs()`.
 //! - `_`-prefixed `.rs` files inside `slabs/<feature>/` (such as `slabs/<feature>/_helpers.rs`) are
 //!   declared as `pub mod _helpers;` inside `discovered_slabs::<feature>` so sibling slabs can import
 //!   them via `super::_helpers::...`, without calling `slab()` or registering them in `collect_slabs()`.
@@ -109,6 +112,7 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
     out.rerun_paths.push(validate_cargo_path(&slabs_root)?);
     out.rerun_paths.push(validate_cargo_path(&jobs_root)?);
 
+    let mut root_helpers: Vec<(String, PathBuf)> = Vec::new();
     let mut features: BTreeMap<String, DiscoveredFeature> = BTreeMap::new();
     if let Some(slabs_dir) = check_non_symlink_dir(&slabs_root, &canonical_manifest, &mut out)? {
         let mut entries: Vec<PathBuf> = fs::read_dir(&slabs_dir)
@@ -121,7 +125,30 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
             let Some(feature_name) = feature_dir.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if feature_name.starts_with('.') || feature_name.starts_with('_') {
+            if feature_name.starts_with('.') {
+                continue;
+            }
+            if feature_name.starts_with('_') {
+                let Ok(meta) = fs::symlink_metadata(&feature_dir) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    out.warnings.push(format!(
+                        "slabs-build: skipping symlink `{}`",
+                        sanitize_warning(&feature_dir.display().to_string())
+                    ));
+                    continue;
+                }
+                if meta.file_type().is_file()
+                    && feature_dir.extension().and_then(|e| e.to_str()) == Some("rs")
+                {
+                    if let Some(stem) = feature_dir.file_stem().and_then(|s| s.to_str()) {
+                        validate_helper_ident(stem, &feature_dir)?;
+                        ensure_within_manifest(&feature_dir, &canonical_manifest)?;
+                        out.rerun_paths.push(validate_cargo_path(&feature_dir)?);
+                        root_helpers.push((stem.to_string(), feature_dir));
+                    }
+                }
                 continue;
             }
             let Some(canonical_feature_dir) =
@@ -250,6 +277,11 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
         "/// Auto-discovered HTTP Transaction Script modules (`slabs/<feature>/*.rs`).\n",
     );
     code.push_str("pub mod discovered_slabs {\n");
+    for (stem, path) in &root_helpers {
+        let _ = writeln!(code, "    /// App-level shared helper module `{stem}`.");
+        let _ = writeln!(code, "    #[path = {:?}]", normalize_path(path));
+        let _ = writeln!(code, "    pub mod {stem};");
+    }
     for (feature, discovered) in &features {
         let _ = writeln!(
             code,
@@ -919,6 +951,37 @@ pub fn schedule() {}
             .iter()
             .any(|path| path.ends_with("slabs/rooms/_helpers.rs")
                 || path.ends_with("slabs\\rooms\\_helpers.rs")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declares_root_layout_helper_module_without_registering_in_collect_slabs() {
+        let root = make_temp_dir("root_layout");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(root.join("slabs/pages")).unwrap();
+
+        fs::write(
+            root.join("slabs/_layout.rs"),
+            "pub fn shell(title: &str) -> String { title.to_string() }",
+        )
+        .unwrap();
+        fs::write(root.join("slabs/pages/show_home.rs"), "pub fn slab() {}").unwrap();
+
+        let res = discover_in(&root, &out).unwrap();
+        assert!(res.code.contains(
+            "pub mod discovered_slabs {\n    /// App-level shared helper module `_layout`."
+        ));
+        assert!(res.code.contains("    pub mod _layout;"));
+        assert!(res
+            .code
+            .contains("discovered_slabs::pages::show_home::slab(),"));
+        assert!(!res.code.contains("_layout::slab()"));
+        assert!(res
+            .rerun_paths
+            .iter()
+            .any(|path| path.ends_with("slabs/_layout.rs") || path.ends_with("slabs\\_layout.rs")));
 
         let _ = fs::remove_dir_all(&root);
     }

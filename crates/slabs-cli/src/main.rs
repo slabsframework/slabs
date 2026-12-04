@@ -243,6 +243,9 @@ enum NewKind {
         method: HttpMethod,
         #[arg(long)]
         path: Option<String>,
+        /// Generate a Maud + HTMX server-rendered HTML slab instead of a JSON endpoint
+        #[arg(long)]
+        html: bool,
     },
     /// Create a zero-JS, user-owned multipart bug-report slab (`slabs/<feature>/<name>.rs`)
     BugReport {
@@ -433,10 +436,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 name,
                 method,
                 path,
+                html,
             } => {
                 validate_rust_ident(&feature)?;
                 validate_rust_ident(&name)?;
-                let route_path = path.unwrap_or_else(|| format!("/api/{feature}/{name}"));
+                let route_path = path.unwrap_or_else(|| {
+                    if html {
+                        format!("/{feature}/{name}")
+                    } else {
+                        format!("/api/{feature}/{name}")
+                    }
+                });
                 validate_route_path(&route_path)?;
                 let dir = cli.app_dir.join("slabs").join(&feature);
                 fs::create_dir_all(&dir)?;
@@ -445,7 +455,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err(format!("slab already exists: {}", target.display()).into());
                 }
 
-                let template = render_slab_template(&feature, &name, method, &route_path);
+                let template = if html {
+                    render_html_slab_template(&feature, &name, method, &route_path)
+                } else {
+                    render_slab_template(&feature, &name, method, &route_path)
+                };
                 fs::write(&target, template)?;
                 println!("Created slab: {}", target.display());
             }
@@ -901,6 +915,188 @@ mod tests {{
             .uri("{route_path}")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from("{{}}"))
+            .unwrap();
+        let res = app.request(req).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }}
+}}
+"#
+        )
+    }
+}
+
+fn render_html_slab_template(
+    feature: &str,
+    name: &str,
+    method: HttpMethod,
+    route_path: &str,
+) -> String {
+    let method_lower = method.as_str();
+    let axum_method = method.axum_const();
+
+    if method == HttpMethod::Get {
+        format!(
+            r#"use axum::{{
+    extract::State,
+    http::HeaderMap,
+    response::{{IntoResponse, Response}},
+}};
+use axum_extra::extract::CookieJar;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {{
+    SlabDef::get("{route_path}", handle)
+        .name("{feature}.{name}")
+        .summary("TODO: describe {feature}.{name}")
+}}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> SlabResult<Response> {{
+    let session = ctx.auth.require_session(&jar).await?;
+    // Enforce resource ownership or role checks against `session.user_id` before returning data.
+    tracing::debug!(user_id = %session.user_id, "handling {feature}.{name}");
+    let _reader = ctx.db.reader();
+
+    let fragment = maud! {{
+        section id="{feature}-{name}" class="space-y-4" {{
+            h1 class="text-2xl font-bold" {{ "{name}" }}
+            p class="text-muted-foreground" {{ "TODO: render {feature}.{name} content." }}
+        }}
+    }};
+
+    if htmx::is_htmx(&headers) {{
+        return Ok(fragment.into_response());
+    }}
+
+    let page = html::Page::new(
+        "{name}",
+        maud! {{
+            main class="mx-auto max-w-3xl px-6 py-10 space-y-6" {{
+                (fragment)
+            }}
+        }},
+    )
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls());
+
+    Ok(page.into_response())
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[tokio::test]
+    async fn requires_authentication() {{
+        let app = crate::test_app().await;
+        app.get("{route_path}").await.assert_unauthorized();
+    }}
+}}
+"#
+        )
+    } else if method == HttpMethod::Delete {
+        format!(
+            r#"use axum::{{extract::State, http::StatusCode}};
+use axum_extra::extract::CookieJar;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {{
+    SlabDef::delete("{route_path}", handle)
+        .name("{feature}.{name}")
+        .summary("TODO: describe {feature}.{name}")
+}}
+
+async fn handle(State(ctx): State<AppCtx>, jar: CookieJar) -> SlabResult<(StatusCode, Markup)> {{
+    let session = ctx.auth.require_session(&jar).await?;
+    // Enforce resource ownership or role checks against `session.user_id` before mutating state.
+    tracing::debug!(user_id = %session.user_id, "handling {feature}.{name}");
+    let mut tx = ctx.db.begin().await?;
+
+    // Write self-contained parameterized SQL here using `sqlx::query` / `sqlx::query_as`.
+    tx.commit().await?;
+
+    Ok((StatusCode::OK, maud! {{}}))
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[tokio::test]
+    async fn requires_authentication() {{
+        let app = crate::test_app().await;
+        app.delete_with_cookie("{route_path}", "")
+            .await
+            .assert_unauthorized();
+    }}
+}}
+"#
+        )
+    } else {
+        let success_status = if method == HttpMethod::Post {
+            "StatusCode::CREATED"
+        } else {
+            "StatusCode::OK"
+        };
+        format!(
+            r#"use axum::{{extract::State, http::StatusCode, Form}};
+use axum_extra::extract::CookieJar;
+use serde::Deserialize;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {{
+    SlabDef::{method_lower}("{route_path}", handle)
+        .name("{feature}.{name}")
+        .summary("TODO: describe {feature}.{name}")
+}}
+
+#[derive(Debug, Deserialize)]
+pub struct Input {{
+    pub title: String,
+}}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    Form(input): Form<Input>,
+) -> SlabResult<(StatusCode, Markup)> {{
+    let session = ctx.auth.require_session(&jar).await?;
+    // Enforce resource ownership or role checks against `session.user_id` before mutating state.
+    tracing::debug!(user_id = %session.user_id, "handling {feature}.{name}");
+
+    let title = input.title.trim().to_string();
+    let mut v = Validate::new();
+    v.required("title", &title);
+    v.finish()?;
+
+    let mut tx = ctx.db.begin().await?;
+    // Write self-contained parameterized SQL here using `sqlx::query` / `sqlx::query_as`.
+    tx.commit().await?;
+
+    Ok((
+        {success_status},
+        maud! {{
+            article class="card p-4" {{
+                p class="font-medium" {{ (title) }}
+            }}
+        }},
+    ))
+}}
+
+#[cfg(test)]
+mod tests {{
+    use axum::{{
+        body::Body,
+        http::{{header, Method, Request, StatusCode}},
+    }};
+
+    #[tokio::test]
+    async fn requires_authentication() {{
+        let app = crate::test_app().await;
+        let req = Request::builder()
+            .method(Method::{axum_method})
+            .uri("{route_path}")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("title=Test"))
             .unwrap();
         let res = app.request(req).await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED);
@@ -8191,6 +8387,8 @@ Place the file at `slabs/<feature>/<action>.rs` (for example `slabs/cards/create
 
 ```bash
 slabs new slab <feature> <action> --method <get|post|put|patch|delete> --path <route>
+# Add --html to scaffold a Maud + HTMX server-rendered slab instead of JSON
+slabs new slab <feature> <action> --method get --path /<feature> --html
 ```
 
 Use Axum 0.8 path syntax: `{id}` for parameters and `{*path}` for wildcards. Never use `:id` or `*path`. Keep `<feature>` and `<action>` lowercase snake_case Rust identifiers.
@@ -8214,7 +8412,7 @@ Structure the file from top to bottom:
    - For large uploads and downloads, use streaming blob APIs (`ctx.storage.put_stream(...)` / `put_scoped_stream(...)` and `ctx.storage.get_stream(...)`) paired with `.max_body_bytes(...)` instead of buffering entire files in memory.
    - For shared form edits where stale saves could overwrite concurrent changes, use the opt-in **Optimistic Offline Lock** pattern: add `version INTEGER NOT NULL DEFAULT 1` to the table, run `UPDATE ... SET ..., version = version + 1 WHERE id = ? AND version = ?`, and return `SlabError::conflict("record was modified by another user")` (`409 Conflict`) when `res.rows_affected() == 0`. Skip this pattern for append-only rows, hot counters, or CRDT collaborative documents.
    - Commit with `tx.commit().await?;`.
-   - For HTML responses, render with `maud!`, `html::document(title, &ctx.assets.stylesheet_urls(), &ctx.assets.behavior_urls(), body)`, and `html::render_markdown(&untrusted_md)` for user-authored Markdown. Avoid `PreEscaped(`; if a trusted static snippet requires it, document why on the same or preceding line with `// slabs:allow-raw-html: <reason>`.
+   - For HTML responses, render with `maud!`, `html::Page::new(title, body)` (or `html::document(...)`), optional app-level chrome in `slabs/_layout.rs` (`crate::discovered_slabs::_layout::...`), and `html::render_markdown(&untrusted_md)` for user-authored Markdown. Avoid `PreEscaped(`; if a trusted static snippet requires it, document why on the same or preceding line with `// slabs:allow-raw-html: <reason>`.
 
 ## 4. Add a co-located test
 
@@ -9097,6 +9295,26 @@ ENV SLABS_ENV=development
         fs::write(
             app_dir.join("slabs/pages/list_items.rs"),
             render_slab_template("pages", "list_items", HttpMethod::Get, "/api/items"),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/pages/show_items.rs"),
+            render_html_slab_template("pages", "show_items", HttpMethod::Get, "/items"),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/pages/create_item_form.rs"),
+            render_html_slab_template("pages", "create_item_form", HttpMethod::Post, "/items"),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/pages/delete_item_form.rs"),
+            render_html_slab_template(
+                "pages",
+                "delete_item_form",
+                HttpMethod::Delete,
+                "/items/{id}",
+            ),
         )
         .unwrap();
         fs::create_dir_all(app_dir.join("slabs/support")).unwrap();

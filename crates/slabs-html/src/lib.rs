@@ -437,45 +437,186 @@ pub fn flash_banner(flash: Option<&Flash>) -> Markup {
     }
 }
 
-/// Render a complete, CSP-friendly HTML5 page around `body` using compile-time [`Markup`].
+/// Color scheme class applied to the `<html>` element by [`Page`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    /// Apply `class="dark"` on `<html>` (the default used by [`document`]).
+    #[default]
+    Dark,
+    /// Render with Basecoat's light `:root` tokens (no `dark` class on `<html>`).
+    Light,
+    /// Leave the theme unset for `prefers-color-scheme` CSS (`data-theme="system"` on `<html>`).
+    System,
+}
+
+/// Typed builder for CSP-friendly HTML5 pages rendered with compile-time [`Markup`].
 ///
-/// Emits zero inline `<style>` or inline `<script>` elements. Loads PWA manifest and theme
-/// metadata, Basecoat UI (`/_slabs/vendor/basecoat.min.css`, which includes
+/// Emits zero inline `<style>` or inline `<script>` elements. Loads PWA manifest metadata,
+/// Basecoat UI (`/_slabs/vendor/basecoat.min.css`, which includes
 /// `@view-transition { navigation: auto; }`, and `/_slabs/vendor/basecoat.min.js`), HTMX 2 with
 /// SSE and Idiomorph (`hx-ext="morph"` on `<body>`), Alpine.js 3 (`/_slabs/vendor/alpine.min.js`),
-/// and external service-worker registration (`/_slabs/vendor/sw-register.js`). Pass app-compiled
-/// Tailwind CSS v4 URLs in `stylesheets` (such as `&ctx.assets.stylesheet_urls()`) and ES module
-/// URLs in `scripts`.
-pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
-    html! {
-        (DOCTYPE)
-        html lang="en" class="dark" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                link rel="manifest" href="/manifest.webmanifest";
-                meta name="theme-color" content="#1a1b26";
-                meta name="apple-mobile-web-app-capable" content="yes";
-                title { (title) }
-                link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
-                @for href in stylesheets {
-                    link rel="stylesheet" href=(href);
+/// and external service-worker registration (`/_slabs/vendor/sw-register.js`).
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use slabs_html::{html, Page, Theme};
+///
+/// let styles = vec!["/assets/abc123/styles/app.css".to_string()];
+/// let page = Page::new("Store", html! { main { h1 { "Store" } } })
+///     .theme(Theme::Light)
+///     .theme_color("#D34516")
+///     .description("Handmade camp gear")
+///     .stylesheets(&styles)
+///     .render();
+/// ```
+#[derive(Debug)]
+pub struct Page<'a> {
+    title: String,
+    body: Markup,
+    lang: String,
+    theme: Theme,
+    theme_color: String,
+    description: Option<String>,
+    body_class: String,
+    stylesheets: &'a [String],
+    scripts: &'a [String],
+}
+
+impl<'a> Page<'a> {
+    /// Create a new HTML5 page with defaults matching [`document`].
+    #[must_use]
+    pub fn new(title: impl Into<String>, body: Markup) -> Self {
+        Self {
+            title: title.into(),
+            body,
+            lang: "en".to_string(),
+            theme: Theme::Dark,
+            theme_color: "#1a1b26".to_string(),
+            description: None,
+            body_class: "min-h-screen bg-background text-foreground antialiased".to_string(),
+            stylesheets: &[],
+            scripts: &[],
+        }
+    }
+
+    /// Set the `<html lang="...">` attribute (defaults to `"en"`).
+    #[must_use]
+    pub fn lang(mut self, lang: impl Into<String>) -> Self {
+        self.lang = lang.into();
+        self
+    }
+
+    /// Set the color scheme applied to `<html>` (defaults to [`Theme::Dark`]).
+    #[must_use]
+    pub const fn theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// Set the `<meta name="theme-color" content="...">` value (defaults to `"#1a1b26"`).
+    #[must_use]
+    pub fn theme_color(mut self, color: impl Into<String>) -> Self {
+        self.theme_color = color.into();
+        self
+    }
+
+    /// Add a `<meta name="description" content="...">` tag in `<head>`.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Override the `class` attribute on `<body>`.
+    #[must_use]
+    pub fn body_class(mut self, class: impl Into<String>) -> Self {
+        self.body_class = class.into();
+        self
+    }
+
+    /// Attach app-compiled stylesheet URLs (for example `&ctx.assets.stylesheet_urls()`).
+    #[must_use]
+    pub const fn stylesheets(mut self, stylesheets: &'a [String]) -> Self {
+        self.stylesheets = stylesheets;
+        self
+    }
+
+    /// Attach ES module script URLs (for example `&ctx.assets.behavior_urls()`).
+    #[must_use]
+    pub const fn scripts(mut self, scripts: &'a [String]) -> Self {
+        self.scripts = scripts;
+        self
+    }
+
+    /// Render the complete HTML5 document into compile-time [`Markup`].
+    #[must_use]
+    pub fn render(self) -> Markup {
+        let html_class = match self.theme {
+            Theme::Dark => Some("dark"),
+            Theme::Light | Theme::System => None,
+        };
+        let data_theme = match self.theme {
+            Theme::System => Some("system"),
+            Theme::Dark | Theme::Light => None,
+        };
+
+        html! {
+            (DOCTYPE)
+            html lang=(self.lang) class=[html_class] data-theme=[data_theme] {
+                head {
+                    meta charset="utf-8";
+                    meta name="viewport" content="width=device-width, initial-scale=1";
+                    @if let Some(ref desc) = self.description {
+                        meta name="description" content=(desc);
+                    }
+                    link rel="manifest" href="/manifest.webmanifest";
+                    meta name="theme-color" content=(self.theme_color);
+                    meta name="apple-mobile-web-app-capable" content="yes";
+                    title { (self.title) }
+                    link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
+                    @for href in self.stylesheets {
+                        link rel="stylesheet" href=(href);
+                    }
+                    script src="/_slabs/vendor/htmx.min.js" defer {}
+                    script src="/_slabs/vendor/htmx-ext-sse.js" defer {}
+                    script src="/_slabs/vendor/idiomorph-ext.min.js" defer {}
+                    script src="/_slabs/vendor/basecoat.min.js" defer {}
+                    script src="/_slabs/vendor/alpine.min.js" defer {}
+                    @for src in self.scripts {
+                        script type="module" src=(src) defer {}
+                    }
                 }
-                script src="/_slabs/vendor/htmx.min.js" defer {}
-                script src="/_slabs/vendor/htmx-ext-sse.js" defer {}
-                script src="/_slabs/vendor/idiomorph-ext.min.js" defer {}
-                script src="/_slabs/vendor/basecoat.min.js" defer {}
-                script src="/_slabs/vendor/alpine.min.js" defer {}
-                @for src in scripts {
-                    script type="module" src=(src) defer {}
+                body class=(self.body_class) hx-ext="morph" {
+                    (PreEscaped(self.body.into_string()))
+                    script src="/_slabs/vendor/sw-register.js" defer {}
                 }
-            }
-            body class="min-h-screen bg-background text-foreground antialiased" hx-ext="morph" {
-                (PreEscaped(body.into_string()))
-                script src="/_slabs/vendor/sw-register.js" defer {}
             }
         }
     }
+}
+
+impl From<Page<'_>> for Markup {
+    fn from(page: Page<'_>) -> Self {
+        page.render()
+    }
+}
+
+impl IntoResponse for Page<'_> {
+    fn into_response(self) -> Response {
+        self.render().into_response()
+    }
+}
+
+/// Render a complete, CSP-friendly HTML5 page around `body` using compile-time [`Markup`].
+///
+/// Shorthand for [`Page::new`] with default dark theme and `#1a1b26` theme color. Use [`Page`]
+/// directly when customizing `lang`, [`Theme`], `theme_color`, `description`, or `body_class`.
+pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
+    Page::new(title, body)
+        .stylesheets(stylesheets)
+        .scripts(scripts)
+        .render()
 }
 
 /// Generate a domain-separated, expiring HMAC-signed CSRF token bound to `scope`.
@@ -845,12 +986,45 @@ mod tests {
     #[test]
     fn document_is_csp_friendly_with_zero_inline_scripts_or_styles() {
         let rendered = document("Campfire", &[], &[], html! { main { "Hi" } }).into_string();
+        assert!(rendered.contains("<html lang=\"en\" class=\"dark\">"));
         assert!(rendered.contains("<link rel=\"manifest\" href=\"/manifest.webmanifest\">"));
         assert!(rendered.contains("<meta name=\"theme-color\" content=\"#1a1b26\">"));
         assert!(rendered.contains("<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">"));
         assert!(rendered.contains("<script src=\"/_slabs/vendor/sw-register.js\" defer></script>"));
         assert!(!rendered.contains("<style"));
         assert!(!rendered.contains("<script>"));
+    }
+
+    #[test]
+    fn page_builder_supports_themes_metadata_and_custom_body_class() {
+        let styles = vec!["/assets/abc/styles/app.css".to_string()];
+        let scripts = vec!["/assets/abc/behaviors/app.js".to_string()];
+
+        let light = Page::new("Store", html! { main { "Hello" } })
+            .lang("es")
+            .theme(Theme::Light)
+            .theme_color("#D34516")
+            .description("Handmade camp gear")
+            .body_class("min-h-screen bg-white text-slate-900")
+            .stylesheets(&styles)
+            .scripts(&scripts)
+            .render()
+            .into_string();
+        assert!(light.contains("<html lang=\"es\">"));
+        assert!(!light.contains("class=\"dark\""));
+        assert!(!light.contains("data-theme=\"system\""));
+        assert!(light.contains("<meta name=\"description\" content=\"Handmade camp gear\">"));
+        assert!(light.contains("<meta name=\"theme-color\" content=\"#D34516\">"));
+        assert!(light.contains("class=\"min-h-screen bg-white text-slate-900\""));
+        assert!(light.contains("href=\"/assets/abc/styles/app.css\""));
+        assert!(light.contains("src=\"/assets/abc/behaviors/app.js\""));
+
+        let system = Page::new("Docs", html! { main { "Hi" } })
+            .theme(Theme::System)
+            .render()
+            .into_string();
+        assert!(system.contains("<html lang=\"en\" data-theme=\"system\">"));
+        assert!(!system.contains("class=\"dark\""));
     }
 
     #[test]

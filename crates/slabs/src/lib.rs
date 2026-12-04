@@ -67,7 +67,7 @@ pub use slabs_db::{
     AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord, Incidents,
     Pagination,
 };
-pub use slabs_html::{json_script, redirect_external, Flash, FlashKind};
+pub use slabs_html::{json_script, redirect_external, Flash, FlashKind, Page, Theme};
 pub use slabs_http::{
     build_router, client_ip, AppCtx, ClientIp, JobDef, JobRegistry, RateLimiter, ScheduleDef,
     SlabDef,
