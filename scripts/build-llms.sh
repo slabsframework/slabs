@@ -26,8 +26,8 @@ cat <<EOF > "$LLMS_TXT"
 
 > MIT-licensed, batteries-included Rust web framework (v0.10.0) built for parallel AI agents and humans.
 
-- Site: $BASE_URL/
 - Homepage: https://sogamoso.github.io/slabs-website/
+- Docs: $BASE_URL/
 - Full concatenated handbook: $BASE_URL/llms-full.txt
 - Framework repository: https://github.com/sogamoso/slabs
 - Reference apps: https://github.com/sogamoso/slabs-reference-apps
