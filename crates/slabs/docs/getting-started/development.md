@@ -4,7 +4,7 @@ Run formatting, static security scanning, offline SQL schema validation, Clippy,
 
 ## Run the `slabs check` gate
 
-In `v0.9.0`, `slabs check` runs the complete verification pipeline in one command:
+`slabs check` runs the complete verification pipeline in one command:
 
 ```bash
 slabs check

@@ -193,7 +193,7 @@ async fn create_note_broadcasts_html_fragment() {
     let mut rx = app.ctx.realtime.subscribe("notes:global");
 
     let res = app
-        .post_form_with_cookie("/notes", "", "body=Broadcast+test")
+        .post_form("/notes", "body=Broadcast+test")
         .await;
     assert_eq!(res.status, axum::http::StatusCode::NO_CONTENT);
 

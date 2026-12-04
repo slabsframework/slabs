@@ -130,9 +130,8 @@ mod tests {
         let app = crate::test_app().await;
 
         let first = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=owner%40example.com&display_name=Store+Owner&password=correct-horse-battery",
             )
             .await;
@@ -140,18 +139,16 @@ mod tests {
         assert!(first.session_cookie().is_some());
 
         let dup = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=owner%40example.com&display_name=Duplicate&password=correct-horse-battery",
             )
             .await;
         dup.assert_status(StatusCode::CONFLICT);
 
         let second = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=member%40example.com&display_name=Shopper&password=another-strong-password",
             )
             .await;
@@ -245,26 +242,23 @@ mod tests {
     async fn signs_in_with_valid_password_and_rejects_wrong_password() {
         let app = crate::test_app().await;
 
-        app.post_form_with_cookie(
-            "/sign-up",
-            "",
-            "email=ada%40example.com&display_name=Ada&password=correct-horse-battery",
+        app.post_form(
+                "/sign-up",
+                "email=ada%40example.com&display_name=Ada&password=correct-horse-battery",
         )
         .await
         .assert_created();
 
-        app.post_form_with_cookie(
-            "/sign-in",
-            "",
-            "email=ada%40example.com&password=wrong-password",
+        app.post_form(
+                "/sign-in",
+                "email=ada%40example.com&password=wrong-password",
         )
         .await
         .assert_unauthorized();
 
         let ok = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-in",
-                "",
                 "email=ada%40example.com&password=correct-horse-battery",
             )
             .await;
@@ -408,7 +402,7 @@ mod tests {
     async fn enforces_admin_guard_and_creates_product() {
         let app = crate::test_app().await;
 
-        app.post_form_with_cookie("/products", "", "name=Mug&price_cents=1200")
+        app.post_form("/products", "name=Mug&price_cents=1200")
             .await
             .assert_unauthorized();
 
@@ -499,9 +493,8 @@ mod tests {
         app.get("/settings").await.assert_unauthorized();
 
         let sign_up = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=grace%40example.com&display_name=Grace+Hopper&password=correct-horse-battery",
             )
             .await;
@@ -574,14 +567,13 @@ mod tests {
     async fn updates_profile_and_redirects_with_flash() {
         let app = crate::test_app().await;
 
-        app.post_form_with_cookie("/settings/profile", "", "display_name=Ada")
+        app.post_form("/settings/profile", "display_name=Ada")
             .await
             .assert_unauthorized();
 
         let sign_up = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=ada%40example.com&display_name=Ada&password=correct-horse-battery",
             )
             .await;

@@ -225,18 +225,16 @@ mod tests {
     async fn sanitizes_markdown_indexes_fts_enqueues_mail_and_blocks_duplicates() {
         let app = crate::test_app().await;
 
-        app.post_form_with_cookie(
-            "/products/prd_1/reviews",
-            "",
-            "rating=5&body_md=Great+mug.",
+        app.post_form(
+                "/products/prd_1/reviews",
+                "rating=5&body_md=Great+mug.",
         )
         .await
         .assert_unauthorized();
 
         let sign_up = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=sam%40example.com&display_name=Sam&password=correct-horse-battery",
             )
             .await;

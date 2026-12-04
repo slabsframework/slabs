@@ -292,11 +292,11 @@ mod tests {
     async fn creates_product_and_rejects_blank_name() {
         let app = crate::test_app().await;
 
-        app.post_form_with_cookie("/products", "", "name=%20%20%20&price_cents=1500")
+        app.post_form("/products", "name=%20%20%20&price_cents=1500")
             .await
             .assert_unprocessable();
 
-        app.post_form_with_cookie("/products", "", "name=Cast+Iron+Mug&price_cents=2400")
+        app.post_form("/products", "name=Cast+Iron+Mug&price_cents=2400")
             .await
             .assert_created()
             .assert_contains("Cast Iron Mug");

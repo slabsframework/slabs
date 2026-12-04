@@ -128,14 +128,13 @@ mod tests {
     async fn creates_user_owned_wishlist_and_rejects_anonymous() {
         let app = crate::test_app().await;
 
-        app.post_form_with_cookie("/wishlists", "", "name=Birthday")
+        app.post_form("/wishlists", "name=Birthday")
             .await
             .assert_unauthorized();
 
         let sign_up = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=alice%40example.com&display_name=Alice&password=correct-horse-battery",
             )
             .await;
@@ -262,9 +261,8 @@ mod tests {
             .assert_unauthorized();
 
         let alice_res = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=alice%40example.com&display_name=Alice&password=correct-horse-battery",
             )
             .await;
@@ -272,9 +270,8 @@ mod tests {
         let alice = alice_res.session_cookie().expect("alice cookie");
 
         let bob_res = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=bob%40example.com&display_name=Bob&password=another-strong-password",
             )
             .await;
@@ -404,9 +401,8 @@ mod tests {
             .assert_not_found();
 
         let sign_up = app
-            .post_form_with_cookie(
+            .post_form(
                 "/sign-up",
-                "",
                 "email=nora%40example.com&display_name=Nora&password=correct-horse-battery",
             )
             .await;

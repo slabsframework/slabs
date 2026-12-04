@@ -4,6 +4,21 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-04
+
+### Added
+
+- **Typed `html::Page` builder and `html::Theme` (`slabs-html`, `slabs-framework`):** Added `Page::new(title, body)` with `.lang(...)`, `.theme(Theme::Dark | Theme::Light | Theme::System)`, `.theme_color(...)`, `.description(...)`, `.body_class(...)`, `.stylesheets(...)`, `.scripts(...)`, `.render()`, `From<Page> for Markup`, and `IntoResponse`. `html::document(...)` delegates to `Page::new` for full backwards compatibility.
+- **Auto-discovered `_`-prefixed helper modules (`slabs-build`):** `slabs_build::discover()` now declares top-level `_`-prefixed files in `slabs/` (such as `slabs/_layout.rs`, accessible via `crate::discovered_slabs::_layout::...`) and feature-local `_`-prefixed files in `slabs/<feature>/` (such as `slabs/<feature>/_helpers.rs`, accessible via `super::_helpers::...`) without registering them as routes in `collect_slabs()`.
+- **Server-rendered HTML slab scaffolding (`slabs new slab --html`):** Added `--html` to `slabs new slab` to generate Maud + `html::Page` + `htmx::is_htmx` pages for `GET` and Maud + `Form` HTMX fragment handlers for mutations (defaulting route paths to `/<feature>/<name>`).
+- **`TestApp::post_form` convenience helper (`slabs-test`):** Added `TestApp::post_form(uri, form_body)` for unauthenticated URL-encoded HTMX form requests.
+
+### Fixed
+
+- **PWA service worker path parity (`slabs-cli`):** Aligned `slabs new app`'s `slabs/pwa/service_worker.rs` route to `/sw.js` to match `slabs_html::SW_REGISTER_JS`.
+- **Per-slab body limit on generated bug reports (`slabs-cli`):** `slabs new bug-report` now attaches `.max_body_bytes(21 * 1024 * 1024)` directly to `SlabDef`.
+- **Bundled offline docs and skills (`slabs-framework`, `slabs-cli`):** Synced all 25 reorganized guides (including the four end-to-end verified Store tutorials and `getting-started/anatomy.md`) into `crates/slabs/docs/`, fixed `put_scoped_stream` in `skills/add-slab/SKILL.md`, and updated skills to reference `slabs docs read principles`.
+
 ## [0.9.0] - 2026-12-03
 
 ### Added
