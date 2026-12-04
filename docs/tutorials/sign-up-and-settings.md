@@ -34,14 +34,13 @@ DATABASE_URL="sqlite://store.db?mode=rwc" slabs db migrate
 
 ## 2. Register, sign in, and sign out
 
-Create `slabs/auth/sign_up.rs`. Hash the password asynchronously with `ctx.auth.hash_password` (Argon2id offloaded to `spawn_blocking`), rate-limit the endpoint, reject duplicate emails with `409 Conflict`, and create the user and session inside a single `BEGIN IMMEDIATE` transaction:
+Create `slabs/auth/sign_up.rs`. Parse the form body with `SlabForm`, hash the password asynchronously with `ctx.auth.hash_password` (Argon2id offloaded to `spawn_blocking`), rate-limit the endpoint, reject duplicate emails with `409 Conflict`, stamp timestamps with `ctx.clock.now_rfc3339()`, and create the user and session inside a single `BEGIN IMMEDIATE` transaction:
 
 ```rust
-use axum::{extract::State, http::StatusCode, Form};
+use axum::{extract::State, http::StatusCode};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/sign-up", handle)
@@ -60,7 +59,7 @@ pub struct Input {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<(StatusCode, CookieJar)> {
     let email = input.email.trim().to_lowercase();
     let display_name = input.display_name.trim().to_string();
@@ -76,7 +75,7 @@ async fn handle(
 
     let user_id = id::new("usr");
     let password_hash = ctx.auth.hash_password(&input.password).await?;
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
     let duplicate: Option<(String,)> = sqlx::query_as("SELECT id FROM users WHERE email = ?")
@@ -170,10 +169,10 @@ mod tests {
 }
 ```
 
-Next, create `slabs/auth/sign_in.rs`. Use `ctx.auth.verify_password_constant_time` so callers cannot enumerate registered emails by timing responses:
+Next, create `slabs/auth/sign_in.rs`. Parse credentials with `SlabForm` and use `ctx.auth.verify_password_constant_time` so callers cannot enumerate registered emails by timing responses:
 
 ```rust
-use axum::{extract::State, http::StatusCode, Form};
+use axum::{extract::State, http::StatusCode};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use slabs::prelude::*;
@@ -201,18 +200,17 @@ struct UserAuthRow {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<(StatusCode, CookieJar)> {
     let email = input.email.trim().to_lowercase();
     ctx.rate_limit
         .check(&format!("auth:signin:{email}"), 10, 300)?;
 
-    let user: Option<UserAuthRow> = sqlx::query_as(
-        "SELECT id, role, password_hash FROM users WHERE email = ?",
-    )
-    .bind(&email)
-    .fetch_optional(ctx.db.reader())
-    .await?;
+    let user: Option<UserAuthRow> =
+        sqlx::query_as("SELECT id, role, password_hash FROM users WHERE email = ?")
+            .bind(&email)
+            .fetch_optional(ctx.db.reader())
+            .await?;
 
     let valid = ctx
         .auth
@@ -243,15 +241,15 @@ mod tests {
         let app = crate::test_app().await;
 
         app.post_form(
-                "/sign-up",
-                "email=ada%40example.com&display_name=Ada&password=correct-horse-battery",
+            "/sign-up",
+            "email=ada%40example.com&display_name=Ada&password=correct-horse-battery",
         )
         .await
         .assert_created();
 
         app.post_form(
-                "/sign-in",
-                "email=ada%40example.com&password=wrong-password",
+            "/sign-in",
+            "email=ada%40example.com&password=wrong-password",
         )
         .await
         .assert_unauthorized();
@@ -281,10 +279,7 @@ pub fn slab() -> SlabDef {
         .summary("Sign out and revoke the active session")
 }
 
-async fn handle(
-    State(ctx): State<AppCtx>,
-    jar: CookieJar,
-) -> SlabResult<(StatusCode, CookieJar)> {
+async fn handle(State(ctx): State<AppCtx>, jar: CookieJar) -> SlabResult<(StatusCode, CookieJar)> {
     let _session = ctx.auth.require_session(&jar).await?;
     let removal = ctx.auth.destroy_session(&jar).await?;
     Ok((StatusCode::NO_CONTENT, jar.add(removal)))
@@ -318,11 +313,10 @@ In `slabs/products/create_product.rs`, `slabs/products/update_product.rs`, and `
 
 ```rust
 // slabs/products/create_product.rs
-use axum::{extract::State, http::StatusCode, Form};
+use axum::{extract::State, http::StatusCode};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/products", handle)
@@ -343,7 +337,7 @@ pub struct Input {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<(StatusCode, Markup)> {
     let _admin = ctx.auth.require_admin(&jar).await?;
 
@@ -366,7 +360,7 @@ async fn handle(
     v.finish()?;
 
     let product_id = id::new("prd");
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
     sqlx::query(
@@ -385,8 +379,8 @@ async fn handle(
     tx.commit().await?;
 
     let card = maud! {
-        article id=(format!("product-{product_id}")) class="card p-4 flex items-center justify-between" {
-            a href=(format!("/products/{product_id}")) class="font-semibold hover:underline" { (name) }
+        article id=(format!("product-{product_id}")) class="card p-4 flex flex-wrap items-center justify-between gap-2" {
+            a href=(crate::routes::products::show_product(&product_id)) class="font-semibold hover:underline" { (name) }
             span class="text-sm text-muted-foreground" {
                 (format!("${:.2} ({} in stock)", input.price_cents as f64 / 100.0, input.inventory_count))
             }
@@ -428,7 +422,7 @@ Apply the same change to `slabs/products/update_product.rs` and `slabs/products/
 
 ## 4. Build profile settings with signed flash banners
 
-Create `slabs/settings/show_settings.rs` to load the signed-in user's profile, consume any one-shot signed flash cookie with `htmx::take_flash`, and return `(jar, page)` so Axum clears the flash cookie:
+Create `slabs/settings/show_settings.rs` to load the signed-in user's profile, consume any one-shot signed flash cookie with `htmx::take_flash`, render with `html::Page` forwarding `ctx.config.default_theme`, and return `(jar, page)` so Axum clears the flash cookie:
 
 ```rust
 use axum::extract::State;
@@ -447,27 +441,20 @@ struct UserProfile {
     display_name: String,
 }
 
-async fn handle(
-    State(ctx): State<AppCtx>,
-    jar: CookieJar,
-) -> SlabResult<(CookieJar, Markup)> {
+async fn handle(State(ctx): State<AppCtx>, jar: CookieJar) -> SlabResult<(CookieJar, Markup)> {
     let session = ctx.auth.require_session(&jar).await?;
     let (jar, flash) = htmx::take_flash(&ctx.auth, jar);
 
-    let profile: UserProfile = sqlx::query_as(
-        "SELECT email, display_name FROM users WHERE id = ?",
-    )
-    .bind(&session.user_id)
-    .fetch_optional(ctx.db.reader())
-    .await?
-    .ok_or_else(|| SlabError::not_found("user not found"))?;
+    let profile: UserProfile = sqlx::query_as("SELECT email, display_name FROM users WHERE id = ?")
+        .bind(&session.user_id)
+        .fetch_optional(ctx.db.reader())
+        .await?
+        .ok_or_else(|| SlabError::not_found("user not found"))?;
 
-    let page = html::document(
+    let page = html::Page::new(
         "Settings",
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {
-            main class="mx-auto max-w-xl px-6 py-10 space-y-6" {
+            main class="mx-auto w-full max-w-xl px-4 sm:px-6 py-6 sm:py-10 space-y-6" {
                 h1 class="text-2xl font-bold" { "Account settings" }
                 (html::flash_banner(flash.as_ref()))
                 p class="text-sm text-muted-foreground" { (profile.email) }
@@ -476,11 +463,15 @@ async fn handle(
                         span class="text-sm font-medium" { "Display name" }
                         input type="text" name="display_name" value=(profile.display_name) required class="input w-full";
                     }
-                    button type="submit" class="btn" { "Save profile" }
+                    button type="submit" class="btn w-full sm:w-auto" { "Save profile" }
                 }
             }
         },
-    );
+    )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render();
 
     Ok((jar, page))
 }
@@ -509,14 +500,13 @@ mod tests {
 }
 ```
 
-Next, create `slabs/settings/update_profile.rs`. Scope the `UPDATE` strictly to `WHERE id = ?` bound to `session.user_id`, then redirect to `/settings` with a signed flash banner:
+Next, create `slabs/settings/update_profile.rs`. Parse the form body with `SlabForm`, stamp `updated_at` with `ctx.clock.now_rfc3339()`, scope the `UPDATE` strictly to `WHERE id = ?` bound to `session.user_id`, and redirect to `crate::routes::settings::show_settings()` with a signed flash banner:
 
 ```rust
-use axum::{extract::State, response::Response, Form};
+use axum::{extract::State, response::Response};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/settings/profile", handle)
@@ -532,7 +522,7 @@ pub struct Input {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<Response> {
     let session = ctx.auth.require_session(&jar).await?;
     let display_name = input.display_name.trim().to_string();
@@ -543,7 +533,7 @@ async fn handle(
         ));
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
     let mut tx = ctx.db.begin().await?;
     sqlx::query("UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?")
         .bind(&display_name)
@@ -556,7 +546,7 @@ async fn handle(
     Ok(htmx::flash_redirect(
         &ctx.auth,
         jar,
-        "/settings",
+        crate::routes::settings::show_settings(),
         &Flash::success("Profile updated."),
     ))
 }
@@ -580,13 +570,9 @@ mod tests {
         sign_up.assert_created();
         let cookie = sign_up.session_cookie().expect("session cookie");
 
-        app.post_form_with_cookie(
-            "/settings/profile",
-            &cookie,
-            "display_name=Ada+Lovelace",
-        )
-        .await
-        .assert_redirect("/settings");
+        app.post_form_with_cookie("/settings/profile", &cookie, "display_name=Ada+Lovelace")
+            .await
+            .assert_redirect("/settings");
 
         app.get_with_cookie("/settings", &cookie)
             .await

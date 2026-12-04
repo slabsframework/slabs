@@ -50,7 +50,7 @@ DATABASE_URL="sqlite://store.db?mode=rwc" slabs db migrate
 
 ## 3. List and view products
 
-Create `slabs/products/list_products.rs`. Because anyone can browse the storefront catalog, mark `SlabDef` with `.public()`. Run the `SELECT` against `ctx.db.reader()` so reads run concurrently on the 16-connection SQLite WAL reader pool:
+Create `slabs/products/list_products.rs`. Because anyone can browse the storefront catalog, mark `SlabDef` with `.public()`. Run the `SELECT` against `ctx.db.reader()` so reads run concurrently on the 16-connection SQLite WAL reader pool, and render the page with `html::Page` forwarding `ctx.config.default_theme`:
 
 ```rust
 use axum::extract::State;
@@ -81,13 +81,11 @@ async fn handle(State(ctx): State<AppCtx>) -> SlabResult<Markup> {
     .fetch_all(ctx.db.reader())
     .await?;
 
-    Ok(html::document(
+    Ok(html::Page::new(
         "Store",
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {
-            main class="mx-auto max-w-3xl px-6 py-10 space-y-6" {
-                div class="flex items-center justify-between" {
+            main class="mx-auto w-full max-w-3xl px-4 sm:px-6 py-6 sm:py-10 space-y-6" {
+                div class="flex flex-wrap items-center justify-between gap-2" {
                     h1 class="text-2xl font-bold" { "Store" }
                 }
 
@@ -95,15 +93,15 @@ async fn handle(State(ctx): State<AppCtx>) -> SlabResult<Markup> {
                      hx-target="#products-list"
                      hx-swap="afterbegin"
                      "hx-on::after-request"="this.reset()"
-                     class="card p-4 grid gap-3 sm:grid-cols-4" {
-                    input type="text" name="name" placeholder="Product name" required class="input sm:col-span-2";
-                    input type="number" name="price_cents" placeholder="Price (cents)" min="0" required class="input";
-                    button type="submit" class="btn" { "Add product" }
+                     class="card p-4 grid grid-cols-1 gap-3 sm:grid-cols-4" {
+                    input type="text" name="name" placeholder="Product name" required class="input w-full sm:col-span-2";
+                    input type="number" name="price_cents" placeholder="Price (cents)" min="0" required class="input w-full";
+                    button type="submit" class="btn w-full sm:w-auto" { "Add product" }
                 }
 
                 section id="products-list" class="grid gap-3" {
                     @for p in &products {
-                        article id=(format!("product-{}", p.id)) class="card p-4 flex items-center justify-between" {
+                        article id=(format!("product-{}", p.id)) class="card p-4 flex flex-wrap items-center justify-between gap-2" {
                             a href=(format!("/products/{}", p.id)) class="font-semibold hover:underline" { (p.name) }
                             span class="text-sm text-muted-foreground" {
                                 (format!("${:.2} ({} in stock)", p.price_cents as f64 / 100.0, p.inventory_count))
@@ -113,7 +111,11 @@ async fn handle(State(ctx): State<AppCtx>) -> SlabResult<Markup> {
                 }
             }
         },
-    ))
+    )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render())
 }
 
 #[cfg(test)]
@@ -129,7 +131,7 @@ mod tests {
 }
 ```
 
-Next, create `slabs/products/show_product.rs` using Axum 0.8 `{product_id}` path syntax:
+Next, create `slabs/products/show_product.rs` using Axum 0.8 `{product_id}` path syntax and the compile-time typed reverse route `crate::routes::products::list_products()` for the catalog link:
 
 ```rust
 use axum::extract::{Path, State};
@@ -151,10 +153,7 @@ struct ProductDetail {
     inventory_count: i64,
 }
 
-async fn handle(
-    State(ctx): State<AppCtx>,
-    Path(product_id): Path<String>,
-) -> SlabResult<Markup> {
+async fn handle(State(ctx): State<AppCtx>, Path(product_id): Path<String>) -> SlabResult<Markup> {
     let product: ProductDetail = sqlx::query_as(
         "SELECT id, name, description, price_cents, inventory_count
          FROM products
@@ -165,21 +164,23 @@ async fn handle(
     .await?
     .ok_or_else(|| SlabError::not_found("product not found"))?;
 
-    Ok(html::document(
+    Ok(html::Page::new(
         &product.name,
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {
-            main class="mx-auto max-w-2xl px-6 py-10 space-y-4" {
-                a href="/products" class="text-sm text-muted-foreground hover:underline" { "Back to catalog" }
-                h1 class="text-3xl font-bold" { (product.name) }
+            main class="mx-auto w-full max-w-2xl px-4 sm:px-6 py-6 sm:py-10 space-y-4" {
+                a href=(crate::routes::products::list_products()) class="text-sm text-muted-foreground hover:underline" { "Back to catalog" }
+                h1 class="text-2xl sm:text-3xl font-bold" { (product.name) }
                 p class="text-lg font-medium" { (format!("${:.2}", product.price_cents as f64 / 100.0)) }
                 p class="text-muted-foreground" { (product.description) }
                 p class="text-sm" { (format!("Inventory: {}", product.inventory_count)) }
                 div id=(format!("product-actions-{}", product.id)) {}
             }
         },
-    ))
+    )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render())
 }
 
 #[cfg(test)]
@@ -193,7 +194,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_1', 'Enamel Kettle', 'Heavy-gauge steel', 4800, 12, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 
@@ -208,13 +209,12 @@ mod tests {
 
 ## 4. Create, update, and delete products
 
-Create `slabs/products/create_product.rs`. Validate input with `Validate`, generate a prefixed ULID (`id::new("prd")`), insert inside `ctx.db.begin().await?`, and return an HTML fragment for HTMX. (In Tutorial 2, you replace `.public()` with `ctx.auth.require_admin(&jar).await?`.)
+Create `slabs/products/create_product.rs`. Parse the form body with `SlabForm`, validate fields with `Validate`, generate a prefixed ULID (`id::new("prd")`) and timestamp (`ctx.clock.now_rfc3339()`), insert inside `ctx.db.begin().await?`, and return an HTML fragment linking to `crate::routes::products::show_product(&product_id)`. (In Tutorial 2, you replace `.public()` with `ctx.auth.require_admin(&jar).await?`.)
 
 ```rust
-use axum::{extract::State, http::StatusCode, Form};
+use axum::{extract::State, http::StatusCode};
 use serde::Deserialize;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/products", handle)
@@ -235,7 +235,7 @@ pub struct Input {
 
 async fn handle(
     State(ctx): State<AppCtx>,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<(StatusCode, Markup)> {
     let name = input.name.trim().to_string();
     let description = input.description.trim().to_string();
@@ -256,7 +256,7 @@ async fn handle(
     v.finish()?;
 
     let product_id = id::new("prd");
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
     sqlx::query(
@@ -275,8 +275,8 @@ async fn handle(
     tx.commit().await?;
 
     let card = maud! {
-        article id=(format!("product-{product_id}")) class="card p-4 flex items-center justify-between" {
-            a href=(format!("/products/{product_id}")) class="font-semibold hover:underline" { (name) }
+        article id=(format!("product-{product_id}")) class="card p-4 flex flex-wrap items-center justify-between gap-2" {
+            a href=(crate::routes::products::show_product(&product_id)) class="font-semibold hover:underline" { (name) }
             span class="text-sm text-muted-foreground" {
                 (format!("${:.2} ({} in stock)", input.price_cents as f64 / 100.0, input.inventory_count))
             }
@@ -309,7 +309,7 @@ mod tests {
 }
 ```
 
-Next, create `slabs/products/update_product.rs` to update a product inside a transaction and return `404 Not Found` if `rows_affected() == 0`:
+Next, create `slabs/products/update_product.rs` to parse JSON with `SlabJson`, stamp `updated_at` with `ctx.clock.now_rfc3339()`, update the product inside a transaction, and return `404 Not Found` if `rows_affected() == 0`:
 
 ```rust
 use axum::{
@@ -319,7 +319,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::patch("/products/{product_id}", handle)
@@ -348,7 +347,7 @@ pub struct Output {
 async fn handle(
     State(ctx): State<AppCtx>,
     Path(product_id): Path<String>,
-    Json(input): Json<Input>,
+    SlabJson(input): SlabJson<Input>,
 ) -> SlabResult<(StatusCode, Json<Output>)> {
     let name = input.name.trim().to_string();
     let description = input.description.trim().to_string();
@@ -368,7 +367,7 @@ async fn handle(
     );
     v.finish()?;
 
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
     let mut tx = ctx.db.begin().await?;
     let updated = sqlx::query(
         "UPDATE products
@@ -420,7 +419,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_edit', 'Old Mug', '', 1200, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 
@@ -484,7 +483,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_del', 'Camp Cup', '', 900, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 

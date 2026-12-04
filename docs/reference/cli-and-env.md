@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.13.0`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.14.0`.
 
 ## CLI global options
 
@@ -74,7 +74,7 @@ let config = slabs::AppConfig::from_env("campfire")
     .with_trust_proxy(true);
 ```
 
-Available typed builders on `AppConfig` include `with_bind_addr`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, and `with_webhooks_allow_local`.
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, and `with_shutdown_timeout_secs`.
 
 ### Unknown `SLABS_*` environment variable detection
 
@@ -89,7 +89,8 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_cookie_s
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SLABS_ENV` | `development` | Deployment environment (`development` / `dev`, `test`, `staging` / `review`, `production` / `prod`). `staging` and `production` enforce fail-closed validation in `AppConfig::validate()`. |
+| `SLABS_ENV` | `development` | Deployment environment (`development` / `dev`, `test`, `staging` / `review`, `production` / `prod`). Unrecognized values fail closed as `production` and fail `AppConfig::validate()`. `staging` and `production` enforce fail-closed validation in `AppConfig::validate()`. |
+| `SLABS_THEME` | `system` | Default app-level color theme (`system`, `light`, or `dark`) stored in `ctx.config.default_theme`. `system` follows OS `prefers-color-scheme` with zero JS and no UI toggle; `light` emits pure single-theme HTML with no dark classes. |
 | `SLABS_BIND` | `127.0.0.1:3000` (or `0.0.0.0:$PORT` / `127.0.0.1:$PORT` when `PORT` is set) | Socket address passed to `TcpListener::bind`. When unset and `PORT` is set, binds `0.0.0.0:<PORT>` in `staging`/`production` and `127.0.0.1:<PORT>` in `development`/`test`. |
 | `PORT` | Unset | Fallback port honored when `SLABS_BIND` is unset (used by Render, Railway, and local multi-app runs). |
 | `SLABS_EPHEMERAL_URL` | Printed by `slabs dev --ephemeral` | Output variable (`http://127.0.0.1:<port>`) printed to stdout once an ephemeral local dev server is listening, for use by parallel browser tests and scripts. |
@@ -122,7 +123,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_cookie_s
 | `SLABS_SLOW_REQUEST_MS` | `500` | HTTP latency threshold in milliseconds for recording `slow_request` incidents. |
 | `SLABS_RUN_JOB` | None | When set, `SlabsApp::serve` executes that single registered job once and exits without binding HTTP. |
 | `SLABS_RUN_JOB_PAYLOAD` | `{}` | JSON payload passed to `SLABS_RUN_JOB`. |
-| `SLABS_SHUTDOWN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight HTTP requests to drain on `SIGINT`/`SIGTERM` before checkpointing SQLite and exiting. |
+| `SLABS_SHUTDOWN_TIMEOUT_SECS` | `15` | Maximum total seconds to drain in-flight HTTP requests and background workers on `SIGINT`/`SIGTERM` (after signaling active SSE/WebSocket streams to close) before checkpointing SQLite and exiting. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Background job latency threshold in milliseconds for recording `slow_job` incidents. |
 | `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days during automatic hourly housekeeping. Set to `0` to disable stale auto-close. |
 | `SLABS_INCIDENT_WEBHOOK_URL` | Unset | Outbound webhook URL notified on `incident.opened`, `incident.reopened`, and `incident.resolved` (`slabs.incident.v1`). |

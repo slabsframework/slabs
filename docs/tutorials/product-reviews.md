@@ -67,11 +67,10 @@ async fn run(ctx: AppCtx, raw: Value) -> SlabResult<()> {
     let payload: Payload = serde_json::from_value(raw)
         .map_err(|e| SlabError::bad_request(format!("invalid job payload: {e}")))?;
 
-    let product: Option<(String,)> =
-        sqlx::query_as("SELECT name FROM products WHERE id = ?")
-            .bind(&payload.product_id)
-            .fetch_optional(ctx.db.reader())
-            .await?;
+    let product: Option<(String,)> = sqlx::query_as("SELECT name FROM products WHERE id = ?")
+        .bind(&payload.product_id)
+        .fetch_optional(ctx.db.reader())
+        .await?;
 
     if let Some((product_name,)) = product {
         ctx.mail
@@ -94,19 +93,17 @@ async fn run(ctx: AppCtx, raw: Value) -> SlabResult<()> {
 
 ## 3. Submit reviews atomically with safe Markdown and SSE
 
-Create `slabs/reviews/create_review.rs`. Inside one `BEGIN IMMEDIATE` transaction, verify the product exists, reject a duplicate review from the same user with `409 Conflict`, insert the review, index it into `reviews_fts`, and enqueue `notify_new_review` with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`. After commit, render the sanitized Markdown HTML with `html::render_markdown` and publish the fragment on `ctx.realtime`:
+Create `slabs/reviews/create_review.rs`. Parse the form body with `SlabForm`, stamp `created_at` with `ctx.clock.now_rfc3339()`, and inside one `BEGIN IMMEDIATE` transaction verify the product exists, reject a duplicate review from the same user with `409 Conflict`, insert the review, index it into `reviews_fts`, and enqueue `notify_new_review` with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`. After commit, render the sanitized Markdown HTML with `html::render_markdown` and publish the fragment on `ctx.realtime`:
 
 ```rust
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Form,
 };
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use serde_json::json;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/products/{product_id}/reviews", handle)
@@ -124,7 +121,7 @@ async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
     Path(product_id): Path<String>,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<(StatusCode, Markup)> {
     let session = ctx.auth.require_session(&jar).await?;
     ctx.rate_limit
@@ -145,14 +142,13 @@ async fn handle(
     }
 
     let review_id = id::new("rev");
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
-    let product_exists: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM products WHERE id = ?")
-            .bind(&product_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let product_exists: Option<(String,)> = sqlx::query_as("SELECT id FROM products WHERE id = ?")
+        .bind(&product_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     if product_exists.is_none() {
         return Err(SlabError::not_found("product not found"));
     }
@@ -164,7 +160,9 @@ async fn handle(
             .fetch_optional(&mut *tx)
             .await?;
     if duplicate.is_some() {
-        return Err(SlabError::conflict("you have already reviewed this product"));
+        return Err(SlabError::conflict(
+            "you have already reviewed this product",
+        ));
     }
 
     sqlx::query(
@@ -225,12 +223,9 @@ mod tests {
     async fn sanitizes_markdown_indexes_fts_enqueues_mail_and_blocks_duplicates() {
         let app = crate::test_app().await;
 
-        app.post_form(
-                "/products/prd_1/reviews",
-                "rating=5&body_md=Great+mug.",
-        )
-        .await
-        .assert_unauthorized();
+        app.post_form("/products/prd_1/reviews", "rating=5&body_md=Great+mug.")
+            .await
+            .assert_unauthorized();
 
         let sign_up = app
             .post_form(
@@ -245,7 +240,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_mug', 'Cast Iron Mug', '', 2400, 8, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 
@@ -269,13 +264,12 @@ mod tests {
         .await
         .assert_status(StatusCode::CONFLICT);
 
-        let fts_hits: Vec<(String,)> = sqlx::query_as(
-            "SELECT review_id FROM reviews_fts WHERE reviews_fts MATCH ?",
-        )
-        .bind(slabs::db::fts5_query("sturdy").expect("fts query"))
-        .fetch_all(app.ctx.db.reader())
-        .await
-        .expect("query reviews_fts");
+        let fts_hits: Vec<(String,)> =
+            sqlx::query_as("SELECT review_id FROM reviews_fts WHERE reviews_fts MATCH ?")
+                .bind(slabs::db::fts5_query("sturdy").expect("fts query"))
+                .fetch_all(app.ctx.db.reader())
+                .await
+                .expect("query reviews_fts");
         assert_eq!(fts_hits.len(), 1);
 
         let drained = app.drain_jobs().await;
@@ -283,7 +277,9 @@ mod tests {
 
         let emails = app.sent_emails().await;
         assert_eq!(emails.len(), 1);
-        assert!(emails[0].subject.contains("New 5-star review on Cast Iron Mug"));
+        assert!(emails[0]
+            .subject
+            .contains("New 5-star review on Cast Iron Mug"));
     }
 }
 ```
@@ -325,7 +321,7 @@ mod tests {
 }
 ```
 
-Update `slabs/products/show_product.rs` to load existing reviews via the `idx_reviews_product_created` index, render each review with `html::render_markdown`, include the review form, and connect the reviews container with `hx-ext="sse"`, `sse-connect`, `sse-swap="review"`, and `hx-swap="afterbegin"`:
+Update `slabs/products/show_product.rs` to load existing reviews via the `idx_reviews_product_created` index, render each review with `html::render_markdown`, wire the catalog link, review form (`hx-post`), and SSE stream (`sse-connect`) using compile-time typed `crate::routes::...` helpers, and render the page with `html::Page`:
 
 ```rust
 use axum::extract::{Path, State};
@@ -354,10 +350,7 @@ struct ReviewRow {
     body_md: String,
 }
 
-async fn handle(
-    State(ctx): State<AppCtx>,
-    Path(product_id): Path<String>,
-) -> SlabResult<Markup> {
+async fn handle(State(ctx): State<AppCtx>, Path(product_id): Path<String>) -> SlabResult<Markup> {
     let product: ProductDetail = sqlx::query_as(
         "SELECT id, name, description, price_cents, inventory_count
          FROM products
@@ -379,14 +372,12 @@ async fn handle(
     .fetch_all(ctx.db.reader())
     .await?;
 
-    Ok(html::document(
+    Ok(html::Page::new(
         &product.name,
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {
-            main class="mx-auto max-w-2xl px-6 py-10 space-y-6" {
-                a href="/products" class="text-sm text-muted-foreground hover:underline" { "Back to catalog" }
-                h1 class="text-3xl font-bold" { (product.name) }
+            main class="mx-auto w-full max-w-2xl px-4 sm:px-6 py-6 sm:py-10 space-y-6" {
+                a href=(crate::routes::products::list_products()) class="text-sm text-muted-foreground hover:underline" { "Back to catalog" }
+                h1 class="text-2xl sm:text-3xl font-bold" { (product.name) }
                 p class="text-lg font-medium" { (format!("${:.2}", product.price_cents as f64 / 100.0)) }
                 p class="text-muted-foreground" { (product.description) }
                 p class="text-sm" { (format!("Inventory: {}", product.inventory_count)) }
@@ -395,18 +386,18 @@ async fn handle(
                 section class="space-y-4 pt-4 border-t" {
                     h2 class="text-xl font-semibold" { "Customer reviews" }
 
-                    form hx-post=(format!("/products/{}/reviews", product.id))
+                    form hx-post=(crate::routes::reviews::create_review(&product.id))
                          hx-swap="none"
                          "hx-on::after-request"="this.reset()"
                          class="card p-4 space-y-3" {
                         input type="number" name="rating" min="1" max="5" value="5" required class="input w-24";
                         textarea name="body_md" rows="3" placeholder="Write a review in Markdown..." required class="textarea w-full" {}
-                        button type="submit" class="btn" { "Post review" }
+                        button type="submit" class="btn w-full sm:w-auto" { "Post review" }
                     }
 
                     div id=(format!("reviews-list-{}", product.id))
                         hx-ext="sse"
-                        sse-connect=(format!("/products/{}/reviews/stream", product.id))
+                        sse-connect=(crate::routes::reviews::stream_reviews(&product.id))
                         sse-swap="review"
                         hx-swap="afterbegin"
                         class="space-y-3" {
@@ -420,7 +411,11 @@ async fn handle(
                 }
             }
         },
-    ))
+    )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render())
 }
 
 #[cfg(test)]
@@ -434,7 +429,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_1', 'Enamel Kettle', 'Heavy-gauge steel', 4800, 12, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 

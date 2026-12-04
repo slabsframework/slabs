@@ -13,7 +13,6 @@ use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/api/orders", handle)
@@ -35,7 +34,7 @@ pub struct Output {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Json(input): Json<Input>,
+    SlabJson(input): SlabJson<Input>,
 ) -> SlabResult<(StatusCode, Json<Output>)> {
     let session = ctx.auth.require_session(&jar).await?;
     if input.quantity <= 0 {
@@ -43,7 +42,7 @@ async fn handle(
     }
 
     let order_id = id::new("ord");
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
 
@@ -190,13 +189,25 @@ async fn run(ctx: AppCtx, payload: Value) -> SlabResult<()> {
         .await?;
 
     ctx.mail
-        .send(Email {
-            from: String::new(),
-            to: email,
-            subject: format!("Order {order_id} confirmed"),
-            text_body: format!("Your order {order_id} is confirmed."),
-            html_body: None,
-        })
+        .send(
+            Email {
+                from: String::new(),
+                to: email,
+                subject: format!("Order {order_id} confirmed"),
+                text_body: format!("Your order {order_id} is confirmed."),
+                html_body: None,
+            }
+            .html_markup(
+                email_layout(
+                    "Order confirmed",
+                    maud! {
+                        h1 { "Order confirmed" }
+                        p { "Your order " strong { (order_id) } " is confirmed." }
+                    },
+                )
+                .into_string(),
+            ),
+        )
         .await?;
 
     Ok(())
@@ -279,10 +290,10 @@ v.finish()?;
 
 ## Paginate lists with keyset cursors
 
-Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `Query(page): Query<Pagination>`, fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the `Vec` to `CursorPage::from_rows`:
+Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `SlabQuery(page): SlabQuery<Pagination>`, fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the `Vec` to `CursorPage::from_rows`:
 
 ```rust
-use axum::{extract::{Query, State}, Json};
+use axum::{extract::State, Json};
 use serde::Serialize;
 use slabs::prelude::*;
 
@@ -295,7 +306,7 @@ struct OrderRow {
 
 async fn handle(
     State(ctx): State<AppCtx>,
-    Query(page): Query<Pagination>,
+    SlabQuery(page): SlabQuery<Pagination>,
 ) -> SlabResult<Json<CursorPage<OrderRow>>> {
     let limit = usize::try_from(page.clamped_limit(20, 100)).unwrap_or(20);
     let fetch_limit = page.fetch_limit(20, 100);
