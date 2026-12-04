@@ -39,6 +39,8 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 - Junk-drawer module names (`utils`, `util`, `common`, `shared`, `misc` files or directories under `src/` or `slabs/`, while `_helpers.rs` and `_layout.rs` stay allowed) (`junk-drawer-module`).
 - Cross-feature or sibling-action imports inside discovered slabs (`cross-slab-import`; `_`-prefixed helpers such as `discovered_slabs::_layout` and `super::_helpers` remain allowed).
 - Multiple `SlabDef` routes registered inside one slab file (`multi-route-slab`).
+- Duplicate `(HTTP method, path)` registrations across slabs that would panic at router startup (`duplicate-route` hard error).
+- Static `hx-get`/`hx-post`/`hx-put`/`hx-patch`/`hx-delete` attributes pointing at paths with no matching discovered slab route (`broken-htmx-target` warning; prefer typed `crate::routes::<feature>::<action>(...)` or add `// slabs:allow-htmx-target: <reason>`).
 - Oversized slab files exceeding 600 non-test lines (`oversized-slab` warning; co-located `#[cfg(test)]` blocks do not count, and `// slabs:allow-oversized: <reason>` opts out).
 - Fixed `tokio::time::sleep(` or `std::thread::sleep(` calls inside `#[cfg(test)]` blocks in `slabs/` and `jobs/` (`test-sleep` warning; prefer `app.advance_time(...)` or `slabs::test::eventually(...)`, or add `// slabs:allow-test-sleep: <reason>`).
 - SQL writes executed on `ctx.db.reader()` (`write-on-reader-pool`), pure reads executed on `ctx.db.writer()` / `ctx.db.pool()` (`select-on-writer-pool` warning), and multi-write handlers or SQL writes paired with non-transactional `ctx.jobs.enqueue` / `ctx.webhooks.dispatch` / `ctx.audit.record` outside `ctx.db.begin()` (`untransacted-multi-write`).
@@ -129,6 +131,17 @@ slabs dev --ephemeral
 ```
 
 `slabs dev --ephemeral` creates a temporary SQLite database, applies migrations, seeds it from `seeds.sql`, binds an ephemeral loopback port (`127.0.0.1:0`), prints `SLABS_EPHEMERAL_URL=http://127.0.0.1:<port>` once ready, and deletes the temporary database and storage directory on exit. Agents can run parallel browser checks or `curl` smoke tests against their own `SLABS_EPHEMERAL_URL` without touching the shared development database.
+
+## Run one-off jobs from the CLI (`slabs job run`)
+
+Run any discovered `jobs/*.rs` handler once with full `AppCtx` (database, storage, mail, config) without booting an HTTP server:
+
+```bash
+slabs job list
+slabs job run cleanup_sessions --payload '{"dry_run":true}'
+```
+
+In production containers, invoke the compiled app binary directly with `SLABS_RUN_JOB=<name>` and optional `SLABS_RUN_JOB_PAYLOAD='<json>'`. `SlabsApp::serve` executes that job once, checkpoints SQLite cleanly, and exits.
 
 ## Run `slabs doctor` for environment checks
 
@@ -245,6 +258,7 @@ For deterministic time and side-effect testing without fixed sleeps:
 - `app.advance_time(Duration::from_secs(...))` advances the injectable `ctx.clock` shared by `Auth`, `Cache`, and `Jobs` (expiring sessions/cache keys and unlocking delayed jobs immediately).
 - `slabs::test::eventually(timeout, || async { ... })` polls an asynchronous condition every 10ms until it becomes true or times out.
 - `app.enqueued_jobs().await`, `app.audit_entries(limit).await`, and `app.sent_emails().await` inspect transactional side effects directly.
+- `slabs::test::redact_dynamic(&body)` scrubs prefixed ULIDs (`usr_<ULID>`), RFC 3339 timestamps (`<TIMESTAMP>`), and `/assets/<HASH>/` prefixes for deterministic snapshot assertions (test-only; runtime logs and incidents keep real IDs/timestamps and use `slabs::redact` to scrub credentials automatically across all environments).
 
 ## Keep development builds fast and release binaries lean
 

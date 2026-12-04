@@ -115,6 +115,8 @@ A single slab can serve both full browser navigations and partial HTMX swaps by 
 
 Direct URLs, browser back/forward buttons, and search engine crawlers work cleanly because every link is a standard `<a href="...">` upgraded with `hx-get`.
 
+For form validation errors that work identically with or without JavaScript, render `field_error(v.errors(), "email")` or `error_summary(v.errors())` inside Maud and return `htmx::form_error_response(&headers, partial, full_page)` (or `htmx::form_error_retarget(&headers, "#form-errors", partial, full_page)`). Both return HTTP `422 Unprocessable Entity` with the fragment for HTMX requests or the complete page for standard browser form submits.
+
 ## Serving AI agents alongside browsers
 
 Choose the representation that matches the application type rather than duplicating routes under parallel `/raw/...` URLs:

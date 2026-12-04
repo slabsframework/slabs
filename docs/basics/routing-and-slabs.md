@@ -99,6 +99,31 @@ For single errors, return `SlabError` constructors directly:
 
 Never call `.unwrap()` or `.expect()` in handler code outside `#[cfg(test)]`; `slabs check` rejects them as hard errors.
 
+## Structured extractors (`SlabJson`, `SlabForm`, `SlabQuery`) and `HtmlOrJson`
+
+Prefer `SlabJson<T>`, `SlabForm<T>`, and `SlabQuery<T>` (re-exported in `slabs::prelude::*`) over raw `axum::Json` / `axum::Form` / `axum::extract::Query` when you want parse and deserialization rejections to return Slabs' structured `SlabError` JSON envelope (`422` for deserialization mismatches, `400` for malformed syntax or missing content-type) instead of plain text.
+
+When a single slab serves both browser HTML and JSON API callers, use `HtmlOrJson::negotiate(&headers, html_fn, json_fn)` (backed by `wants_json(&headers)`):
+
+```rust
+Ok(HtmlOrJson::negotiate(
+    &headers,
+    || render_order_page(&order),
+    || json!({ "order": order }),
+))
+```
+
+## Compile-time typed reverse route URLs (`crate::routes`)
+
+`slabs::discover_slabs!()` generates a typed `pub mod routes` module from every static `SlabDef::<method>("<path>", ...)` call:
+
+```rust
+let url = crate::routes::orders::show_order(&order.id);
+// Zero-param routes return `&'static str`; parameterized routes percent-encode each segment.
+```
+
+Renaming a route path or `{param}` turns stale `<a href=...>` links and `hx-post=...` targets into compile-time errors with zero proc macros and zero central route registry.
+
 ## Share feature-local helpers without creating `models/`
 
 Duplicate small `SELECT` queries and DTO structs freely across slabs. When two slabs in the same feature share a security invariant or multi-step write state machine, put the shared function in `slabs/<feature>/_helpers.rs`. `slabs-build` declares `_`-prefixed files inside `slabs/<feature>/` as `pub mod _helpers;` (imported via `super::_helpers::...`) and top-level `_`-prefixed files in `slabs/` (such as `slabs/_layout.rs`) as `pub mod _layout;` (imported via `crate::discovered_slabs::_layout::...`) without registering them as routes.

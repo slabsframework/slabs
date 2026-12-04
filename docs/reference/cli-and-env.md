@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.12.0`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.13.0`.
 
 ## CLI global options
 
@@ -34,6 +34,8 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs docs list` | None | List all bundled offline Markdown documentation topics for the installed `slabs-framework` version. |
 | `slabs docs read [topic]` | None | Print `INDEX.md` (when `topic` is omitted) or the matching bundled Markdown guide (by exact path, filename stem, or unique substring) to stdout. |
 | `slabs list` | None | Print all compile-time discovered slabs and background jobs in `--app-dir`. |
+| `slabs job list` | None | Print discovered `jobs/*.rs` job names and schedule status. |
+| `slabs job run <name>` | `--payload <json>`, `--package <pkg>` | Execute one discovered background job with full `AppCtx`, checkpoint SQLite, and exit. |
 | `slabs css` | `--watch` | Compile `assets/input.css` to `assets/styles/app.css` with the standalone `tailwindcss` v4 binary (minified one-shot by default, or continuous with `--watch`). |
 | `slabs dev` | `--package <name>` / `-p`, `--bind <addr>`, `--ephemeral` | Compile Tailwind CSS, run `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent). With `--ephemeral`, boots a throwaway SQLite database seeded from `seeds.sql` on `127.0.0.1:0`, prints `SLABS_EPHEMERAL_URL`, and cleans up temporary files on exit. |
 | `slabs db migrate` | `--database-url <url>` (env: `DATABASE_URL`), `--no-dump` | Create all 12 SQLite system tables, apply SQL migrations from `<app_dir>/migrations`, and automatically refresh `<app_dir>/schema.sql` locally (skipped with `--no-dump` or in `staging`/`production`). |
@@ -118,6 +120,9 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_cookie_s
 | `SLABS_URL` | `http://127.0.0.1:3000` | Base URL read by `slabs incidents` subcommands. |
 | `SLABS_GIT_SHA` | Unset (falls back to `RENDER_GIT_COMMIT`, `RAILWAY_GIT_COMMIT_SHA`, `FLY_IMAGE_REF`) | Deployment commit SHA attached to recorded incidents and each `recent_occurrences_json` ring-buffer entry (`seen_at`, `git_sha`, `request_id`, `latency_ms`). |
 | `SLABS_SLOW_REQUEST_MS` | `500` | HTTP latency threshold in milliseconds for recording `slow_request` incidents. |
+| `SLABS_RUN_JOB` | None | When set, `SlabsApp::serve` executes that single registered job once and exits without binding HTTP. |
+| `SLABS_RUN_JOB_PAYLOAD` | `{}` | JSON payload passed to `SLABS_RUN_JOB`. |
+| `SLABS_SHUTDOWN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight HTTP requests to drain on `SIGINT`/`SIGTERM` before checkpointing SQLite and exiting. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Background job latency threshold in milliseconds for recording `slow_job` incidents. |
 | `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days during automatic hourly housekeeping. Set to `0` to disable stale auto-close. |
 | `SLABS_INCIDENT_WEBHOOK_URL` | Unset | Outbound webhook URL notified on `incident.opened`, `incident.reopened`, and `incident.resolved` (`slabs.incident.v1`). |
