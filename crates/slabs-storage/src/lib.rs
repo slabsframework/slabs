@@ -68,22 +68,37 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use chrono::{SecondsFormat, Utc};
+use chrono::SecondsFormat;
 use futures_util::{stream, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slabs_core::{id, SlabError, SlabResult};
+use slabs_core::{id, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "images")]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "images")]
 use tokio::sync::Semaphore;
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -215,6 +230,10 @@ impl BlobMeta {
     ///
     /// Uses `inline` only when `allow_inline_passive` is `true` and [`BlobMeta::is_safe_inline_content_type`]
     /// returns `true`; otherwise forces `attachment` to prevent stored XSS.
+    ///
+    /// For non-ASCII filenames, emits an ASCII fallback `filename="..."` alongside an RFC 5987
+    /// `filename*=UTF-8''...` parameter so HTTP header encoding always succeeds and preserves the
+    /// original UTF-8 filename and `inline` disposition.
     #[must_use]
     pub fn safe_content_disposition(&self, allow_inline_passive: bool) -> String {
         let safe_name = clean_filename(&self.filename);
@@ -223,7 +242,33 @@ impl BlobMeta {
         } else {
             "attachment"
         };
-        format!("{disposition}; filename=\"{safe_name}\"")
+        if safe_name
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+        {
+            format!("{disposition}; filename=\"{safe_name}\"")
+        } else {
+            let ascii_fallback: String = safe_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let mut rfc5987 = String::with_capacity(safe_name.len() * 2);
+            for b in safe_name.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    rfc5987.push(char::from(*b));
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(rfc5987, "%{b:02X}");
+                }
+            }
+            format!("{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{rfc5987}")
+        }
     }
 
     fn safe_headers(&self, allow_inline_passive: bool) -> (HeaderValue, HeaderValue) {
@@ -372,8 +417,9 @@ pub enum StorageBackend {
 #[derive(Debug, Clone)]
 pub struct Storage {
     db: Db,
+    clock: Clock,
     backend: StorageBackend,
-    http: reqwest::Client,
+    http: Arc<OnceLock<reqwest::Client>>,
     max_blob_bytes: usize,
     #[cfg(feature = "images")]
     image_permits: Arc<Semaphore>,
@@ -386,23 +432,38 @@ impl Storage {
         Self::with_backend(db, StorageBackend::Local { root_dir })
     }
 
-    /// Create a storage handle with an explicit [`StorageBackend`], no redirects, 30-second HTTP
-    /// timeout, and a default 10 MiB blob size limit.
+    /// Create a storage handle with an explicit [`StorageBackend`], lazily initialized S3 HTTP
+    /// client (no redirects, 10s connect timeout, 60s read timeout), and a default 10 MiB blob
+    /// size limit.
     #[must_use]
     pub fn with_backend(db: Db, backend: StorageBackend) -> Self {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to build reqwest client");
         Self {
             db,
+            clock: Clock::system(),
             backend,
-            http,
+            http: Arc::new(OnceLock::new()),
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
             #[cfg(feature = "images")]
             image_permits: Arc::new(Semaphore::new(IMAGE_DECODE_CONCURRENCY)),
         }
+    }
+
+    /// Attach an injectable [`Clock`] for deterministic timestamps in tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn http_client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+                .expect("failed to build reqwest client")
+        })
     }
 
     /// Override the maximum allowed blob size in bytes (default: 10 MiB).
@@ -538,6 +599,7 @@ impl Storage {
                 let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
                     SlabError::internal(format!("failed to create temp blob file: {e}"))
                 })?;
+                let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
 
                 let mut hasher = Sha256::new();
                 let mut total_bytes: usize = 0;
@@ -616,6 +678,7 @@ impl Storage {
                         "failed to move blob into place: {e}"
                     )));
                 }
+                tmp_guard.disarm();
 
                 local_written_path = Some(disk_path);
                 (total_bytes, checksum_sha256, storage_key)
@@ -665,7 +728,10 @@ impl Storage {
             }
         };
 
-        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+        let created_at = self
+            .clock
+            .now()
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
         let Ok(byte_size) = i64::try_from(total_bytes) else {
             if let Some(disk_path) = local_written_path {
                 let _ = fs::remove_file(&disk_path).await;
@@ -764,7 +830,10 @@ impl Storage {
             }
         }
 
-        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+        let created_at = self
+            .clock
+            .now()
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
         let byte_size = i64::try_from(data.len())
             .map_err(|_| SlabError::bad_request("blob exceeds maximum size"))?;
 
@@ -1082,7 +1151,7 @@ impl Storage {
             .next()
             .unwrap_or("localhost");
 
-        let now = Utc::now();
+        let now = self.clock.now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
         let payload_hash = sha256_hex(&body);
@@ -1114,10 +1183,11 @@ impl Storage {
             s3.access_key_id
         );
 
+        let http = self.http_client();
         let mut req = match method {
-            "PUT" => self.http.put(&url),
-            "DELETE" => self.http.delete(&url),
-            _ => self.http.get(&url),
+            "PUT" => http.put(&url),
+            "DELETE" => http.delete(&url),
+            _ => http.get(&url),
         }
         .header("host", host)
         .header("x-amz-date", &amz_date)
@@ -1369,6 +1439,21 @@ mod tests {
         assert_eq!(
             png.safe_content_disposition(false),
             "attachment; filename=\"avatar.png\""
+        );
+
+        // Non-ASCII filenames preserve inline disposition and emit RFC 5987 UTF-8 filename*.
+        let utf8_png = make_meta("café.png", "image/png");
+        let utf8_cd = utf8_png.safe_content_disposition(true);
+        assert!(
+            utf8_cd.starts_with("inline; filename=\"caf_.png\"; filename*=UTF-8''caf%C3%A9.png")
+        );
+        let utf8_resp = utf8_png.into_safe_response(b"png".to_vec(), true);
+        assert_eq!(
+            utf8_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap(),
+            utf8_cd.as_str()
         );
     }
 

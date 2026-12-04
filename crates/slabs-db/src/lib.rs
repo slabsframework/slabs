@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS slabs_magic_links (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_magic_links_expires_at ON slabs_magic_links(expires_at);
+CREATE INDEX IF NOT EXISTS idx_slabs_magic_links_email_purpose ON slabs_magic_links(email, purpose);
 
 CREATE TABLE IF NOT EXISTS slabs_access_tokens (
     id TEXT PRIMARY KEY NOT NULL,
@@ -155,6 +156,8 @@ CREATE TABLE IF NOT EXISTS slabs_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_jobs_poll ON slabs_jobs(status, run_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_slabs_jobs_locked_until ON slabs_jobs(status, locked_until);
+CREATE INDEX IF NOT EXISTS idx_slabs_jobs_status_updated ON slabs_jobs(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_slabs_jobs_created_at ON slabs_jobs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS slabs_cache (
     cache_key TEXT PRIMARY KEY NOT NULL,
@@ -173,6 +176,7 @@ CREATE TABLE IF NOT EXISTS slabs_mail_outbox (
     html_body TEXT,
     sent_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_slabs_mail_outbox_sent_at ON slabs_mail_outbox(sent_at DESC);
 
 CREATE TABLE IF NOT EXISTS slabs_blobs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -231,6 +235,7 @@ CREATE TABLE IF NOT EXISTS slabs_audit_log (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_audit_log_target ON slabs_audit_log (target_type, target_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_slabs_audit_log_created_at ON slabs_audit_log (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS slabs_incidents (
     id TEXT PRIMARY KEY,
@@ -252,6 +257,8 @@ CREATE TABLE IF NOT EXISTS slabs_incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_incidents_status_seen
     ON slabs_incidents (status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_slabs_incidents_last_seen
+    ON slabs_incidents (last_seen_at DESC);
 ";
 
 /// Converts untrusted user search text into an FTS5 prefix-AND `MATCH` expression.
@@ -366,13 +373,24 @@ pub struct AuditEntry {
 #[derive(Debug, Clone)]
 pub struct AuditLog {
     db: Db,
+    clock: slabs_core::Clock,
 }
 
 impl AuditLog {
     /// Creates an [`AuditLog`] handle backed by `db`.
     #[must_use]
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self {
+            db,
+            clock: slabs_core::Clock::system(),
+        }
+    }
+
+    /// Attaches an injectable [`slabs_core::Clock`] for deterministic timestamps in tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: slabs_core::Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Inserts an audit entry inside an open `SQLite` transaction so it commits or rolls back atomically.
@@ -388,7 +406,7 @@ impl AuditLog {
         metadata: &serde_json::Value,
     ) -> SlabResult<String> {
         let id = slabs_core::id::new("aud");
-        let created_at = chrono::Utc::now().to_rfc3339();
+        let created_at = self.clock.now_rfc3339();
         let metadata_json = serde_json::to_string(metadata)
             .map_err(|e| SlabError::internal(format!("failed to serialize audit metadata: {e}")))?;
 
@@ -560,13 +578,24 @@ pub struct IncidentInput {
 #[derive(Debug, Clone)]
 pub struct Incidents {
     db: Db,
+    clock: slabs_core::Clock,
 }
 
 impl Incidents {
     /// Creates an [`Incidents`] handle backed by `db`.
     #[must_use]
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self {
+            db,
+            clock: slabs_core::Clock::system(),
+        }
+    }
+
+    /// Attaches an injectable [`slabs_core::Clock`] for deterministic timestamps and stale-incident expiry tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: slabs_core::Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Atomically records or deduplicates an incident and returns its exact [`IncidentOutcome`].
@@ -618,7 +647,7 @@ impl Incidents {
         let context_json = serde_json::to_string(&redacted_context).map_err(|e| {
             SlabError::internal(format!("failed to serialize incident context: {e}"))
         })?;
-        let now = format_utc_micros(chrono::Utc::now());
+        let now = format_utc_micros(self.clock.now());
         let occurrence_snapshot = serde_json::json!({
             "seen_at": now,
             "git_sha": input.git_sha,
@@ -855,16 +884,13 @@ impl Incidents {
     ///
     /// Returns `true` if a matching row was updated, or `false` if `id` does not exist.
     pub async fn resolve(&self, id: &str, resolved_in_sha: Option<&str>) -> SlabResult<bool> {
-        let now = format_utc_micros(chrono::Utc::now());
         let res = sqlx::query(
             "UPDATE slabs_incidents
              SET status = 'resolved',
-                 resolved_in_sha = ?,
-                 last_seen_at = ?
+                 resolved_in_sha = ?
              WHERE id = ?",
         )
         .bind(resolved_in_sha)
-        .bind(&now)
         .bind(id)
         .execute(self.db.writer())
         .await?;
@@ -880,21 +906,18 @@ impl Incidents {
             return Ok(0);
         }
         let days = i64::try_from(stale_days.min(3650)).unwrap_or(3650);
-        let now_dt = chrono::Utc::now();
+        let now_dt = self.clock.now();
         let cutoff_dt = now_dt
             .checked_sub_signed(chrono::Duration::days(days))
             .ok_or_else(|| SlabError::internal("stale incident cutoff timestamp overflow"))?;
-        let now = format_utc_micros(now_dt);
         let cutoff = format_utc_micros(cutoff_dt);
         let res = sqlx::query(
             "UPDATE slabs_incidents
              SET status = 'resolved',
-                 resolved_in_sha = COALESCE(resolved_in_sha, 'auto:stale'),
-                 last_seen_at = ?
+                 resolved_in_sha = COALESCE(resolved_in_sha, 'auto:stale')
              WHERE status IN ('open', 'reopened')
                AND last_seen_at < ?",
         )
-        .bind(&now)
         .bind(&cutoff)
         .execute(self.db.writer())
         .await?;
@@ -930,16 +953,27 @@ pub struct WalCheckpointStats {
     pub checkpointed_frames: i64,
 }
 
-fn sqlite_wal_path(database_url: &str) -> Option<PathBuf> {
+fn is_memory_sqlite_url(database_url: &str) -> bool {
     let trimmed = database_url.trim();
-    if trimmed == "sqlite::memory:" || trimmed.contains("mode=memory") {
+    trimmed.eq_ignore_ascii_case("sqlite::memory:")
+        || trimmed.eq_ignore_ascii_case("sqlite://:memory:")
+        || trimmed.contains("mode=memory")
+}
+
+fn sqlite_wal_path(database_url: &str) -> Option<PathBuf> {
+    if is_memory_sqlite_url(database_url) {
         return None;
     }
+    let trimmed = database_url.trim();
     let without_scheme = trimmed
         .strip_prefix("sqlite://")
         .or_else(|| trimmed.strip_prefix("sqlite:"))
         .unwrap_or(trimmed);
-    let path_part = without_scheme.split('?').next().unwrap_or(without_scheme);
+    let without_file = without_scheme
+        .strip_prefix("file://")
+        .or_else(|| without_scheme.strip_prefix("file:"))
+        .unwrap_or(without_scheme);
+    let path_part = without_file.split('?').next().unwrap_or(without_file);
     if path_part.is_empty() || path_part == ":memory:" {
         return None;
     }
@@ -973,7 +1007,7 @@ impl SqliteAdapter {
     /// `mmap_size = 268435456`, a separate 16-connection read-only pool, and a dedicated 1-connection
     /// WAL checkpointer pool. Returns [`SlabError::Internal`] if `database_url` cannot be parsed.
     pub async fn connect(database_url: &str) -> SlabResult<Self> {
-        let is_memory = database_url == "sqlite::memory:" || database_url.contains("mode=memory");
+        let is_memory = is_memory_sqlite_url(database_url);
 
         let mut write_opts = SqliteConnectOptions::from_str(database_url)
             .map_err(|e| SlabError::internal(format!("invalid DATABASE_URL: {e}")))?
@@ -1009,7 +1043,7 @@ impl SqliteAdapter {
                 .read_only(true)
                 .foreign_keys(true)
                 .busy_timeout(Duration::from_secs(5))
-                .pragma("cache_size", "-64000")
+                .pragma("cache_size", "-8000")
                 .pragma("temp_store", "MEMORY")
                 .pragma("trusted_schema", "OFF")
                 .pragma("mmap_size", "268435456");
@@ -1224,9 +1258,9 @@ impl SqliteAdapter {
         Ok(out)
     }
 
-    /// Reads a `.sql` file from disk and executes its statements atomically inside a `SQLite` transaction.
+    /// Reads a `.sql` file from disk asynchronously and executes its statements atomically inside a `SQLite` transaction.
     pub async fn execute_sql_file(&self, path: &Path) -> SlabResult<()> {
-        let sql = std::fs::read_to_string(path).map_err(|e| {
+        let sql = tokio::fs::read_to_string(path).await.map_err(|e| {
             SlabError::internal(format!("failed to read SQL file {}: {e}", path.display()))
         })?;
         if sql.trim().is_empty() {
@@ -1324,30 +1358,38 @@ impl SqliteAdapter {
         }))
     }
 
-    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer pool and cleanly closes
-    /// the reader, checkpointer, and writer connection pools.
+    /// Cleanly closes reader and checkpointer pools, runs `PRAGMA wal_checkpoint(TRUNCATE)` on the
+    /// writer pool, logs if any frames remained busy, and closes the writer pool.
     pub async fn checkpoint_and_close(&self) {
-        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&self.write_pool)
-            .await
-        {
-            tracing::warn!(error = %err, "SQLite WAL checkpoint failed during shutdown");
-        }
         if let Some(ref ckpt_pool) = self.checkpoint_pool {
             ckpt_pool.close().await;
+            self.read_pool.close().await;
         }
-        self.read_pool.close().await;
+        match sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&self.write_pool)
+            .await
+        {
+            Ok((busy, log_frames, checkpointed_frames)) if busy != 0 => {
+                tracing::warn!(
+                    busy,
+                    log_frames,
+                    checkpointed_frames,
+                    "SQLite WAL TRUNCATE checkpoint could not truncate all frames during shutdown"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "SQLite WAL checkpoint failed during shutdown");
+            }
+        }
         self.write_pool.close().await;
     }
 
     /// Runs `SQLite` `EXPLAIN QUERY PLAN` for a single read-only `SELECT` or `WITH` statement
     /// against the read pool and returns each plan `detail` line.
     pub async fn explain_query_plan(&self, sql: &str) -> SlabResult<Vec<String>> {
-        let trimmed = sql.trim();
-        if trimmed.is_empty() {
-            return Err(SlabError::bad_request("SQL query cannot be empty"));
-        }
-        if trimmed.contains(';') {
+        let trimmed = strip_optional_trailing_semicolon(sql)?;
+        if has_unquoted_semicolon(trimmed) {
             return Err(SlabError::bad_request(
                 "SQL query must be a single statement without semicolons",
             ));
@@ -1385,15 +1427,12 @@ impl SqliteAdapter {
 
     /// Validates a single SQL statement offline against the loaded `SQLite` schema without executing it.
     ///
-    /// Rejects empty SQL or multi-statement SQL containing `;` with [`SlabError::BadRequest`], then
-    /// prepares the statement on the read pool to verify syntax, table names, and column names for
-    /// `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `WITH` statements.
+    /// Rejects empty SQL or multi-statement SQL containing `;` outside quoted literals with
+    /// [`SlabError::BadRequest`], then prepares the statement on the read pool to verify syntax,
+    /// table names, and column names for `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `WITH`.
     pub async fn validate_sql(&self, sql: &str) -> SlabResult<()> {
-        let trimmed = sql.trim();
-        if trimmed.is_empty() {
-            return Err(SlabError::bad_request("SQL query cannot be empty"));
-        }
-        if trimmed.contains(';') {
+        let trimmed = strip_optional_trailing_semicolon(sql)?;
+        if has_unquoted_semicolon(trimmed) {
             return Err(SlabError::bad_request(
                 "SQL query must be a single statement without semicolons",
             ));
@@ -1402,6 +1441,53 @@ impl SqliteAdapter {
         let _stmt = sqlx::Executor::prepare(self.reader(), trimmed).await?;
         Ok(())
     }
+}
+
+fn strip_optional_trailing_semicolon(sql: &str) -> SlabResult<&str> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err(SlabError::bad_request("SQL query cannot be empty"));
+    }
+    let stripped = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        return Err(SlabError::bad_request("SQL query cannot be empty"));
+    }
+    Ok(stripped)
+}
+
+fn has_unquoted_semicolon(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b';' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Engine-specific database adapter backing [`Db`].

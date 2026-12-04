@@ -12,8 +12,8 @@ In Slabs, the server owns the database, validation, authorization, and HTML rend
 
 1. Maud (`maud!` macro in `slabs-html`) compiles HTML templates directly into Rust code that appends to a `String`. Every interpolated value is HTML-escaped at compile time. `PreEscaped` is omitted from `slabs::prelude::*` on purpose so raw HTML requires an explicit `slabs::html::PreEscaped` import, and untrusted Markdown runs through `html::render_markdown(&text)`.
 2. Tailwind CSS v4 runs as a single standalone native binary via `mise` with zero `node_modules`. `assets/input.css` contains `@import "tailwindcss";` and `@source "../slabs";`, so `slabs css` (and `slabs dev`) compiles minified `assets/styles/app.css` served at a content-hashed `/assets/{hash}/styles/app.css` URL with `Cache-Control: public, max-age=31536000, immutable`. Compiled `assets/styles/app.css` stays gitignored to eliminate CSS merge conflicts, and the generated `Dockerfile` compiles it during `docker build` using pinned standalone Tailwind CSS `v4.1.4`.
-3. Basecoat UI (`/_slabs/vendor/basecoat.min.css` and `basecoat.min.js`) ships shadcn-style CSS tokens (`--background`, `--foreground`, `--card`, `--border`, `--muted`, `--primary`), semantic HTML classes (`.btn`, `.card`, `.input`, `.badge`), and `@view-transition { navigation: auto; }` inside `basecoat.min.css` so page transitions preserve a strict Content Security Policy without an inline `<style>` tag in `<head>`.
-4. HTMX 2, SSE, and Idiomorph (`/_slabs/vendor/htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`) drive partial page updates (`hx-get`, `hx-post`, `hx-target`, `hx-push-url`), out-of-band updates (`htmx::oob`, `htmx::oob_replace`, `htmx::oob_delete`), live server pushes (`sse-connect`, `sse-swap`), and DOM diffing (`hx-swap="morph:innerHTML"`). `html::document` enables `hx-ext="morph"` on `<body>` and links `/_slabs/vendor/basecoat.min.css` in `<head>`.
+3. Basecoat UI (`/_slabs/vendor/basecoat.min.css` and `basecoat.min.js`) ships shadcn-style CSS tokens (`--background`, `--foreground`, `--card`, `--border`, `--muted`, `--primary`), semantic HTML classes (`.btn`, `.card`, `.input`, `.badge`), `@view-transition { navigation: auto; }`, and a pure-CSS `@media (prefers-color-scheme: dark)` mirror scoped to `html[data-theme="system"]` so pages follow OS light/dark settings automatically with zero JavaScript, zero FOUC, and strict CSP compliance.
+4. HTMX 2, SSE, and Idiomorph (`/_slabs/vendor/htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`) drive partial page updates (`hx-get`, `hx-post`, `hx-target`, `hx-push-url`), out-of-band updates (`htmx::oob`, `htmx::oob_replace`, `htmx::oob_delete`), live server pushes (`sse-connect`, `sse-swap`), and DOM diffing (`hx-swap="morph:innerHTML"`). `html::Page` emits `<meta name="htmx-config">` so HTTP `422 Unprocessable Entity` validation fragments swap automatically, enables `hx-ext="morph"` on `<body>`, and links `/_slabs/vendor/basecoat.min.css` in `<head>`.
 5. Alpine.js 3 (`/_slabs/vendor/alpine.min.js`) and native HTML elements handle transient browser-only state such as keyboard shortcuts (`@keydown.window`), dropdown toggles, and copy buttons. Modals and popovers use native `<dialog>` and the HTML `popover` attribute instead of custom focus-trap libraries.
 
 ## Build pages with `html::Page`, `slabs new slab --html`, and `slabs/_layout.rs`
@@ -25,20 +25,26 @@ slabs new slab products list_products --method get --path /products --html
 slabs new slab products create_product --method post --path /products --html
 ```
 
-Use `html::Page` when you need to customize `<html lang>`, theme (`html::Theme::Dark`, `html::Theme::Light`, or `html::Theme::System`), `<meta name="theme-color">`, `<meta name="description">`, or `<body>` classes while keeping strict CSP compliance and zero inline scripts or styles:
+Use `html::Page` to render responsive, CSP-compliant HTML5 pages with zero inline scripts or styles. By default, `html::Page` uses `Theme::System` (`data-theme="system"`, `<meta name="color-scheme" content="light dark">`, and adaptive light/dark `<meta name="theme-color">` tags), following the user's OS light/dark preference automatically with no forced UI toggle.
+
+Configure the app-level theme in `src/main.rs` (`config.with_theme(Theme::Light)`) or via `SLABS_THEME=system|light|dark`, and forward `.theme(ctx.config.default_theme)` in your pages and layout helpers:
+
+- **`Theme::System` (default):** Emits `data-theme="system"` on `<html>`. Basecoat semantic tokens (`bg-background`, `text-foreground`, `bg-card`, `border-border`, `text-muted-foreground`) switch automatically via `@media (prefers-color-scheme: dark)` with zero JavaScript and zero `dark:` HTML classes.
+- **`Theme::Light`:** Emits neither `class="dark"` nor `data-theme` on `<html>`, producing pure single-theme light HTML with zero dark theme classes or dark styles active.
+- **`Theme::Dark`:** Emits `class="dark"` on `<html>` to lock the app to dark mode.
+- **Custom toggle:** If your app wants a user-controlled light/dark toggle in the UI, keep `Theme::System` and add a small Alpine.js control that toggles `class="dark"` or `data-theme` on `document.documentElement`.
 
 ```rust
 let page = html::Page::new("Store", body)
     .lang("en")
-    .theme(html::Theme::Light)
-    .theme_color("#D34516")
+    .theme(ctx.config.default_theme)
     .description("Handmade camp gear")
     .stylesheets(&ctx.assets.stylesheet_urls())
     .scripts(&ctx.assets.behavior_urls())
     .render();
 ```
 
-`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` with the default dark theme.
+`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, use `email_layout("Order confirmed", body)` to wrap Maud markup in a responsive 600px inline-styled email card with zero external CSS or JavaScript.
 
 ### Multiple explicit layouts with `slabs/_layout.rs`
 
@@ -52,19 +58,20 @@ pub fn app(ctx: &AppCtx, title: &str, flash: Option<&Flash>, body: Markup) -> Ma
     html::Page::new(
         title,
         maud! {
-            header class="border-b px-6 py-3 flex items-center justify-between" {
-                a href="/" class="font-semibold" { "Store" }
+            header class="border-b px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3" {
+                a href=(crate::routes::pages::show_home()) class="font-semibold" { "Store" }
                 nav class="flex gap-4 text-sm" {
                     a href="/products" { "Products" }
                     a href="/settings" { "Settings" }
                 }
             }
-            main class="mx-auto max-w-4xl px-6 py-8 space-y-6" {
+            main class="mx-auto w-full max-w-4xl px-4 sm:px-6 py-6 sm:py-8 space-y-6" {
                 (html::flash_banner(flash))
                 (body)
             }
         },
     )
+    .theme(ctx.config.default_theme)
     .stylesheets(&ctx.assets.stylesheet_urls())
     .scripts(&ctx.assets.behavior_urls())
     .render()
@@ -74,11 +81,12 @@ pub fn auth(ctx: &AppCtx, title: &str, body: Markup) -> Markup {
     html::Page::new(
         title,
         maud! {
-            main class="mx-auto max-w-md px-6 py-16 space-y-6" {
+            main class="mx-auto w-full max-w-md px-4 sm:px-6 py-10 sm:py-16 space-y-6" {
                 (body)
             }
         },
     )
+    .theme(ctx.config.default_theme)
     .stylesheets(&ctx.assets.stylesheet_urls())
     .scripts(&ctx.assets.behavior_urls())
     .render()

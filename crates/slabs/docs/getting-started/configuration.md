@@ -15,6 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     slabs::init_tracing();
 
     let config = slabs::AppConfig::from_env("store")
+        .with_theme(slabs::Theme::System)
         .with_job_concurrency(8)
         .with_job_retention_days(14)
         .with_max_body_bytes(8 * 1024 * 1024)
@@ -32,6 +33,7 @@ Available typed builders on `AppConfig`:
 | Builder method | Field | Default |
 | --- | --- | --- |
 | `with_bind_addr(addr)` | `bind_addr` | `127.0.0.1:3000` (or `0.0.0.0:$PORT` in staging/production) |
+| `with_theme(Theme)` | `default_theme` | `Theme::System` (automatic OS light/dark; set `Theme::Light` or `Theme::Dark` for a single theme) |
 | `with_cookie_secure(bool)` | `cookie_secure` | `true` in staging/production, `false` in dev/test |
 | `with_csrf_enforce(bool)` | `csrf_enforce` | `true` |
 | `with_trust_proxy(bool)` | `trust_proxy` | `false` |
@@ -46,12 +48,13 @@ Available typed builders on `AppConfig`:
 | `with_incident_stale_days(u64)` | `incident_stale_days` | `30` (`0` disables auto-close) |
 | `with_webhooks_live(bool)` | `webhooks_live` | `false` |
 | `with_webhooks_allow_local(bool)` | `webhooks_allow_local` | `false` |
+| `with_shutdown_timeout_secs(u64)` | `shutdown_timeout_secs` | `15` (bounded HTTP + worker drain on `SIGINT`/`SIGTERM`) |
 
 To override a single route's payload limit without changing the app-wide cap, call `.max_body_bytes(limit)` directly on `SlabDef` in that slab file.
 
 ## Environments and fail-closed validation
 
-`SLABS_ENV` accepts `development` (default, alias `dev`), `test`, `staging` (alias `review`), and `production` (alias `prod`). At startup, `SlabsApp::boot` calls `config.validate()`. In `staging` and `production`, `validate()` refuses to boot if any of these checks fail:
+`SLABS_ENV` accepts `development` (default, alias `dev`), `test`, `staging` (alias `review`), and `production` (alias `prod`). Any unrecognized value fails closed as `Production` and refuses to boot in `AppConfig::validate()`. At startup, `SlabsApp::boot` calls `config.validate()`. In `staging` and `production`, `validate()` refuses to boot if any of these checks fail:
 
 - `SLABS_SECRET_KEY` is unset, shorter than 32 bytes, or matches the development sentinel.
 - Any entry in `SLABS_PREVIOUS_SECRET_KEYS` is shorter than 32 bytes or matches the development sentinel.

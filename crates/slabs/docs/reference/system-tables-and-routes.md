@@ -9,17 +9,17 @@ This reference lists the twelve framework-owned database tables, the built-in ro
 | Table | Primary key and key columns | Indexes | Owned by |
 | --- | --- | --- | --- |
 | `slabs_sessions` | `id` (`ses_...`), `user_id`, `role`, `token_hash` (UNIQUE), `expires_at`, `created_at` | `(user_id)`, `(expires_at)` | `slabs-auth` |
-| `slabs_magic_links` | `id` (`mlk_...`), `email`, `purpose`, `code_hash` (UNIQUE), `expires_at`, `created_at` | `(expires_at)` | `slabs-auth` |
+| `slabs_magic_links` | `id` (`mlk_...`), `email`, `purpose`, `code_hash` (UNIQUE), `expires_at`, `created_at` | `(expires_at)`, `(email, purpose)` | `slabs-auth` |
 | `slabs_access_tokens` | `id` (`pat_...`), `user_id`, `role`, `description`, `permission`, `token_hash` (UNIQUE), `last_used_at`, `expires_at`, `created_at` | `(user_id)` | `slabs-auth` |
-| `slabs_jobs` | `id` (`job_...`), `job_name`, `queue`, `payload_json`, `status`, `attempts`, `max_attempts`, `run_at`, `locked_until`, `last_error`, `created_at`, `updated_at` | `(status, run_at, created_at)`, `(status, locked_until)` | `slabs-jobs` |
+| `slabs_jobs` | `id` (`job_...`), `job_name`, `queue`, `payload_json`, `status`, `attempts`, `max_attempts`, `run_at`, `locked_until`, `last_error`, `created_at`, `updated_at` | `(status, run_at, created_at)`, `(status, locked_until)`, `(status, updated_at)`, `(created_at DESC)` | `slabs-jobs` |
 | `slabs_cache` | `cache_key` (PRIMARY KEY), `value_text`, `expires_at`, `updated_at` | `(expires_at)` | `slabs-cache` |
-| `slabs_mail_outbox` | `id` (`eml_...`), `from_addr`, `to_addr`, `subject`, `text_body`, `html_body`, `sent_at` | Primary key | `slabs-mail` |
+| `slabs_mail_outbox` | `id` (`eml_...`), `from_addr`, `to_addr`, `subject`, `text_body`, `html_body`, `sent_at` | `(sent_at DESC)` | `slabs-mail` |
 | `slabs_blobs` | `id` (`blb_...`), `filename`, `content_type`, `byte_size`, `checksum_sha256`, `storage_key` (UNIQUE), `scope`, `created_at` | Primary key, unique `storage_key` | `slabs-storage` |
 | `slabs_webhooks` | `id` (`whk_...`), `scope_id`, `name`, `url`, `signing_secret`, `subscribed_actions_json`, `active`, `created_at` | `(scope_id, active)` | `slabs-webhooks` |
 | `slabs_webhook_deliveries` | `id`, `webhook_id` (FK `ON DELETE CASCADE`), `action`, `payload_json`, `signature`, `status`, `response_status`, `last_error`, `created_at`, `delivered_at` | `(webhook_id, created_at DESC)` | `slabs-webhooks` |
 | `slabs_idempotency_keys` | `(scope, key)` (composite PRIMARY KEY), `response_json`, `expires_at`, `created_at` | Primary key, `(expires_at)` | `slabs-db` / `slabs-webhooks` |
-| `slabs_audit_log` | `id` (`aud_...`), `actor_id`, `action`, `target_type`, `target_id`, `metadata_json`, `created_at` | `(target_type, target_id, created_at DESC)` | `slabs-db` |
-| `slabs_incidents` | `id` (`inc_...`), `fingerprint` (UNIQUE), `kind`, `source_file`, `route_pattern`, `status_code`, `error_message`, `detail`, `context_json`, `git_sha`, `occurrences`, `status` (`open`, `reopened`, `resolved`), `resolved_in_sha`, `recent_occurrences_json`, `first_seen_at`, `last_seen_at` | `(status, last_seen_at DESC)` | `slabs-db` / `slabs-http` |
+| `slabs_audit_log` | `id` (`aud_...`), `actor_id`, `action`, `target_type`, `target_id`, `metadata_json`, `created_at` | `(target_type, target_id, created_at DESC)`, `(created_at DESC)` | `slabs-db` |
+| `slabs_incidents` | `id` (`inc_...`), `fingerprint` (UNIQUE), `kind`, `source_file`, `route_pattern`, `status_code`, `error_message`, `detail`, `context_json`, `git_sha`, `occurrences`, `status` (`open`, `reopened`, `resolved`), `resolved_in_sha`, `recent_occurrences_json`, `first_seen_at`, `last_seen_at` | `(status, last_seen_at DESC)`, `(last_seen_at DESC)` | `slabs-db` / `slabs-http` |
 
 ## Automatic hourly housekeeping
 
@@ -87,8 +87,10 @@ Every slab returns `SlabResult<T>` (`Result<T, SlabError>`). `SlabError::into_re
 | `SlabError::NotFound(msg)` | `404` | `"not_found"` | Includes `msg`. |
 | `SlabError::Database(sqlx::Error::RowNotFound)` | `404` | `"not_found"` | Fixed message `"record not found"`. |
 | `SlabError::Conflict(msg)` | `409` | `"conflict"` | Includes `msg`. |
+| `SlabError::PayloadTooLarge(msg)` | `413` | `"payload_too_large"` | Includes `msg`. |
+| `SlabError::UnsupportedMediaType(msg)` | `415` | `"unsupported_media_type"` | Includes `msg`. |
 | `SlabError::Validation { field, message }` | `422` | `"validation_error"` | Includes `"field": field` and `"message": message`. |
-| `SlabError::ValidationErrors(fields)` | `422` | `"validation_error"` | Includes `"fields": { "<field>": ["<message>", ...] }` produced by `Validate::finish`. |
+| `SlabError::ValidationErrors(fields)` | `422` | `"validation_error"` | Includes `"message": "validation failed"` and `"fields": { "<field>": ["<message>", ...] }` produced by `Validate::finish`. |
 | `SlabError::TooManyRequests { retry_after_secs, message }` | `429` | `"too_many_requests"` | Sets `Retry-After: <secs>` header and `"retry_after_secs"` JSON field. |
 | `SlabError::Database(other)` | `500` | `"database_error"` | Logs raw error via `tracing::error!`; returns `"internal database error"` without leaking SQL. |
 | `SlabError::Internal(msg)` | `500` | `"internal_error"` | Logs `msg` via `tracing::error!`; returns `"internal server error"`. |

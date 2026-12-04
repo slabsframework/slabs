@@ -44,14 +44,13 @@ DATABASE_URL="sqlite://store.db?mode=rwc" slabs db migrate
 
 ## 2. Create a user-owned wishlist
 
-Create `slabs/wishlists/create_wishlist.rs`. Generate an unguessable `share_token` using `id::new("shr")` and bind `session.user_id` directly from the verified session:
+Create `slabs/wishlists/create_wishlist.rs`. Parse the form body with `SlabForm`, generate an unguessable `share_token` using `id::new("shr")`, stamp `created_at` with `ctx.clock.now_rfc3339()`, and bind `session.user_id` directly from the verified session:
 
 ```rust
-use axum::{extract::State, http::StatusCode, Form, Json};
+use axum::{extract::State, http::StatusCode, Json};
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/wishlists", handle)
@@ -75,7 +74,7 @@ pub struct Output {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<(StatusCode, Json<Output>)> {
     let session = ctx.auth.require_session(&jar).await?;
     let name = input.name.trim().to_string();
@@ -88,7 +87,7 @@ async fn handle(
 
     let wishlist_id = id::new("wls");
     let share_token = id::new("shr");
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
     sqlx::query(
@@ -155,7 +154,7 @@ mod tests {
 
 ## 3. Toggle items with ownership scoping and HTMX
 
-Create `slabs/wishlists/toggle_item.rs`. Inside the transaction, verify both that `wishlists.user_id = session.user_id` (so one user cannot mutate another user's wishlist) and that the product exists before inserting into `wishlist_items`:
+Create `slabs/wishlists/toggle_item.rs`. Inside the transaction, verify both that `wishlists.user_id = session.user_id` (so one user cannot mutate another user's wishlist) and that the product exists before inserting into `wishlist_items`, then render the toggle button using `crate::routes::wishlists::toggle_item(&wishlist_id, &product_id)`:
 
 ```rust
 use axum::{
@@ -164,7 +163,6 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/wishlists/{wishlist_id}/items/{product_id}", handle)
@@ -210,7 +208,7 @@ async fn handle(
             return Err(SlabError::not_found("product not found"));
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = ctx.clock.now_rfc3339();
         sqlx::query(
             "INSERT INTO wishlist_items (wishlist_id, product_id, added_at)
              VALUES (?, ?, ?)",
@@ -234,9 +232,9 @@ async fn handle(
         StatusCode::OK,
         maud! {
             button
-                hx-post=(format!("/wishlists/{wishlist_id}/items/{product_id}"))
+                hx-post=(crate::routes::wishlists::toggle_item(&wishlist_id, &product_id))
                 hx-swap="outerHTML"
-                class="btn" {
+                class="btn w-full sm:w-auto" {
                 (label)
             }
         },
@@ -282,7 +280,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_kettle', 'Kettle', '', 4200, 5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 
@@ -314,7 +312,7 @@ Because the query scopes by `user_id`, `[security]` produces zero `possible-idor
 
 ## 4. Share a public wishlist by token
 
-Create `slabs/wishlists/show_shared.rs` marked `.public()`. Query only wishlists where `share_token = ? AND is_public = 1` so private wishlists return `404 Not Found`:
+Create `slabs/wishlists/show_shared.rs` marked `.public()`. Query only wishlists where `share_token = ? AND is_public = 1` so private wishlists return `404 Not Found`, render the page with `html::Page` forwarding `ctx.config.default_theme`, and link each product with `crate::routes::products::show_product(&item.id)`:
 
 ```rust
 use axum::extract::{Path, State};
@@ -340,17 +338,13 @@ struct SharedItem {
     price_cents: i64,
 }
 
-async fn handle(
-    State(ctx): State<AppCtx>,
-    Path(share_token): Path<String>,
-) -> SlabResult<Markup> {
-    let wishlist: SharedWishlist = sqlx::query_as(
-        "SELECT id, name FROM wishlists WHERE share_token = ? AND is_public = 1",
-    )
-    .bind(&share_token)
-    .fetch_optional(ctx.db.reader())
-    .await?
-    .ok_or_else(|| SlabError::not_found("wishlist not found"))?;
+async fn handle(State(ctx): State<AppCtx>, Path(share_token): Path<String>) -> SlabResult<Markup> {
+    let wishlist: SharedWishlist =
+        sqlx::query_as("SELECT id, name FROM wishlists WHERE share_token = ? AND is_public = 1")
+            .bind(&share_token)
+            .fetch_optional(ctx.db.reader())
+            .await?
+            .ok_or_else(|| SlabError::not_found("wishlist not found"))?;
 
     let items: Vec<SharedItem> = sqlx::query_as(
         "SELECT p.id, p.name, p.price_cents
@@ -363,24 +357,26 @@ async fn handle(
     .fetch_all(ctx.db.reader())
     .await?;
 
-    Ok(html::document(
+    Ok(html::Page::new(
         &wishlist.name,
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {
-            main class="mx-auto max-w-2xl px-6 py-10 space-y-4" {
+            main class="mx-auto w-full max-w-2xl px-4 sm:px-6 py-6 sm:py-10 space-y-4" {
                 h1 class="text-2xl font-bold" { (wishlist.name) }
                 ul class="space-y-2" {
                     @for item in &items {
-                        li class="card p-3 flex justify-between" {
-                            a href=(format!("/products/{}", item.id)) class="font-medium hover:underline" { (item.name) }
+                        li class="card p-3 flex flex-wrap items-center justify-between gap-2" {
+                            a href=(crate::routes::products::show_product(&item.id)) class="font-medium hover:underline" { (item.name) }
                             span { (format!("${:.2}", item.price_cents as f64 / 100.0)) }
                         }
                     }
                 }
             }
         },
-    ))
+    )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render())
 }
 
 #[cfg(test)]
@@ -413,7 +409,7 @@ mod tests {
             "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
              VALUES ('prd_pan', 'Cast Iron Pan', '', 6500, 4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
-        .execute(app.ctx.db.pool())
+        .execute(app.ctx.db.writer())
         .await
         .expect("seed product");
 

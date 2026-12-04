@@ -16,6 +16,7 @@ bytes.workspace = true
 hex.workspace = true
 mime_guess.workspace = true
 sha2.workspace = true
+tracing.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

@@ -58,16 +58,17 @@
 //! # }
 //! ```
 
-use chrono::{SecondsFormat, Utc};
+use chrono::SecondsFormat;
 use lettre::{
     message::{header::ContentType, MultiPart},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use slabs_core::{id, AppEnv, SlabError, SlabResult};
+use slabs_core::{id, AppEnv, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const MAX_RESEND_ERROR_BYTES: usize = 4 * 1024;
@@ -157,14 +158,19 @@ impl MailTransport {
     #[must_use]
     pub fn from_env() -> Self {
         if let Ok(api_key) = std::env::var("SLABS_RESEND_API_KEY") {
-            if !api_key.trim().is_empty() {
+            let api_key = api_key.trim().to_string();
+            if !api_key.is_empty() {
                 let endpoint = std::env::var("SLABS_RESEND_URL")
-                    .unwrap_or_else(|_| "https://api.resend.com/emails".to_string());
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "https://api.resend.com/emails".to_string());
                 return Self::Resend { api_key, endpoint };
             }
         }
         if let Ok(url) = std::env::var("SLABS_SMTP_URL") {
-            if !url.trim().is_empty() {
+            let url = url.trim().to_string();
+            if !url.is_empty() {
                 return Self::Smtp { url };
             }
         }
@@ -179,9 +185,11 @@ impl MailTransport {
 #[derive(Debug, Clone)]
 pub struct Mailer {
     db: Db,
+    clock: Clock,
     default_from: String,
     transport: MailTransport,
-    http: reqwest::Client,
+    http: Arc<OnceLock<reqwest::Client>>,
+    smtp_pool: Arc<Mutex<Option<AsyncSmtpTransport<Tokio1Executor>>>>,
     allow_insecure_transport: bool,
 }
 
@@ -192,25 +200,56 @@ impl Mailer {
         Self::with_transport(db, default_from, MailTransport::OutboxOnly)
     }
 
-    /// Create a mailer with an explicit [`MailTransport`] backend, no HTTP redirects, and a 10-second HTTP timeout.
+    /// Create a mailer with an explicit [`MailTransport`] backend, lazily initialized HTTP/SMTP
+    /// clients, no HTTP redirects, and a 10-second HTTP timeout.
     #[must_use]
     pub fn with_transport(
         db: Db,
         default_from: impl Into<String>,
         transport: MailTransport,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("failed to build reqwest client");
         Self {
             db,
+            clock: Clock::system(),
             default_from: default_from.into(),
             transport,
-            http,
+            http: Arc::new(OnceLock::new()),
+            smtp_pool: Arc::new(Mutex::new(None)),
             allow_insecure_transport: false,
         }
+    }
+
+    /// Attach an injectable [`Clock`] for deterministic timestamps in tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn http_client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client")
+        })
+    }
+
+    fn get_or_build_smtp(&self, url: &str) -> SlabResult<AsyncSmtpTransport<Tokio1Executor>> {
+        let mut guard = self
+            .smtp_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        let built = AsyncSmtpTransport::<Tokio1Executor>::from_url(url)
+            .map_err(|_| SlabError::internal("invalid SLABS_SMTP_URL configuration"))?
+            .timeout(Some(SMTP_TIMEOUT))
+            .build();
+        *guard = Some(built.clone());
+        Ok(built)
     }
 
     /// Configure whether insecure transports (`http://` Resend endpoints or plaintext `smtp://`)
@@ -256,7 +295,10 @@ impl Mailer {
         reject_header_injection("subject", &email.subject)?;
 
         let mail_id = id::new("eml");
-        let sent_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
+        let sent_at = self
+            .clock
+            .now()
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
 
         match &self.transport {
             MailTransport::OutboxOnly => {}
@@ -274,7 +316,7 @@ impl Mailer {
                 }
 
                 let resp = self
-                    .http
+                    .http_client()
                     .post(endpoint)
                     .bearer_auth(api_key)
                     .json(&payload)
@@ -293,10 +335,7 @@ impl Mailer {
             MailTransport::Smtp { url } => {
                 validate_smtp_url(url, self.allow_insecure_transport)?;
 
-                let mailer = AsyncSmtpTransport::<Tokio1Executor>::from_url(url)
-                    .map_err(|_| SlabError::internal("invalid SLABS_SMTP_URL configuration"))?
-                    .timeout(Some(SMTP_TIMEOUT))
-                    .build();
+                let mailer = self.get_or_build_smtp(url)?;
 
                 let builder =
                     Message::builder()
@@ -412,23 +451,26 @@ fn validate_resend_endpoint(endpoint: &str, allow_insecure: bool) -> SlabResult<
 fn validate_smtp_url(url: &str, allow_insecure: bool) -> SlabResult<()> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let query = lower.split_once('?').map(|(_, q)| q);
+    let without_fragment = lower.split('#').next().unwrap_or(&lower);
+    let query = without_fragment.split_once('?').map(|(_, q)| q);
     let has_tls_none = query.is_some_and(|q| q.split('&').any(|p| p == "tls=none"));
+    let has_tls_opportunistic =
+        query.is_some_and(|q| q.split('&').any(|p| p == "tls=opportunistic"));
     let has_tls_required = query.is_some_and(|q| q.split('&').any(|p| p == "tls=required"));
 
-    if lower.starts_with("smtps://") {
-        if has_tls_none && !allow_insecure {
+    if without_fragment.starts_with("smtps://") {
+        if (has_tls_none || has_tls_opportunistic) && !allow_insecure {
             return Err(SlabError::internal(
-                "SMTP configuration error: tls=none is not permitted",
+                "SMTP configuration error: tls=none and tls=opportunistic are not permitted",
             ));
         }
         return Ok(());
     }
-    if lower.starts_with("smtp://") {
+    if without_fragment.starts_with("smtp://") {
         if allow_insecure {
             return Ok(());
         }
-        if has_tls_required && !has_tls_none {
+        if has_tls_required && !has_tls_none && !has_tls_opportunistic {
             return Ok(());
         }
         return Err(SlabError::internal(
@@ -596,7 +638,10 @@ mod tests {
         for bad_url in [
             "smtp://user:supersecretpw@smtp.example.com:25",
             "smtp://user:supersecretpw@smtp.example.com:587?tls=none",
+            "smtp://user:supersecretpw@smtp.example.com:587?tls=opportunistic",
+            "smtp://user:supersecretpw@smtp.example.com:587#?tls=required",
             "smtps://user:supersecretpw@smtp.example.com:465?tls=none",
+            "smtps://user:supersecretpw@smtp.example.com:465?tls=opportunistic",
             "ftp://user:supersecretpw@smtp.example.com",
         ] {
             let mailer = Mailer::with_transport(

@@ -264,7 +264,14 @@ impl TestApp {
 
     /// Send an unauthenticated HTMX `POST` request (`HX-Request: true`) with a URL-encoded form body.
     pub async fn post_form(&self, uri: &str, form_body: &str) -> TestResponse {
-        self.post_form_with_cookie(uri, "", form_body).await
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("hx-request", "true")
+            .body(Body::from(form_body.to_string()))
+            .unwrap();
+        self.request(req).await
     }
 
     /// Send an HTMX `POST` request (`HX-Request: true`) with a URL-encoded form body and a `Cookie` header.
@@ -274,14 +281,46 @@ impl TestApp {
         cookie: &str,
         form_body: &str,
     ) -> TestResponse {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("hx-request", "true");
+        if !cookie.is_empty() {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        let req = builder.body(Body::from(form_body.to_string())).unwrap();
+        self.request(req).await
+    }
+
+    /// Send an unauthenticated plain browser `POST` request (no `HX-Request` header) with a
+    /// URL-encoded form body, for testing progressive enhancement when JavaScript is disabled.
+    pub async fn post_plain_form(&self, uri: &str, form_body: &str) -> TestResponse {
         let req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header("hx-request", "true")
-            .header(header::COOKIE, cookie)
             .body(Body::from(form_body.to_string()))
             .unwrap();
+        self.request(req).await
+    }
+
+    /// Send a plain browser `POST` request (no `HX-Request` header) with a URL-encoded form body
+    /// and a `Cookie` header.
+    pub async fn post_plain_form_with_cookie(
+        &self,
+        uri: &str,
+        cookie: &str,
+        form_body: &str,
+    ) -> TestResponse {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if !cookie.is_empty() {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        let req = builder.body(Body::from(form_body.to_string())).unwrap();
         self.request(req).await
     }
 
@@ -596,22 +635,29 @@ impl TestResponse {
         })
     }
 
-    /// Extract the `slabs_session=...` cookie pair from `Set-Cookie` headers, if present.
+    /// Extract the last non-empty `slabs_session=...` (or `__Host-slabs_session=...`) cookie pair
+    /// from `Set-Cookie` headers, if present.
     ///
     /// Pass the returned string to [`TestApp`] `*_with_cookie` methods to keep the session active.
     pub fn session_cookie(&self) -> Option<String> {
+        let mut found: Option<String> = None;
         for value in self.headers.get_all(header::SET_COOKIE) {
             if let Ok(s) = value.to_str() {
                 if let Some(pair) = s.split(';').next() {
-                    if pair.starts_with("slabs_session=")
-                        || pair.starts_with("__Host-slabs_session=")
+                    if let Some(val) = pair
+                        .strip_prefix("slabs_session=")
+                        .or_else(|| pair.strip_prefix("__Host-slabs_session="))
                     {
-                        return Some(pair.to_string());
+                        if val.is_empty() {
+                            found = None;
+                        } else {
+                            found = Some(pair.to_string());
+                        }
                     }
                 }
             }
         }
-        None
+        found
     }
 
     /// Assert that the response status equals `expected`, returning `&self` for chaining.

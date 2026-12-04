@@ -96,14 +96,16 @@ For single errors, return `SlabError` constructors directly:
 - `SlabError::forbidden("message")` -> HTTP `403`
 - `SlabError::not_found("message")` -> HTTP `404`
 - `SlabError::conflict("message")` -> HTTP `409`
+- `SlabError::payload_too_large("message")` -> HTTP `413`
+- `SlabError::unsupported_media_type("message")` -> HTTP `415`
 
 Never call `.unwrap()` or `.expect()` in handler code outside `#[cfg(test)]`; `slabs check` rejects them as hard errors.
 
 ## Structured extractors (`SlabJson`, `SlabForm`, `SlabQuery`) and `HtmlOrJson`
 
-Prefer `SlabJson<T>`, `SlabForm<T>`, and `SlabQuery<T>` (re-exported in `slabs::prelude::*`) over raw `axum::Json` / `axum::Form` / `axum::extract::Query` when you want parse and deserialization rejections to return Slabs' structured `SlabError` JSON envelope (`422` for deserialization mismatches, `400` for malformed syntax or missing content-type) instead of plain text.
+Prefer `SlabJson<T>`, `SlabForm<T>`, and `SlabQuery<T>` (re-exported in `slabs::prelude::*`) over raw `axum::Json` / `axum::Form` / `axum::extract::Query` when you want parse and deserialization rejections to return Slabs' structured `SlabError` JSON envelope (`422` for deserialization mismatches, `415` for missing/wrong `Content-Type`, `413` for oversized bodies, `400` for malformed syntax) instead of plain text.
 
-When a single slab serves both browser HTML and JSON API callers, use `HtmlOrJson::negotiate(&headers, html_fn, json_fn)` (backed by `wants_json(&headers)`):
+When a single slab serves both browser HTML and JSON API callers, use `HtmlOrJson::negotiate(&headers, html_fn, json_fn)` (backed by `wants_json(&headers)` with RFC 9110 `q=` quality-weight parsing and automatic `Vary: Accept, HX-Request` headers):
 
 ```rust
 Ok(HtmlOrJson::negotiate(

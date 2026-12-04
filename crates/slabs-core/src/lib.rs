@@ -145,9 +145,9 @@ impl Clock {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match state {
-            ClockState::System { offset_ms } => {
-                Utc::now() + ChronoDuration::milliseconds(offset_ms)
-            }
+            ClockState::System { offset_ms } => Utc::now()
+                .checked_add_signed(ChronoDuration::milliseconds(offset_ms))
+                .unwrap_or_else(Utc::now),
             ClockState::Fixed(at) => at,
         }
     }
@@ -161,14 +161,17 @@ impl Clock {
 
     /// Advance this clock forward by `delta` (visible to all clones sharing this handle).
     pub fn advance(&self, delta: std::time::Duration) {
-        let delta_ms = i64::try_from(delta.as_millis()).unwrap_or(i64::MAX);
+        const MAX_OFFSET_MS: i64 = 100_000_000_000_000;
+        let delta_ms = i64::try_from(delta.as_millis())
+            .unwrap_or(MAX_OFFSET_MS)
+            .min(MAX_OFFSET_MS);
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *guard {
             ClockState::System { ref mut offset_ms } => {
-                *offset_ms = offset_ms.saturating_add(delta_ms);
+                *offset_ms = offset_ms.saturating_add(delta_ms).min(MAX_OFFSET_MS);
             }
             ClockState::Fixed(ref mut at) => {
                 if let Some(next) = at.checked_add_signed(ChronoDuration::milliseconds(delta_ms)) {
@@ -251,6 +254,14 @@ pub enum SlabError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// Request body exceeds the configured size limit (HTTP 413, `error: "payload_too_large"`).
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    /// Request `Content-Type` is missing or unsupported (HTTP 415, `error: "unsupported_media_type"`).
+    #[error("unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     /// Rate limit exceeded (HTTP 429, `error: "too_many_requests"`).
     ///
     /// Sets the `Retry-After` response header to `retry_after_secs`.
@@ -316,6 +327,18 @@ impl SlabError {
         Self::Conflict(msg.into())
     }
 
+    /// Creates a [`SlabError::PayloadTooLarge`] error (HTTP 413).
+    #[must_use]
+    pub fn payload_too_large(msg: impl Into<String>) -> Self {
+        Self::PayloadTooLarge(msg.into())
+    }
+
+    /// Creates a [`SlabError::UnsupportedMediaType`] error (HTTP 415).
+    #[must_use]
+    pub fn unsupported_media_type(msg: impl Into<String>) -> Self {
+        Self::UnsupportedMediaType(msg.into())
+    }
+
     /// Creates a [`SlabError::TooManyRequests`] error (HTTP 429) with a `Retry-After` value in seconds.
     #[must_use]
     pub fn too_many_requests(retry_after_secs: u64, msg: impl Into<String>) -> Self {
@@ -341,6 +364,8 @@ impl SlabError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::Database(sqlx::Error::RowNotFound) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -377,6 +402,7 @@ impl IntoResponse for SlabError {
             }),
             Self::ValidationErrors(fields) => json!({
                 "error": "validation_error",
+                "message": format!("validation failed on {} field(s)", fields.len()),
                 "fields": fields,
             }),
             Self::Database(sqlx::Error::RowNotFound) => json!({
@@ -635,7 +661,7 @@ impl AppEnv {
     ///
     /// Maps `"dev"` / `"development"` to [`AppEnv::Development`], `"test"` to [`AppEnv::Test`],
     /// `"staging"` / `"review"` to [`AppEnv::Staging`], and `"prod"` / `"production"` to
-    /// [`AppEnv::Production`]. Unrecognized values default to [`AppEnv::Development`].
+    /// [`AppEnv::Production`]. Use [`AppEnv::parse_env_strict`] for fail-closed parsing.
     #[must_use]
     pub fn parse_env(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -643,6 +669,20 @@ impl AppEnv {
             "staging" | "review" => Self::Staging,
             "prod" | "production" => Self::Production,
             _ => Self::Development,
+        }
+    }
+
+    /// Parses a deployment environment string strictly, rejecting unrecognized values (such as
+    /// `"produciton"` or `"stage"`) so callers fail closed instead of downgrading to development.
+    pub fn parse_env_strict(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "dev" | "development" => Ok(Self::Development),
+            "test" => Ok(Self::Test),
+            "staging" | "review" => Ok(Self::Staging),
+            "prod" | "production" => Ok(Self::Production),
+            other => Err(format!(
+                "unrecognized SLABS_ENV value `{other}`: expected one of development, test, staging, production"
+            )),
         }
     }
 
@@ -672,6 +712,46 @@ impl AppEnv {
             Self::Test => "test",
             Self::Staging => "staging",
             Self::Production => "production",
+        }
+    }
+}
+
+/// Color scheme mode applied to generated HTML pages.
+///
+/// Defaults to [`Theme::System`], which follows the user's operating-system light/dark preference
+/// via pure CSS `@media (prefers-color-scheme: dark)` with zero JavaScript and zero UI toggle.
+/// Set [`Theme::Light`] or [`Theme::Dark`] at the app level (`AppConfig::with_theme` or
+/// `SLABS_THEME=light|dark`) to render a single fixed theme without dark-mode rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Follow OS `prefers-color-scheme` automatically (`data-theme="system"` on `<html>`).
+    #[default]
+    System,
+    /// Render strictly in light mode (no `dark` class and no `data-theme="system"` on `<html>`).
+    Light,
+    /// Render strictly in dark mode (`class="dark"` on `<html>`).
+    Dark,
+}
+
+impl Theme {
+    /// Parses a theme string (`"system"`, `"light"`, `"dark"`), defaulting to [`Theme::System`].
+    #[must_use]
+    pub fn parse_theme(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    /// Returns the canonical lowercase string name of this theme.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
         }
     }
 }
@@ -740,8 +820,13 @@ pub struct AppConfig {
     pub incident_webhook_secret: Option<String>,
     /// Days of inactivity before active runtime incidents are auto-resolved (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables auto-closing).
     pub incident_stale_days: u64,
-    /// Graceful shutdown connection drain timeout in seconds before forcing exit (`SLABS_SHUTDOWN_TIMEOUT_SECS`, default `30`).
+    /// Graceful shutdown connection drain timeout in seconds before forcing exit (`SLABS_SHUTDOWN_TIMEOUT_SECS`, default `15`).
     pub shutdown_timeout_secs: u64,
+    /// Default color scheme for server-rendered HTML pages (`SLABS_THEME`, default [`Theme::System`]).
+    pub default_theme: Theme,
+    /// Invalid `SLABS_ENV` value captured during [`AppConfig::from_env`] so [`AppConfig::validate`] fails closed.
+    #[serde(default, skip_serializing)]
+    pub invalid_env_value: Option<String>,
     /// Unrecognized `SLABS_*` environment variable names detected when loading [`AppConfig::from_env`].
     #[serde(default, skip_serializing)]
     pub unknown_env_vars: Vec<String>,
@@ -788,6 +873,8 @@ impl fmt::Debug for AppConfig {
             .field("incident_webhook_secret", &redacted_incident_webhook_secret)
             .field("incident_stale_days", &self.incident_stale_days)
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
+            .field("default_theme", &self.default_theme)
+            .field("invalid_env_value", &self.invalid_env_value)
             .field("unknown_env_vars", &self.unknown_env_vars)
             .finish()
     }
@@ -806,6 +893,8 @@ impl AppConfig {
         "SLABS_CORS_ORIGINS",
         "SLABS_CSRF_ENFORCE",
         "SLABS_ENV",
+        "SLABS_EPHEMERAL_DB",
+        "SLABS_EPHEMERAL_SEEDED",
         "SLABS_EPHEMERAL_URL",
         "SLABS_GIT_SHA",
         "SLABS_INCIDENT_STALE_DAYS",
@@ -835,6 +924,7 @@ impl AppConfig {
         "SLABS_SLOW_REQUEST_MS",
         "SLABS_SMTP_URL",
         "SLABS_STORAGE_DIR",
+        "SLABS_THEME",
         "SLABS_TRUST_PROXY",
         "SLABS_URL",
         "SLABS_WEBHOOKS_ALLOW_LOCAL",
@@ -882,9 +972,15 @@ impl AppConfig {
     #[must_use]
     pub fn from_env(app_name: impl Into<String>) -> Self {
         let app_name = app_name.into();
-        let env = AppEnv::from_env();
+        let (env, invalid_env_value) = match std::env::var("SLABS_ENV") {
+            Ok(raw) => match AppEnv::parse_env_strict(&raw) {
+                Ok(parsed) => (parsed, None),
+                Err(_) => (AppEnv::Production, Some(raw)),
+            },
+            Err(_) => (AppEnv::Development, None),
+        };
         let secret_key = match std::env::var("SLABS_SECRET_KEY") {
-            Ok(val) if !val.trim().is_empty() => val,
+            Ok(val) if !val.trim().is_empty() => val.trim().to_owned(),
             _ if env.is_dev_or_test() => {
                 use rand_core::RngCore as _;
                 let mut bytes = [0u8; 32];
@@ -1025,7 +1121,10 @@ impl AppConfig {
             shutdown_timeout_secs: std::env::var("SLABS_SHUTDOWN_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(30),
+                .unwrap_or(15),
+            default_theme: std::env::var("SLABS_THEME")
+                .map_or(Theme::System, |v| Theme::parse_theme(&v)),
+            invalid_env_value,
             unknown_env_vars,
         }
     }
@@ -1069,7 +1168,9 @@ impl AppConfig {
             incident_webhook_url: None,
             incident_webhook_secret: None,
             incident_stale_days: 30,
-            shutdown_timeout_secs: 30,
+            shutdown_timeout_secs: 15,
+            default_theme: Theme::System,
+            invalid_env_value: None,
             unknown_env_vars: Vec::new(),
         }
     }
@@ -1172,6 +1273,13 @@ impl AppConfig {
         self
     }
 
+    /// Override the default HTML [`Theme`] (`Theme::System`, `Theme::Light`, or `Theme::Dark`).
+    #[must_use]
+    pub const fn with_theme(mut self, default_theme: Theme) -> Self {
+        self.default_theme = default_theme;
+        self
+    }
+
     /// Enable or disable live HTTP delivery for outbound webhooks.
     #[must_use]
     pub fn with_webhooks_live(mut self, webhooks_live: bool) -> Self {
@@ -1191,6 +1299,11 @@ impl AppConfig {
     /// Rejects missing, short (`< 32` bytes), or sentinel `SLABS_SECRET_KEY` values (as well as
     /// short or sentinel entries in `SLABS_PREVIOUS_SECRET_KEYS`) when `self.env.is_prod_like()` is `true`.
     pub fn validate(&self) -> SlabResult<()> {
+        if let Some(ref invalid) = self.invalid_env_value {
+            return Err(SlabError::internal(format!(
+                "invalid SLABS_ENV value `{invalid}`: expected one of development, test, staging, production"
+            )));
+        }
         if self.env.is_prod_like() {
             let trimmed = self.secret_key.trim();
             if trimmed.len() < 32 || trimmed == Self::DEV_SECRET_FALLBACK_SENTINEL {
@@ -1646,8 +1759,8 @@ pub mod redact {
                 continue;
             }
 
-            // 3. Inline URL with query string (http://, https://, or /path?...)
-            if let Some((redacted, next_i)) = match_url_with_query(input, i) {
+            // 3. Inline URL with credentials (`scheme://user:pass@host`) or query string
+            if let Some((redacted, next_i)) = match_url_with_secrets(input, i) {
                 out.push_str(&redacted);
                 i = next_i;
                 continue;
@@ -1706,7 +1819,14 @@ pub mod redact {
     }
 
     fn match_prefixed_secret(input: &str, i: usize) -> Option<(usize, usize)> {
-        const PREFIXES: &[&str] = &["slb_", "sk_live_", "sk_test_", "ghp_", "github_pat_"];
+        const PREFIXES: &[&str] = &[
+            "slb_",
+            "whsec_",
+            "sk_live_",
+            "sk_test_",
+            "ghp_",
+            "github_pat_",
+        ];
         let bytes = input.as_bytes();
         if !is_word_boundary_before(bytes, i) {
             return None;
@@ -1729,15 +1849,63 @@ pub mod redact {
         None
     }
 
-    fn match_url_with_query(input: &str, i: usize) -> Option<(String, usize)> {
+    fn redact_url_userinfo(url: &str) -> Cow<'_, str> {
+        let Some(scheme_pos) = url.find("://") else {
+            return Cow::Borrowed(url);
+        };
+        let authority_start = scheme_pos + 3;
+        let rest = &url[authority_start..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let Some(at_pos) = authority.rfind('@') else {
+            return Cow::Borrowed(url);
+        };
+        let userinfo = &authority[..at_pos];
+        let prefix = &url[..authority_start];
+        let host_and_after = &rest[at_pos..];
+        if let Some((user, _)) = userinfo.split_once(':') {
+            Cow::Owned(format!("{prefix}{user}:{FILTERED}{host_and_after}"))
+        } else {
+            Cow::Owned(format!("{prefix}{FILTERED}{host_and_after}"))
+        }
+    }
+
+    fn redact_prefixed_secrets_in_str(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let len = input.len();
+        let mut i = 0usize;
+        while i < len {
+            if let Some((prefix_len, next_i)) = match_prefixed_secret(input, i) {
+                out.push_str(&input[i..i + prefix_len]);
+                out.push_str(FILTERED);
+                i = next_i;
+                continue;
+            }
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn match_url_with_secrets(input: &str, i: usize) -> Option<(String, usize)> {
         let bytes = input.as_bytes();
         let rest = &input[i..];
-        let is_http = rest.starts_with("http://") || rest.starts_with("https://");
+        let is_scheme = rest.starts_with("http://")
+            || rest.starts_with("https://")
+            || rest.starts_with("postgres://")
+            || rest.starts_with("postgresql://")
+            || rest.starts_with("smtp://")
+            || rest.starts_with("smtps://")
+            || rest.starts_with("mysql://");
         let is_path = bytes[i] == b'/'
             && (i == 0
                 || bytes[i - 1].is_ascii_whitespace()
                 || matches!(bytes[i - 1], b'"' | b'\'' | b'`' | b'('));
-        if !is_http && !is_path {
+        if !is_scheme && !is_path {
             return None;
         }
         let mut j = i;
@@ -1748,12 +1916,13 @@ pub mod redact {
             j += 1;
         }
         let candidate = &input[i..j];
-        if !candidate.contains('?') {
-            return None;
-        }
-        match redact_uri_str(candidate) {
-            Cow::Owned(redacted) => Some((redacted, j)),
-            Cow::Borrowed(_) => None,
+        let after_userinfo = redact_url_userinfo(candidate);
+        let after_query = redact_uri_str(&after_userinfo);
+        let after_tokens = redact_prefixed_secrets_in_str(&after_query);
+        if after_tokens == candidate {
+            None
+        } else {
+            Some((after_tokens, j))
         }
     }
 }

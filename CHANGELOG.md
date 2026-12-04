@@ -4,6 +4,42 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-04
+
+### Added
+
+- **Responsive layouts and automatic system light/dark themes (`slabs-core`, `slabs-html`, `slabs-http`, `slabs-cli`):** `Theme` moved to `slabs-core` and now defaults to `Theme::System` (`SLABS_THEME=system|light|dark`, `AppConfig::with_theme(Theme)`). Vendored `/_slabs/vendor/basecoat.min.css` now includes a pure-CSS `@media (prefers-color-scheme: dark)` mirror scoped to `html[data-theme="system"]` and `:root[data-theme="system"]` so pages follow OS light/dark settings with zero JavaScript, zero FOUC, and no forced UI toggle. Setting a single app-level theme (`SLABS_THEME=light` or `config.with_theme(Theme::Light)`) omits all dark theme classes and `data-theme` attributes from generated HTML. `html::Page` also emits `<meta name="color-scheme">`, adaptive `<meta name="theme-color">`, and `<meta name="htmx-config">` enabling automatic HTMX 2 `422` form swaps. All scaffolded pages and forms (`slabs new app`, `slabs new slab --html`, `slabs new bug-report`) are mobile-first responsive and bind `.theme(ctx.config.default_theme)`.
+- **Signed URLs, signed cookies, and purpose-bound AES-256-GCM encryption (`slabs-auth`):** Added `Auth::sign_url` / `verify_signed_url`, `Auth::sign_cookie` / `verify_cookie`, and `Auth::encrypt_str` / `decrypt_str` (AES-256-GCM via `ring` with SHA-256 purpose-bound key derivation and random 12-byte nonces). All three rotate cleanly across `SLABS_PREVIOUS_SECRET_KEYS`.
+- **Shared SSRF-hardened HTTP client and HTML email layout (`slabs-webhooks`, `slabs-http`, `slabs-html`, `slabs-framework`):** Added `ctx.http_client()` (lazily backed by `slabs_webhooks::build_ssrf_safe_http_client()`) for outbound API calls and `email_layout(title, body)` for responsive inline-styled transactional HTML emails.
+- **Plain-form test helper (`slabs-test`):** Added `TestApp::post_plain_form` and `TestApp::post_plain_form_with_cookie` (without `HX-Request: true`) for testing progressive enhancement when JavaScript is disabled.
+- **Automated GitHub Releases (`.github/workflows/release.yml`):** Tag pushes matching `v*.*.*` now publish the matching `CHANGELOG.md` release notes to GitHub Releases automatically after crates.io publishing succeeds.
+
+### Fixed
+
+- **Security and fail-closed hardening (`slabs-core`, `slabs-auth`, `slabs-mail`, `slabs-webhooks`, `slabs-http`, `slabs-html`, `slabs-realtime`, `slabs-cli`):**
+  - Unrecognized `SLABS_ENV` values fail closed as `Production` and reject boot in `AppConfig::validate()`.
+  - `SLABS_SECRET_KEY` trims surrounding whitespace so mounted secret files with trailing newlines rotate cleanly.
+  - `slabs::redact::redact_text` now scrubs `whsec_` secrets, URL `user:pass@` credentials, and prefixed secrets inside URL query parameters; `Webhooks::mark_failed` and `Jobs::mark_dead` scrub persisted errors.
+  - `Auth::dummy_password_hash()` and malformed/non-Argon2id fallback verification run exclusively inside `spawn_blocking`; `Auth::verify_with_domain` rejects empty keys; `Auth::consume_magic_link` supports `SLABS_PREVIOUS_SECRET_KEYS` and uses `ctx.clock` with bounded eviction; `optional_auth` and `is_metrics_authorized` accept case-insensitive `Bearer` schemes.
+  - `Mailer` rejects `tls=opportunistic` and `#fragment` bypasses in production SMTP URLs and caches the `AsyncSmtpTransport` pool.
+  - `Webhooks` blocks 6to4, Teredo, ORCHID, and IPv4-translated IPv6 ranges in SSRF checks, skips inactive/already-delivered rows in `deliver_http`, and evicts expired keys inline inside `claim_idempotency_in_tx`.
+  - `csrf_middleware` and `validate_ws_origin` evaluate explicit `cors_origins` / `allowed_origins` before rejecting `Sec-Fetch-Site: cross-site` and reject `Origin` headers containing paths or queries.
+  - `render_markdown` blocks `\\` and `\/` URLs and `redirect_external` parses URLs via `url::Url::parse`.
+  - `slabs check` now catches `sqlx::query_scalar` and turbofish `sqlx::query_as::<...>` SQL interpolation, fixes `re_` false positives on snake_case strings, and supports `// slabs:allow-secret: <reason>`.
+- **Lifecycle, shutdown, and concurrency fixes (`slabs-db`, `slabs-jobs`, `slabs-storage`, `slabs-realtime`, `slabs-http`, `slabs-framework`):**
+  - `SlabsApp::serve` now binds the TCP listener before spawning background tasks, shuts down active SSE and WebSocket streams via `Realtime::shutdown()`, fits HTTP + worker drain inside `SLABS_SHUTDOWN_TIMEOUT_SECS` (default lowered from `30s` to `15s`), aborts timed-out workers before `checkpoint_and_close()`, and closes reader/checkpoint SQLite pools before running the final `PRAGMA wal_checkpoint(TRUNCATE)`.
+  - Fixed `run_ws_loop` potential send deadlock by splitting the WebSocket sink/stream in a structured `tokio::join!`.
+  - Fixed `JobRegistry::spawn_workers` / `spawn_schedules` dropping their shutdown watch sender immediately, and fixed `spawn_housekeeping_with_shutdown` busy-looping when a watch sender drops.
+  - Raised `JOB_LEASE_SECONDS` from `300` to `330` (> 300s job timeout) and added optimistic lease `WHERE` guards on `mark_done`, `mark_failed`, and `mark_dead`.
+  - Added RAII temp-file cleanup on cancelled `Storage::put_stream` uploads, switched S3 client timeouts to `connect_timeout(10s)` + `read_timeout(60s)`, and added RFC 5987 `filename*=UTF-8''` support for non-ASCII filenames.
+  - Isolated `AppCtx::connect` in `AppEnv::Test` from ambient shell S3/Resend/SMTP env vars, wired `Clock` into `Storage`, `Mailer`, `Webhooks`, `AuditLog`, and `Incidents`, and fixed `Incidents::resolve` / `close_stale` overwriting `last_seen_at`.
+- **Performance, correctness, and ergonomics (`slabs-db`, `slabs-cache`, `slabs-assets`, `slabs-http`, `slabs-build`, `slabs-test`, `slabs-cli`):**
+  - Lowered SQLite reader pool `cache_size` from 64 MiB to 8 MiB per connection (~192 MiB ceiling instead of 1.09 GiB), added 6 missing system-table indexes, switched `Cache::get` to `db.reader()`, and made `Db::execute_sql_file` async.
+  - Lazily initialized `reqwest::Client` in `Storage`, `Mailer`, and `Webhooks`; precomputed `Assets::stylesheet_urls` / `behavior_urls`; removed per-request `Mutex` lock from `HttpMetrics::route_sources`; avoided key allocation on `RateLimiter::check` hits.
+  - Preserved `413 Payload Too Large` and `415 Unsupported Media Type` in `SlabJson` / `SlabForm`, added RFC 9110 `q=` parsing to `wants_json`, added `Vary: Accept, HX-Request` to `HtmlOrJson`, and logged `http_request` spans at `info` level.
+  - Fixed `slabs-build` `{out}` route parameter shadowing, `clippy::single_char_add_str` on single-char literal segments, unnecessary `discovered_slabs.rs` rewrites, and nonexistent `jobs/` rerun-if-changed churn.
+  - Fixed `TestResponse::session_cookie()` on rotated sessions, stopped `TestApp::post_form` from sending empty `Cookie:` headers, fixed `slabs incidents perf` reading `max_latency_ms`, allowed `slabs.deliver_webhook` in `slabs job run`, and fixed `--app-dir` working directory in `slabs dev` and `slabs db prepare`.
+
 ## [0.13.0] - 2026-12-04
 
 ### Added

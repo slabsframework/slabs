@@ -60,6 +60,7 @@ use slabs_auth::Auth;
 use slabs_core::{SlabError, SlabResult};
 
 pub use maud::{html, Markup, PreEscaped, Render, DOCTYPE};
+pub use slabs_core::Theme;
 
 /// Cookie name used to store one-shot signed flash messages.
 pub const FLASH_COOKIE_NAME: &str = "slabs_flash";
@@ -152,12 +153,11 @@ pub fn redirect_external(url: &str) -> SlabResult<Response> {
             "redirect URL must not contain control characters",
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_http = (lower.starts_with("http://") && trimmed.len() > "http://".len())
-        || (lower.starts_with("https://") && trimmed.len() > "https://".len());
-    if !is_http {
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| SlabError::bad_request("external redirect URL must be a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
         return Err(SlabError::bad_request(
-            "external redirect URL must start with http:// or https://",
+            "external redirect URL must start with http:// or https:// and include a host",
         ));
     }
     let target = HeaderValue::from_str(trimmed)
@@ -396,15 +396,34 @@ pub mod htmx {
         }
     }
 
-    /// Return `true` when the request carries `HX-Request: true`.
+    /// Return `true` when the request carries `HX-Request: true` (case-insensitive).
     pub fn is_htmx(headers: &HeaderMap) -> bool {
         headers
             .get("hx-request")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == "true")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     }
 
-    /// Return `true` when the `Accept` header prefers `application/json` over HTML (and the request is not HTMX).
+    fn parse_q_value(params: &str) -> f32 {
+        for param in params.split(';') {
+            let trimmed = param.trim();
+            if let Some(val) = trimmed
+                .strip_prefix("q=")
+                .or_else(|| trimmed.strip_prefix("Q="))
+            {
+                if let Ok(parsed) = val.trim().parse::<f32>() {
+                    if parsed.is_finite() {
+                        return parsed.clamp(0.0, 1.0);
+                    }
+                }
+                return 0.0;
+            }
+        }
+        1.0
+    }
+
+    /// Return `true` when the `Accept` header prefers `application/json` over HTML (honoring
+    /// RFC 9110 `q=` quality weights, and returning `false` for HTMX requests).
     pub fn wants_json(headers: &HeaderMap) -> bool {
         if is_htmx(headers) {
             return false;
@@ -412,12 +431,43 @@ pub mod htmx {
         let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
             return false;
         };
-        let lower = accept.to_ascii_lowercase();
-        let Some(json_pos) = lower.find("application/json") else {
+
+        let mut best_json: Option<(f32, usize)> = None;
+        let mut best_html: Option<(f32, usize)> = None;
+
+        for (idx, raw_range) in accept.split(',').enumerate() {
+            let trimmed = raw_range.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (media, params) = trimmed.split_once(';').unwrap_or((trimmed, ""));
+            let media_lower = media.trim().to_ascii_lowercase();
+            let q = parse_q_value(params);
+
+            if (media_lower == "application/json"
+                || (media_lower.starts_with("application/") && media_lower.ends_with("+json")))
+                && best_json.is_none_or(|(prev_q, _)| q > prev_q)
+            {
+                best_json = Some((q, idx));
+            } else if media_lower == "text/html" && best_html.is_none_or(|(prev_q, _)| q > prev_q) {
+                best_html = Some((q, idx));
+            }
+        }
+
+        let Some((json_q, json_idx)) = best_json else {
             return false;
         };
-        match lower.find("text/html") {
-            Some(html_pos) => json_pos < html_pos,
+        if json_q <= 0.0 {
+            return false;
+        }
+        match best_html {
+            Some((html_q, html_idx)) => {
+                if (json_q - html_q).abs() < f32::EPSILON {
+                    json_idx < html_idx
+                } else {
+                    json_q > html_q
+                }
+            }
             None => true,
         }
     }
@@ -539,25 +589,17 @@ pub fn flash_banner(flash: Option<&Flash>) -> Markup {
     }
 }
 
-/// Color scheme class applied to the `<html>` element by [`Page`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Theme {
-    /// Apply `class="dark"` on `<html>` (the default used by [`document`]).
-    #[default]
-    Dark,
-    /// Render with Basecoat's light `:root` tokens (no `dark` class on `<html>`).
-    Light,
-    /// Leave the theme unset for `prefers-color-scheme` CSS (`data-theme="system"` on `<html>`).
-    System,
-}
-
 /// Typed builder for CSP-friendly HTML5 pages rendered with compile-time [`Markup`].
 ///
-/// Emits zero inline `<style>` or inline `<script>` elements. Loads PWA manifest metadata,
-/// Basecoat UI (`/_slabs/vendor/basecoat.min.css`, which includes
-/// `@view-transition { navigation: auto; }`, and `/_slabs/vendor/basecoat.min.js`), HTMX 2 with
-/// SSE and Idiomorph (`hx-ext="morph"` on `<body>`), Alpine.js 3 (`/_slabs/vendor/alpine.min.js`),
-/// and external service-worker registration (`/_slabs/vendor/sw-register.js`).
+/// Emits zero inline `<style>` or inline `<script>` elements. Defaults to [`Theme::System`]
+/// (follows OS `prefers-color-scheme` automatically with no UI toggle; override at the app level
+/// with `SLABS_THEME=light` or `.theme(Theme::Light)` to emit pure single-theme HTML with zero
+/// dark theme classes or attributes). Loads PWA manifest metadata, Basecoat UI
+/// (`/_slabs/vendor/basecoat.min.css`, which includes `@view-transition { navigation: auto; }`
+/// and system dark-mode tokens, plus `/_slabs/vendor/basecoat.min.js`), HTMX 2 with `422` swap
+/// handling, SSE, and Idiomorph (`hx-ext="morph"` on `<body>`), Alpine.js 3
+/// (`/_slabs/vendor/alpine.min.js`), and external service-worker registration
+/// (`/_slabs/vendor/sw-register.js`).
 ///
 /// # Example
 ///
@@ -578,7 +620,7 @@ pub struct Page<'a> {
     body: Markup,
     lang: String,
     theme: Theme,
-    theme_color: String,
+    theme_color: Option<String>,
     description: Option<String>,
     body_class: String,
     stylesheets: &'a [String],
@@ -586,15 +628,16 @@ pub struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    /// Create a new HTML5 page with defaults matching [`document`].
+    /// Create a new HTML5 page defaulting to [`Theme::System`] (automatic light and dark themes
+    /// matching OS preferences, with zero JS and no UI toggle).
     #[must_use]
     pub fn new(title: impl Into<String>, body: Markup) -> Self {
         Self {
             title: title.into(),
             body,
             lang: "en".to_string(),
-            theme: Theme::Dark,
-            theme_color: "#1a1b26".to_string(),
+            theme: Theme::System,
+            theme_color: None,
             description: None,
             body_class: "min-h-screen bg-background text-foreground antialiased".to_string(),
             stylesheets: &[],
@@ -609,17 +652,21 @@ impl<'a> Page<'a> {
         self
     }
 
-    /// Set the color scheme applied to `<html>` (defaults to [`Theme::Dark`]).
+    /// Set the color scheme applied to `<html>` (defaults to [`Theme::System`]).
+    ///
+    /// Pass `ctx.config.default_theme` to honor the app-level `SLABS_THEME` setting. Selecting
+    /// [`Theme::Light`] omits all dark theme classes and `data-theme` attributes from the HTML.
     #[must_use]
     pub const fn theme(mut self, theme: Theme) -> Self {
         self.theme = theme;
         self
     }
 
-    /// Set the `<meta name="theme-color" content="...">` value (defaults to `"#1a1b26"`).
+    /// Set an explicit `<meta name="theme-color" content="...">` value, overriding the default
+    /// light/dark adaptive browser chrome color.
     #[must_use]
     pub fn theme_color(mut self, color: impl Into<String>) -> Self {
-        self.theme_color = color.into();
+        self.theme_color = Some(color.into());
         self
     }
 
@@ -654,6 +701,8 @@ impl<'a> Page<'a> {
     /// Render the complete HTML5 document into compile-time [`Markup`].
     #[must_use]
     pub fn render(self) -> Markup {
+        const HTMX_CONFIG: &str = r#"{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true}]}"#;
+
         let html_class = match self.theme {
             Theme::Dark => Some("dark"),
             Theme::Light | Theme::System => None,
@@ -662,6 +711,11 @@ impl<'a> Page<'a> {
             Theme::System => Some("system"),
             Theme::Dark | Theme::Light => None,
         };
+        let color_scheme = match self.theme {
+            Theme::System => "light dark",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        };
 
         html! {
             (DOCTYPE)
@@ -669,11 +723,28 @@ impl<'a> Page<'a> {
                 head {
                     meta charset="utf-8";
                     meta name="viewport" content="width=device-width, initial-scale=1";
+                    meta name="color-scheme" content=(color_scheme);
+                    meta name="htmx-config" content=(HTMX_CONFIG);
                     @if let Some(ref desc) = self.description {
                         meta name="description" content=(desc);
                     }
                     link rel="manifest" href="/manifest.webmanifest";
-                    meta name="theme-color" content=(self.theme_color);
+                    @if let Some(ref color) = self.theme_color {
+                        meta name="theme-color" content=(color);
+                    } @else {
+                        @match self.theme {
+                            Theme::System => {
+                                meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff";
+                                meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0a0a";
+                            }
+                            Theme::Light => {
+                                meta name="theme-color" content="#ffffff";
+                            }
+                            Theme::Dark => {
+                                meta name="theme-color" content="#0a0a0a";
+                            }
+                        }
+                    }
                     meta name="apple-mobile-web-app-capable" content="yes";
                     title { (self.title) }
                     link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
@@ -712,13 +783,48 @@ impl IntoResponse for Page<'_> {
 
 /// Render a complete, CSP-friendly HTML5 page around `body` using compile-time [`Markup`].
 ///
-/// Shorthand for [`Page::new`] with default dark theme and `#1a1b26` theme color. Use [`Page`]
-/// directly when customizing `lang`, [`Theme`], `theme_color`, `description`, or `body_class`.
+/// Shorthand for [`Page::new`] with [`Theme::System`] (automatic system light/dark theme). Use
+/// [`Page`] directly when customizing `lang`, [`Theme`] (for example
+/// `.theme(ctx.config.default_theme)`), `theme_color`, `description`, or `body_class`.
 pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
     Page::new(title, body)
         .stylesheets(stylesheets)
         .scripts(scripts)
         .render()
+}
+
+/// Render a clean, responsive, inline-styled HTML email document wrapping `body`.
+///
+/// Uses a centered 600px card with system fonts, zero external stylesheets, and zero JavaScript
+/// so transactional emails render reliably across Apple Mail, Gmail, Outlook, and mobile clients.
+#[must_use]
+pub fn email_layout(title: &str, body: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="color-scheme" content="light dark";
+                title { (title) }
+            }
+            body style="margin:0;padding:24px 16px;background-color:#f4f4f5;color:#18181b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.6;" {
+                table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" {
+                    tr {
+                        td align="center" {
+                            table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:600px;background-color:#ffffff;border:1px solid #e4e4e7;border-radius:10px;padding:28px 24px;text-align:left;" {
+                                tr {
+                                    td {
+                                        (PreEscaped(body.into_string()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Generate a domain-separated, expiring HMAC-signed CSRF token bound to `scope`.
@@ -832,6 +938,7 @@ fn sanitize_url(raw: &str) -> String {
         || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
         || trimmed.starts_with("//")
         || trimmed.starts_with("/\\")
+        || trimmed.starts_with('\\')
     {
         return "#".to_string();
     }
@@ -1088,9 +1195,17 @@ mod tests {
     #[test]
     fn document_is_csp_friendly_with_zero_inline_scripts_or_styles() {
         let rendered = document("Campfire", &[], &[], html! { main { "Hi" } }).into_string();
-        assert!(rendered.contains("<html lang=\"en\" class=\"dark\">"));
+        assert!(rendered.contains("<html lang=\"en\" data-theme=\"system\">"));
+        assert!(!rendered.contains("class=\"dark\""));
+        assert!(rendered.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
+        assert!(rendered.contains("<meta name=\"htmx-config\""));
         assert!(rendered.contains("<link rel=\"manifest\" href=\"/manifest.webmanifest\">"));
-        assert!(rendered.contains("<meta name=\"theme-color\" content=\"#1a1b26\">"));
+        assert!(rendered.contains(
+            "<meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"#ffffff\">"
+        ));
+        assert!(rendered.contains(
+            "<meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"#0a0a0a\">"
+        ));
         assert!(rendered.contains("<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">"));
         assert!(rendered.contains("<script src=\"/_slabs/vendor/sw-register.js\" defer></script>"));
         assert!(!rendered.contains("<style"));
@@ -1114,12 +1229,22 @@ mod tests {
             .into_string();
         assert!(light.contains("<html lang=\"es\">"));
         assert!(!light.contains("class=\"dark\""));
-        assert!(!light.contains("data-theme=\"system\""));
+        assert!(!light.contains("data-theme"));
+        assert!(light.contains("<meta name=\"color-scheme\" content=\"light\">"));
         assert!(light.contains("<meta name=\"description\" content=\"Handmade camp gear\">"));
         assert!(light.contains("<meta name=\"theme-color\" content=\"#D34516\">"));
         assert!(light.contains("class=\"min-h-screen bg-white text-slate-900\""));
         assert!(light.contains("href=\"/assets/abc/styles/app.css\""));
         assert!(light.contains("src=\"/assets/abc/behaviors/app.js\""));
+
+        let dark = Page::new("Admin", html! { main { "Hi" } })
+            .theme(Theme::Dark)
+            .render()
+            .into_string();
+        assert!(dark.contains("<html lang=\"en\" class=\"dark\">"));
+        assert!(!dark.contains("data-theme"));
+        assert!(dark.contains("<meta name=\"color-scheme\" content=\"dark\">"));
+        assert!(dark.contains("<meta name=\"theme-color\" content=\"#0a0a0a\">"));
 
         let system = Page::new("Docs", html! { main { "Hi" } })
             .theme(Theme::System)
@@ -1127,6 +1252,33 @@ mod tests {
             .into_string();
         assert!(system.contains("<html lang=\"en\" data-theme=\"system\">"));
         assert!(!system.contains("class=\"dark\""));
+    }
+
+    #[test]
+    fn wants_json_honors_q_weights_and_email_layout_escapes_title() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html;q=0.5, application/json;q=0.9"),
+        );
+        assert!(htmx::wants_json(&h));
+
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json;q=0, text/html"),
+        );
+        assert!(!htmx::wants_json(&h));
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        h.insert("hx-request", HeaderValue::from_static("TRUE"));
+        assert!(!htmx::wants_json(&h));
+
+        let mail = email_layout("Reset <pw>", html! { p { "Click below" } }).into_string();
+        assert!(mail.contains("<title>Reset &lt;pw&gt;</title>"));
+        assert!(mail.contains("max-width:600px"));
+        assert!(mail.contains("Click below"));
+        assert_eq!(sanitize_url("\\\\evil.com"), "#");
+        assert_eq!(sanitize_url("\\/evil.com"), "#");
     }
 
     #[test]

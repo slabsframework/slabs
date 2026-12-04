@@ -50,7 +50,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::Stream;
+use futures_util::{SinkExt as _, Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::BroadcastStream;
 
 /// Maximum number of concurrent active topics tracked in memory.
@@ -211,9 +211,21 @@ impl Drop for PresenceGuard {
     }
 }
 
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 struct SseTopicStream {
     // Field order matters: `inner` drops its broadcast receiver before `_guard` checks receiver_count.
     inner: BroadcastStream<RealtimeMessage>,
+    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
     _guard: TopicGuard,
 }
 
@@ -221,6 +233,9 @@ impl Stream for SseTopicStream {
     type Item = Result<Event, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
         loop {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(msg))) => {
@@ -248,14 +263,17 @@ pub struct Realtime {
     topics: TopicMap,
     presence: PresenceMap,
     next_presence_id: Arc<AtomicU64>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
 impl Default for Realtime {
     fn default() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             topics: Arc::new(RwLock::new(HashMap::new())),
             presence: Arc::new(RwLock::new(HashMap::new())),
             next_presence_id: Arc::new(AtomicU64::new(1)),
+            shutdown_tx: Arc::new(shutdown_tx),
         }
     }
 }
@@ -265,6 +283,18 @@ impl Realtime {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Signal all active [`Realtime::sse_stream`] and [`Realtime::ws_stream`] connections to close
+    /// cleanly. Called automatically by `SlabsApp::serve` during graceful shutdown.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Return a shutdown watch receiver that flips to `true` when [`Realtime::shutdown`] is called.
+    #[must_use]
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Return the current number of active topics with at least one subscriber.
@@ -462,8 +492,12 @@ impl Realtime {
     /// cleaned up automatically when the SSE stream closes.
     pub fn sse_stream(&self, topic: &str) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
         let (rx, guard) = self.subscribe_inner(topic);
+        let mut shutdown_rx = self.shutdown_receiver();
         let stream = SseTopicStream {
             inner: BroadcastStream::new(rx),
+            shutdown: Box::pin(async move {
+                wait_true(&mut shutdown_rx).await;
+            }),
             _guard: guard,
         };
         Sse::new(stream).keep_alive(
@@ -688,7 +722,7 @@ pub fn format_ws_envelope(msg: &RealtimeMessage) -> String {
 }
 
 async fn run_ws_loop<F, Fut>(
-    mut socket: WebSocket,
+    socket: WebSocket,
     realtime: Realtime,
     topic: String,
     ping_interval_dur: Duration,
@@ -701,6 +735,9 @@ async fn run_ws_loop<F, Fut>(
     let mut sub = realtime.subscribe(&topic);
     let _presence_guard = presence.map(|(key, meta)| realtime.track_presence(&topic, key, meta));
     let (direct_tx, mut direct_rx) = mpsc::channel::<Message>(64);
+    let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
+    let mut writer_shutdown_rx = realtime.shutdown_receiver();
+    let mut reader_shutdown_rx = realtime.shutdown_receiver();
     let peer = WsPeer {
         realtime,
         topic,
@@ -716,61 +753,77 @@ async fn run_ws_loop<F, Fut>(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await;
 
-    loop {
-        tokio::select! {
-            biased;
-            maybe_direct = direct_rx.recv() => match maybe_direct {
-                Some(msg) => {
-                    let is_close = matches!(msg, Message::Close(_));
-                    if socket.send(msg).await.is_err() || is_close {
-                        break;
-                    }
-                }
-                None => break,
-            },
-            _ = ping_interval.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+
+    let writer = async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_true(&mut writer_shutdown_rx) => {
+                    let _ = ws_sink.send(Message::Close(None)).await;
                     break;
                 }
-            },
-            recv = sub.recv() => match recv {
-                Ok(msg) => {
-                    let envelope = format_ws_envelope(&msg);
-                    if socket.send(Message::Text(envelope.into())).await.is_err() {
+                maybe_direct = direct_rx.recv() => match maybe_direct {
+                    Some(msg) => {
+                        let is_close = matches!(msg, Message::Close(_));
+                        if ws_sink.send(msg).await.is_err() || is_close {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = ping_interval.tick() => {
+                    if ws_sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Skip lagged broadcasts so slow WebSocket clients stay connected.
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(msg)) => {
-                    on_message(peer.clone(), msg).await;
-                }
-            },
+                },
+                recv = sub.recv() => match recv {
+                    Ok(msg) => {
+                        let envelope = format_ws_envelope(&msg);
+                        if ws_sink.send(Message::Text(envelope.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Skip lagged broadcasts so slow WebSocket clients stay connected.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
         }
-    }
+        let _ = writer_done_tx.send(true);
+    };
+
+    let reader = async move {
+        let peer = peer;
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_true(&mut reader_shutdown_rx) => break,
+                () = wait_true(&mut writer_done_rx) => break,
+                incoming = ws_stream.next() => match incoming {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(msg)) => {
+                        on_message(peer.clone(), msg).await;
+                    }
+                },
+            }
+        }
+        drop(peer);
+    };
+
+    tokio::join!(writer, reader);
 }
 
 /// Validate `WebSocket` upgrade request headers against Cross-Site WebSocket Hijacking (CSWSH).
 ///
-/// Rejects requests with `Sec-Fetch-Site: cross-site`. Requires a valid `Origin` header whose
-/// full origin matches an entry in `allowed_origins` (case-insensitive) or whose authority
-/// (`host[:port]`) matches the request `Host` header.
+/// Requires a valid `Origin` header (`scheme://host[:port]` with no path, query, or userinfo).
+/// Explicitly allowlisted origins in `allowed_origins` (case-insensitive) are accepted even when
+/// `Sec-Fetch-Site: cross-site` is present. Otherwise rejects `Sec-Fetch-Site: cross-site` and
+/// requires the `Origin` authority (`host[:port]`) to match the request `Host` header.
 #[must_use]
 pub fn validate_ws_origin(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
-    {
-        return false;
-    }
-
     let Some(origin_raw) = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -789,6 +842,12 @@ pub fn validate_ws_origin(headers: &HeaderMap, allowed_origins: &[String]) -> bo
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
+    if origin_uri.query().is_some()
+        || (!origin_uri.path().is_empty() && origin_uri.path() != "/")
+        || origin_raw.ends_with('/')
+    {
+        return false;
+    }
     let Some(authority) = origin_uri.authority() else {
         return false;
     };
@@ -801,6 +860,14 @@ pub fn validate_ws_origin(headers: &HeaderMap, allowed_origins: &[String]) -> bo
         .any(|allowed| allowed.trim().eq_ignore_ascii_case(origin_raw))
     {
         return true;
+    }
+
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
     }
 
     let Some(host_raw) = headers

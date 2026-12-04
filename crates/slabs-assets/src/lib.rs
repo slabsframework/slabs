@@ -74,12 +74,16 @@ pub struct AssetEntry {
 #[derive(Clone, Default)]
 pub struct Assets {
     entries: Arc<BTreeMap<String, AssetEntry>>,
+    stylesheet_urls: Arc<[String]>,
+    behavior_urls: Arc<[String]>,
 }
 
 impl fmt::Debug for Assets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Assets")
             .field("count", &self.entries.len())
+            .field("stylesheets", &self.stylesheet_urls.len())
+            .field("behaviors", &self.behavior_urls.len())
             .finish()
     }
 }
@@ -114,8 +118,30 @@ impl Assets {
                 max_total_bytes,
             );
         }
+        let stylesheet_urls: Vec<String> = entries
+            .values()
+            .filter(|e| {
+                e.logical_path.starts_with("styles/")
+                    && Path::new(&e.logical_path)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+            })
+            .map(|e| format!("/assets/{}/{}", e.hash, e.logical_path))
+            .collect();
+        let behavior_urls: Vec<String> = entries
+            .values()
+            .filter(|e| {
+                e.logical_path.starts_with("behaviors/")
+                    && Path::new(&e.logical_path)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+            })
+            .map(|e| format!("/assets/{}/{}", e.hash, e.logical_path))
+            .collect();
         Self {
             entries: Arc::new(entries),
+            stylesheet_urls: Arc::from(stylesheet_urls),
+            behavior_urls: Arc::from(behavior_urls),
         }
     }
 
@@ -133,30 +159,24 @@ impl Assets {
 
     /// Returns all hashed `/assets/{hash}/{path}` URLs for `.css` files under `styles/`, sorted lexicographically.
     pub fn stylesheet_urls(&self) -> Vec<String> {
-        self.entries
-            .values()
-            .filter(|e| {
-                e.logical_path.starts_with("styles/")
-                    && Path::new(&e.logical_path)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
-            })
-            .map(|e| format!("/assets/{}/{}", e.hash, e.logical_path))
-            .collect()
+        self.stylesheet_urls.to_vec()
+    }
+
+    /// Borrows the precomputed slice of hashed `.css` URLs under `styles/` with zero allocation.
+    #[must_use]
+    pub fn stylesheet_urls_slice(&self) -> &[String] {
+        &self.stylesheet_urls
     }
 
     /// Returns all hashed `/assets/{hash}/{path}` URLs for `.js` files under `behaviors/`, sorted lexicographically.
     pub fn behavior_urls(&self) -> Vec<String> {
-        self.entries
-            .values()
-            .filter(|e| {
-                e.logical_path.starts_with("behaviors/")
-                    && Path::new(&e.logical_path)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
-            })
-            .map(|e| format!("/assets/{}/{}", e.hash, e.logical_path))
-            .collect()
+        self.behavior_urls.to_vec()
+    }
+
+    /// Borrows the precomputed slice of hashed `.js` URLs under `behaviors/` with zero allocation.
+    #[must_use]
+    pub fn behavior_urls_slice(&self) -> &[String] {
+        &self.behavior_urls
     }
 
     /// Looks up an [`AssetEntry`] for HTTP serving by exact `hash` and `logical_path`.
@@ -217,6 +237,13 @@ fn collect_recursive(
                 continue;
             };
             if file_len > max_file_bytes || total_bytes.saturating_add(file_len) > max_total_bytes {
+                tracing::warn!(
+                    path = %path.display(),
+                    bytes = file_len,
+                    max_file_bytes,
+                    max_total_bytes,
+                    "skipping static asset exceeding configured size limit"
+                );
                 continue;
             }
 
@@ -227,11 +254,26 @@ fn collect_recursive(
             if logical_path.split('/').any(|seg| seg.starts_with('.')) {
                 continue;
             }
-            let Ok(raw) = fs::read(&path) else {
-                continue;
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping unreadable static asset"
+                    );
+                    continue;
+                }
             };
             if raw.len() > max_file_bytes || total_bytes.saturating_add(raw.len()) > max_total_bytes
             {
+                tracing::warn!(
+                    path = %path.display(),
+                    bytes = raw.len(),
+                    max_file_bytes,
+                    max_total_bytes,
+                    "skipping static asset exceeding configured size limit"
+                );
                 continue;
             }
             *total_bytes += raw.len();

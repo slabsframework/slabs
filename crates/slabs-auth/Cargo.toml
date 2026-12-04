@@ -20,6 +20,7 @@ hex.workspace = true
 hmac.workspace = true
 http.workspace = true
 rand_core.workspace = true
+ring.workspace = true
 serde.workspace = true
 sha2.workspace = true
 slabs-core.workspace = true

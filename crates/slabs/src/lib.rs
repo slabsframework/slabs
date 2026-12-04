@@ -68,7 +68,8 @@ pub use slabs_db::{
     Pagination, WalCheckpointStats,
 };
 pub use slabs_html::{
-    error_summary, field_error, json_script, redirect_external, Flash, FlashKind, Page, Theme,
+    email_layout, error_summary, field_error, json_script, redirect_external, Flash, FlashKind,
+    Page, Theme,
 };
 pub use slabs_http::{
     build_router, client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, JobRegistry,
@@ -94,8 +95,8 @@ pub mod prelude {
         Incidents, Pagination, QueryBuilder,
     };
     pub use slabs_html::{
-        self as html, error_summary, field_error, html as maud, htmx, json_script,
-        redirect_external, Flash, FlashKind, Markup,
+        self as html, email_layout, error_summary, field_error, html as maud, htmx, json_script,
+        redirect_external, Flash, FlashKind, Markup, Page, Theme,
     };
     pub use slabs_http::{
         client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ScheduleDef, SlabDef,
@@ -195,16 +196,28 @@ impl SlabsApp {
             if !trimmed.is_empty() {
                 let raw_payload =
                     std::env::var("SLABS_RUN_JOB_PAYLOAD").unwrap_or_else(|_| "{}".to_string());
-                let payload: serde_json::Value =
-                    serde_json::from_str(&raw_payload).map_err(|e| {
-                        SlabError::bad_request(format!("invalid SLABS_RUN_JOB_PAYLOAD JSON: {e}"))
-                    })?;
+                let payload: serde_json::Value = match serde_json::from_str(&raw_payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.ctx.db.checkpoint_and_close().await;
+                        return Err(SlabError::bad_request(format!(
+                            "invalid SLABS_RUN_JOB_PAYLOAD JSON: {e}"
+                        )));
+                    }
+                };
                 return self.run_job_now(trimmed, payload).await;
             }
         }
 
         let addr = self.ctx.config.bind_addr.clone();
         let shutdown_timeout_secs = self.ctx.config.shutdown_timeout_secs.max(1);
+
+        // Bind the TCP listener before spawning background workers so port-in-use errors exit
+        // cleanly without starting orphan tasks.
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| SlabError::internal(format!("failed to bind {addr}: {e}")))?;
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let shutdown_started = std::sync::Arc::new(tokio::sync::Notify::new());
 
@@ -227,16 +240,17 @@ impl SlabsApp {
             ));
         }
 
-        let listener = tokio::net::TcpListener::bind(&addr)
-            .await
-            .map_err(|e| SlabError::internal(format!("failed to bind {addr}: {e}")))?;
-
         tracing::info!(
             app = %self.ctx.config.app_name,
             addr = %addr,
             env = %self.ctx.config.env.as_str(),
             "slabs server listening"
         );
+
+        let http_timeout_secs = (shutdown_timeout_secs * 2 / 3).max(1);
+        let worker_timeout_secs = shutdown_timeout_secs
+            .saturating_sub(http_timeout_secs)
+            .max(1);
 
         let ctx_for_shutdown = self.ctx.clone();
         let shutdown_notify_tx = shutdown_started.clone();
@@ -255,17 +269,20 @@ impl SlabsApp {
             res = serve_fut => res,
             () = async {
                 shutdown_started.notified().await;
-                tokio::time::sleep(std::time::Duration::from_secs(shutdown_timeout_secs)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(http_timeout_secs)).await;
             } => {
                 tracing::warn!(
-                    timeout_secs = shutdown_timeout_secs,
+                    timeout_secs = http_timeout_secs,
                     "graceful HTTP shutdown drain timed out; forcing connection close"
                 );
                 Ok(())
             }
         };
 
-        let worker_timeout_secs = (shutdown_timeout_secs / 2).clamp(5, 15);
+        let abort_handles: Vec<tokio::task::AbortHandle> = worker_handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
         let drain_workers = async {
             for handle in worker_handles {
                 let _ = handle.await;
@@ -280,8 +297,11 @@ impl SlabsApp {
         {
             tracing::warn!(
                 timeout_secs = worker_timeout_secs,
-                "timed out waiting for background workers to drain"
+                "timed out waiting for background workers to drain; aborting remaining tasks"
             );
+            for abort_handle in abort_handles {
+                abort_handle.abort();
+            }
         }
 
         self.ctx.db.checkpoint_and_close().await;
@@ -322,6 +342,7 @@ async fn shutdown_signal(
 
     tracing::info!("shutdown signal received, draining requests and stopping job workers...");
     ctx.set_draining();
+    ctx.realtime.shutdown();
     let _ = shutdown_tx.send(true);
     shutdown_started.notify_waiters();
 }

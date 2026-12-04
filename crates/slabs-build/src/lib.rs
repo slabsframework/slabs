@@ -57,8 +57,8 @@ const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
     "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
-    "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "gen", "macro",
+    "override", "priv", "try", "typeof", "union", "unsized", "virtual", "yield",
 ];
 
 #[derive(Debug, Default)]
@@ -110,8 +110,15 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
     let slabs_root = manifest_dir.join("slabs");
     let jobs_root = manifest_dir.join("jobs");
 
-    out.rerun_paths.push(validate_cargo_path(&slabs_root)?);
-    out.rerun_paths.push(validate_cargo_path(&jobs_root)?);
+    if slabs_root.exists() {
+        out.rerun_paths.push(validate_cargo_path(&slabs_root)?);
+    }
+    if jobs_root.exists() {
+        out.rerun_paths.push(validate_cargo_path(&jobs_root)?);
+    }
+    if !slabs_root.exists() || !jobs_root.exists() {
+        out.rerun_paths.push(validate_cargo_path(manifest_dir)?);
+    }
 
     let mut root_helpers: Vec<(String, PathBuf)> = Vec::new();
     let mut features: BTreeMap<String, DiscoveredFeature> = BTreeMap::new();
@@ -372,8 +379,10 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
 
     emit_routes_module(&mut code, &route_builders);
 
-    fs::write(out_dir.join("discovered_slabs.rs"), &code)
-        .map_err(|e| format!("failed to write discovered_slabs.rs: {e}"))?;
+    let dest = out_dir.join("discovered_slabs.rs");
+    if fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
+        fs::write(&dest, &code).map_err(|e| format!("failed to write discovered_slabs.rs: {e}"))?;
+    }
     out.code = code;
 
     Ok(out)
@@ -1027,32 +1036,33 @@ fn emit_routes_module(code: &mut String, route_builders: &BTreeMap<String, Vec<(
                     "        pub fn {stem}({}) -> ::std::string::String {{",
                     params.join(", ")
                 );
-                code.push_str("            let mut out = ::std::string::String::new();\n");
+                code.push_str("            let mut __slabs_url = ::std::string::String::new();\n");
                 for seg in rendered_segments {
                     match seg {
                         RouteSegment::Literal(lit) => {
                             let mut chars = lit.chars();
                             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                                let _ = writeln!(code, "            out.push({ch:?});");
+                                let _ = writeln!(code, "            __slabs_url.push({ch:?});");
                             } else {
-                                let _ = writeln!(code, "            out.push_str({lit:?});");
+                                let _ =
+                                    writeln!(code, "            __slabs_url.push_str({lit:?});");
                             }
                         }
                         RouteSegment::Param(ident) => {
                             let _ = writeln!(
                                 code,
-                                "            super::encode_segment(&{ident}.to_string(), &mut out);"
+                                "            super::encode_segment(&{ident}.to_string(), &mut __slabs_url);"
                             );
                         }
                         RouteSegment::Wildcard(ident) => {
                             let _ = writeln!(
                                 code,
-                                "            super::encode_wildcard(&{ident}.to_string(), &mut out);"
+                                "            super::encode_wildcard(&{ident}.to_string(), &mut __slabs_url);"
                             );
                         }
                     }
                 }
-                code.push_str("            out\n");
+                code.push_str("            __slabs_url\n");
                 code.push_str("        }\n");
             } else {
                 let _ = writeln!(code, "        pub fn {stem}() -> &'static str {{");
@@ -1389,18 +1399,18 @@ async fn handle() {}
         ));
         assert!(res
             .code
-            .contains("super::encode_segment(&board_id.to_string(), &mut out);"));
-        assert!(res.code.contains("out.push('/');"));
-        assert!(!res.code.contains("out.push_str(\"/\");"));
+            .contains("super::encode_segment(&board_id.to_string(), &mut __slabs_url);"));
+        assert!(res.code.contains("__slabs_url.push('/');"));
+        assert!(!res.code.contains("__slabs_url.push_str(\"/\");"));
         assert!(res
             .code
-            .contains("super::encode_segment(&type_param.to_string(), &mut out);"));
+            .contains("super::encode_segment(&type_param.to_string(), &mut __slabs_url);"));
         assert!(res.code.contains(
             "pub fn serve_file(path: impl ::std::fmt::Display) -> ::std::string::String"
         ));
         assert!(res
             .code
-            .contains("super::encode_wildcard(&path.to_string(), &mut out);"));
+            .contains("super::encode_wildcard(&path.to_string(), &mut __slabs_url);"));
         assert!(!res.code.contains("/ignored/"));
 
         let _ = fs::remove_dir_all(&root);

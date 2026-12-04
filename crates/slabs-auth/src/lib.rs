@@ -55,6 +55,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap};
 use rand_core::{OsRng, RngCore};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slabs_core::{id, Clock, SlabError, SlabResult};
@@ -62,16 +63,18 @@ use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration as StdDuration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration as StdDuration;
 use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
+type MagicLinkFailureMap = Arc<Mutex<HashMap<String, (u32, DateTime<Utc>)>>>;
 
 const MAX_PASSWORD_BYTES: usize = 1024;
 const DEFAULT_SESSION_TTL_DAYS: i64 = 30;
 const MAGIC_LINK_MAX_ATTEMPTS: u32 = 5;
-const MAGIC_LINK_LOCKOUT_WINDOW: StdDuration = StdDuration::from_secs(15 * 60);
+const MAGIC_LINK_LOCKOUT_WINDOW_SECS: i64 = 15 * 60;
+const MAX_MAGIC_LINK_FAILURE_ENTRIES: usize = 10_000;
 const ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS: i64 = 5 * 60;
 
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
@@ -216,7 +219,7 @@ pub struct Auth {
     previous_secret_keys: Vec<String>,
     cookie_secure: bool,
     password_permits: Arc<Semaphore>,
-    magic_link_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    magic_link_failures: MagicLinkFailureMap,
 }
 
 impl fmt::Debug for Auth {
@@ -353,18 +356,20 @@ impl Auth {
         let password_owned = password.to_owned();
         let hash_owned = encoded_hash.to_owned();
         tokio::task::spawn_blocking(move || {
-            let Ok(parsed) = PasswordHash::new(&hash_owned) else {
-                return false;
-            };
-            let Ok(alg) = Algorithm::try_from(parsed.algorithm) else {
-                return false;
-            };
-            if alg != Algorithm::Argon2id {
-                return false;
+            let parsed = PasswordHash::new(&hash_owned)
+                .ok()
+                .filter(|p| Algorithm::try_from(p.algorithm).ok() == Some(Algorithm::Argon2id));
+            if let Some(parsed) = parsed {
+                Argon2::default()
+                    .verify_password(password_owned.as_bytes(), &parsed)
+                    .is_ok()
+            } else {
+                // Keep timing consistent even if a stored hash is malformed or uses a legacy algorithm.
+                if let Ok(dummy) = PasswordHash::new(dummy_password_hash()) {
+                    let _ = Argon2::default().verify_password(password_owned.as_bytes(), &dummy);
+                }
+                false
             }
-            Argon2::default()
-                .verify_password(password_owned.as_bytes(), &parsed)
-                .is_ok()
         })
         .await
         .map_err(|e| SlabError::internal(format!("password verification task failed: {e}")))
@@ -374,7 +379,7 @@ impl Auth {
     /// with respect to user existence.
     ///
     /// When `encoded_hash` is `None`, still runs an `Argon2id` verification against a precomputed
-    /// dummy hash and returns `Ok(false)` to prevent login timing enumeration.
+    /// dummy hash inside `spawn_blocking` and returns `Ok(false)` to prevent login timing enumeration.
     pub async fn verify_password_constant_time(
         &self,
         password: &str,
@@ -386,9 +391,19 @@ impl Auth {
         if let Some(hash) = encoded_hash {
             self.verify_password(password, hash).await
         } else {
-            let _ = self
-                .verify_password(password, dummy_password_hash())
-                .await?;
+            let _permit = self
+                .password_permits
+                .acquire()
+                .await
+                .map_err(|_| SlabError::internal("password verification semaphore closed"))?;
+            let password_owned = password.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(dummy) = PasswordHash::new(dummy_password_hash()) {
+                    let _ = Argon2::default().verify_password(password_owned.as_bytes(), &dummy);
+                }
+            })
+            .await
+            .map_err(|e| SlabError::internal(format!("password verification task failed: {e}")))?;
             Ok(false)
         }
     }
@@ -433,12 +448,14 @@ impl Auth {
     ///
     /// Checks the active `secret_key` first, then any configured previous keys from
     /// [`Auth::with_previous_secret_keys`] (`SLABS_PREVIOUS_SECRET_KEYS`) for zero-downtime rotation.
+    /// Rejects empty keys.
     pub fn verify_with_domain(&self, domain: &str, payload: &str, signature_hex: &str) -> bool {
         let Ok(sig_bytes) = hex::decode(signature_hex) else {
             return false;
         };
         std::iter::once(self.secret_key.as_str())
             .chain(self.previous_secret_keys.iter().map(String::as_str))
+            .filter(|key| !key.is_empty())
             .any(|key| {
                 let Ok(mut mac) = HmacSha256::new_from_slice(key.as_bytes()) else {
                     return false;
@@ -516,6 +533,188 @@ impl Auth {
             return Err(invalid());
         }
         Ok(envelope.d)
+    }
+
+    // ---- Signed URLs, Signed Cookies, and Purpose-Bound AEAD Encryption ----
+
+    /// Append an expiring HMAC-SHA256 signature (`expires=<unix>&sig=<hex>`) to a relative path
+    /// or absolute URL (for example `"/downloads/blb_123"` or `"/unsubscribe?uid=usr_1"`).
+    ///
+    /// Signed URLs are domain-separated under `"signed_url"` and verify across key rotations via
+    /// [`Auth::verify_signed_url`]. Preserves an optional `#fragment` suffix.
+    pub fn sign_url(&self, path_and_query: &str, ttl: StdDuration) -> SlabResult<String> {
+        let trimmed = path_and_query.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(SlabError::bad_request(
+                "signed URL must be non-empty without whitespace or control characters",
+            ));
+        }
+        let (base, fragment) = match trimmed.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (trimmed, None),
+        };
+        if let Some((_, query)) = base.split_once('?') {
+            if query
+                .split('&')
+                .any(|pair| pair.starts_with("expires=") || pair.starts_with("sig="))
+            {
+                return Err(SlabError::bad_request(
+                    "signed URL must not already contain `expires` or `sig` parameters",
+                ));
+            }
+        }
+        let ttl_secs = i64::try_from(ttl.as_secs())
+            .map_err(|_| SlabError::bad_request("signed URL ttl exceeds supported range"))?;
+        let exp = self
+            .clock
+            .now()
+            .timestamp()
+            .checked_add(ttl_secs)
+            .ok_or_else(|| SlabError::bad_request("signed URL expiration timestamp overflow"))?;
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let unsigned = format!("{base}{sep}expires={exp}");
+        let sig = self.sign_with_domain("signed_url", &unsigned);
+        Ok(match fragment {
+            Some(frag) => format!("{unsigned}&sig={sig}#{frag}"),
+            None => format!("{unsigned}&sig={sig}"),
+        })
+    }
+
+    /// Verify a URL produced by [`Auth::sign_url`], checking the HMAC signature (including
+    /// rotated previous keys) and ensuring `expires` is still in the future.
+    #[must_use]
+    pub fn verify_signed_url(&self, uri: &str) -> bool {
+        let base = uri.split('#').next().unwrap_or(uri);
+        let Some((unsigned, sig)) = base.rsplit_once("&sig=") else {
+            return false;
+        };
+        if sig.is_empty() || sig.contains('&') {
+            return false;
+        }
+        if !self.verify_with_domain("signed_url", unsigned, sig) {
+            return false;
+        }
+        let exp_str = unsigned
+            .rsplit_once("&expires=")
+            .or_else(|| unsigned.rsplit_once("?expires="))
+            .map(|(_, val)| val);
+        let Some(Ok(exp)) = exp_str.map(str::parse::<i64>) else {
+            return false;
+        };
+        exp > self.clock.now().timestamp()
+    }
+
+    /// Build a tamper-evident, expiring `HttpOnly`, `SameSite=Lax` cookie named `name` carrying
+    /// `value`, bound to the cookie's own name so it cannot be replayed under a different cookie.
+    pub fn sign_cookie(
+        &self,
+        name: &str,
+        value: &str,
+        ttl: StdDuration,
+    ) -> SlabResult<Cookie<'static>> {
+        if name.trim().is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(SlabError::bad_request("invalid cookie name"));
+        }
+        let ttl_secs = i64::try_from(ttl.as_secs())
+            .map_err(|_| SlabError::bad_request("cookie ttl exceeds supported range"))?;
+        let purpose = format!("cookie:{name}");
+        let signed = self.sign_token(&purpose, &value, ttl)?;
+        Ok(Cookie::build((name.to_owned(), signed))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(self.cookie_secure)
+            .max_age(time::Duration::seconds(ttl_secs))
+            .build())
+    }
+
+    /// Verify and extract the plaintext value of a signed cookie created with [`Auth::sign_cookie`].
+    ///
+    /// Returns `None` if the cookie is missing, tampered with, expired, or copied from a cookie
+    /// with a different name.
+    #[must_use]
+    pub fn verify_cookie(&self, jar: &CookieJar, name: &str) -> Option<String> {
+        let raw = jar.get(name)?.value();
+        let purpose = format!("cookie:{name}");
+        self.verify_token::<String>(&purpose, raw).ok()
+    }
+
+    fn derive_aead_key(purpose: &str, secret_key: &str) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"slabs:aead:v1:");
+        hasher.update(purpose.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(secret_key.as_bytes());
+        let digest = hasher.finalize();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+        key
+    }
+
+    /// Encrypt `plaintext` with authenticated `AES-256-GCM` using a domain-separated key derived
+    /// from `purpose` and the primary secret key.
+    ///
+    /// Returns a self-contained string formatted as `v1.<base64url(nonce || ciphertext || tag)>`
+    /// suitable for storing sensitive columns (OAuth tokens, API keys, TOTP seeds) in SQLite.
+    pub fn encrypt_str(&self, purpose: &str, plaintext: &str) -> SlabResult<String> {
+        if self.secret_key.is_empty() {
+            return Err(SlabError::internal(
+                "cannot encrypt without a non-empty secret key",
+            ));
+        }
+        let key_bytes = Self::derive_aead_key(purpose, &self.secret_key);
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| SlabError::internal("failed to initialize AEAD key"))?;
+        let key = LessSafeKey::new(unbound);
+
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+        let mut in_out = plaintext.as_bytes().to_vec();
+        key.seal_in_place_append_tag(nonce, Aad::from(purpose.as_bytes()), &mut in_out)
+            .map_err(|_| SlabError::internal("AEAD encryption failed"))?;
+
+        let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&in_out);
+
+        Ok(format!("v1.{}", URL_SAFE_NO_PAD.encode(combined)))
+    }
+
+    /// Decrypt a ciphertext produced by [`Auth::encrypt_str`] under the same `purpose`.
+    ///
+    /// Checks the primary secret key first and then any configured `SLABS_PREVIOUS_SECRET_KEYS`
+    /// for zero-downtime key rotation. Returns a uniform error on tampering, wrong purpose,
+    /// wrong key, or malformed input.
+    pub fn decrypt_str(&self, purpose: &str, ciphertext: &str) -> SlabResult<String> {
+        let invalid = || SlabError::bad_request("invalid or corrupted ciphertext");
+        let Some(encoded) = ciphertext.strip_prefix("v1.") else {
+            return Err(invalid());
+        };
+        let raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+        if raw.len() < NONCE_LEN + AES_256_GCM.tag_len() {
+            return Err(invalid());
+        }
+        let nonce_bytes: [u8; NONCE_LEN] = raw[..NONCE_LEN].try_into().map_err(|_| invalid())?;
+        let sealed = &raw[NONCE_LEN..];
+
+        for candidate_key in std::iter::once(self.secret_key.as_str())
+            .chain(self.previous_secret_keys.iter().map(String::as_str))
+            .filter(|k| !k.is_empty())
+        {
+            let key_bytes = Self::derive_aead_key(purpose, candidate_key);
+            let Ok(unbound) = UnboundKey::new(&AES_256_GCM, &key_bytes) else {
+                continue;
+            };
+            let key = LessSafeKey::new(unbound);
+            let mut buf = sealed.to_vec();
+            let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+            if let Ok(plain) = key.open_in_place(nonce, Aad::from(purpose.as_bytes()), &mut buf) {
+                return String::from_utf8(plain.to_vec()).map_err(|_| invalid());
+            }
+        }
+        Err(invalid())
     }
 
     // ---- Browser Sessions ----
@@ -772,8 +971,25 @@ impl Auth {
 
     // ---- Passwordless Magic Links (extracted from Fizzy) ----
 
+    fn hash_magic_link_code_with_key(
+        key: &str,
+        email_lower: &str,
+        purpose: &str,
+        code: &str,
+    ) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts keys of any size");
+        mac.update(b"slabs:v1:magic_link\0");
+        mac.update(email_lower.as_bytes());
+        mac.update(b"\0");
+        mac.update(purpose.as_bytes());
+        mac.update(b"\0");
+        mac.update(code.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     fn hash_magic_link_code(&self, email_lower: &str, purpose: &str, code: &str) -> String {
-        self.sign_with_domain("magic_link", &format!("{email_lower}\0{purpose}\0{code}"))
+        Self::hash_magic_link_code_with_key(&self.secret_key, email_lower, purpose, code)
     }
 
     /// Issue an expiring 6-character magic link code bound to `(email, purpose)` and store its keyed HMAC digest in `slabs_magic_links`.
@@ -834,18 +1050,28 @@ impl Auth {
     }
 
     fn record_magic_link_failure(&self, fail_key: &str) -> u32 {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut guard = self
             .magic_link_failures
             .lock()
-            .expect("magic link failure tracker mutex poisoned");
-        if guard.len() > 10_000 {
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.contains_key(fail_key) && guard.len() >= MAX_MAGIC_LINK_FAILURE_ENTRIES {
             guard.retain(|_, (_, first_failed)| {
-                now.saturating_duration_since(*first_failed) < MAGIC_LINK_LOCKOUT_WINDOW
+                now.signed_duration_since(*first_failed).num_seconds()
+                    < MAGIC_LINK_LOCKOUT_WINDOW_SECS
             });
+            if guard.len() >= MAX_MAGIC_LINK_FAILURE_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
         }
         let entry = guard.entry(fail_key.to_string()).or_insert((0, now));
-        if now.saturating_duration_since(entry.1) >= MAGIC_LINK_LOCKOUT_WINDOW {
+        if now.signed_duration_since(entry.1).num_seconds() >= MAGIC_LINK_LOCKOUT_WINDOW_SECS {
             entry.0 = 0;
             entry.1 = now;
         }
@@ -854,13 +1080,15 @@ impl Auth {
     }
 
     fn is_magic_link_locked_out(&self, fail_key: &str) -> bool {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut guard = self
             .magic_link_failures
             .lock()
-            .expect("magic link failure tracker mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some((count, first_failed)) = guard.get(fail_key).copied() {
-            if now.saturating_duration_since(first_failed) >= MAGIC_LINK_LOCKOUT_WINDOW {
+            if now.signed_duration_since(first_failed).num_seconds()
+                >= MAGIC_LINK_LOCKOUT_WINDOW_SECS
+            {
                 guard.remove(fail_key);
                 return false;
             }
@@ -873,7 +1101,7 @@ impl Auth {
         let mut guard = self
             .magic_link_failures
             .lock()
-            .expect("magic link failure tracker mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         guard.remove(fail_key);
     }
 
@@ -917,20 +1145,33 @@ impl Auth {
             return Ok(None);
         }
 
-        let code_hash = self.hash_magic_link_code(&email_lower, purpose, &sanitized);
         let now_str = utc_timestamp(self.clock.now());
-
-        let consumed: Option<(String, String, String)> = sqlx::query_as(
-            "DELETE FROM slabs_magic_links
-             WHERE email = ? AND purpose = ? AND code_hash = ? AND expires_at > ?
-             RETURNING id, email, purpose",
-        )
-        .bind(&email_lower)
-        .bind(purpose)
-        .bind(&code_hash)
-        .bind(&now_str)
-        .fetch_optional(self.db()?.pool())
-        .await?;
+        let mut consumed: Option<(String, String, String)> = None;
+        for candidate_key in std::iter::once(self.secret_key.as_str())
+            .chain(self.previous_secret_keys.iter().map(String::as_str))
+            .filter(|k| !k.is_empty())
+        {
+            let code_hash = Self::hash_magic_link_code_with_key(
+                candidate_key,
+                &email_lower,
+                purpose,
+                &sanitized,
+            );
+            consumed = sqlx::query_as(
+                "DELETE FROM slabs_magic_links
+                 WHERE email = ? AND purpose = ? AND code_hash = ? AND expires_at > ?
+                 RETURNING id, email, purpose",
+            )
+            .bind(&email_lower)
+            .bind(purpose)
+            .bind(&code_hash)
+            .bind(&now_str)
+            .fetch_optional(self.db()?.pool())
+            .await?;
+            if consumed.is_some() {
+                break;
+            }
+        }
 
         let Some((id, email, purpose)) = consumed else {
             if self.record_magic_link_failure(&fail_key) >= MAGIC_LINK_MAX_ATTEMPTS {
@@ -1062,8 +1303,9 @@ impl Auth {
             .and_then(|v| v.to_str().ok())
         {
             if let Some(raw_token) = auth_hdr
-                .strip_prefix("Bearer ")
-                .or_else(|| auth_hdr.strip_prefix("bearer "))
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                .map(|_| &auth_hdr[7..])
             {
                 let token_hash = self.hash_token(raw_token.trim());
                 let now = self.clock.now();
@@ -1591,5 +1833,118 @@ mod tests {
         // Unknown keys still fail verification.
         let unrelated = Auth::for_signing("unrelated-secret-key-at-least-32-bytes!", false);
         assert!(!unrelated.verify_with_domain("flash:v1", "payload", &old_sig));
+
+        // Empty secret key never verifies.
+        let empty = Auth::for_signing("", false);
+        let empty_sig = empty.sign_with_domain("raw", "hello");
+        assert!(!empty.verify_with_domain("raw", "hello", &empty_sig));
+    }
+
+    #[test]
+    fn sign_and_verify_url_cookie_and_aead_encryption_with_rotation() {
+        let clock = Clock::system();
+        let old_key = "old-secret-key-at-least-thirty-two-bytes-1111";
+        let new_key = "new-secret-key-at-least-thirty-two-bytes-2222";
+        let old_auth = Auth::for_signing(old_key, true).with_clock(clock.clone());
+        let rotated = Auth::for_signing(new_key, true)
+            .with_clock(clock.clone())
+            .with_previous_secret_keys(vec![old_key.to_string()]);
+
+        // Signed URLs roundtrip, preserve fragments, reject tampering, support rotation, and expire.
+        let signed_url = old_auth
+            .sign_url(
+                "/downloads/blb_1?fmt=pdf#page=2",
+                StdDuration::from_secs(60),
+            )
+            .unwrap();
+        assert!(signed_url.contains("fmt=pdf&expires="));
+        assert!(signed_url.ends_with("#page=2"));
+        assert!(old_auth.verify_signed_url(&signed_url));
+        assert!(rotated.verify_signed_url(&signed_url));
+        assert!(!rotated.verify_signed_url(&signed_url.replace("blb_1", "blb_2")));
+
+        // Signed cookies bind to their cookie name and survive key rotation.
+        let cookie = old_auth
+            .sign_cookie("prefs", "compact", StdDuration::from_secs(60))
+            .unwrap();
+        assert_eq!(cookie.secure(), Some(true));
+        let jar = CookieJar::new().add(cookie.clone());
+        assert_eq!(
+            rotated.verify_cookie(&jar, "prefs").as_deref(),
+            Some("compact")
+        );
+        let stolen_cookie = Cookie::build(("other", cookie.value().to_string())).build();
+        let stolen_jar = CookieJar::new().add(stolen_cookie);
+        assert!(rotated.verify_cookie(&stolen_jar, "other").is_none());
+
+        // AEAD encryption roundtrips, uses random nonces, rejects wrong purpose/tampering, and rotates.
+        let ct1 = old_auth
+            .encrypt_str("oauth_token", "gho_secret_123")
+            .unwrap();
+        let ct2 = old_auth
+            .encrypt_str("oauth_token", "gho_secret_123")
+            .unwrap();
+        assert!(ct1.starts_with("v1."));
+        assert_ne!(ct1, ct2);
+        assert_eq!(
+            old_auth.decrypt_str("oauth_token", &ct1).unwrap(),
+            "gho_secret_123"
+        );
+        assert_eq!(
+            rotated.decrypt_str("oauth_token", &ct1).unwrap(),
+            "gho_secret_123"
+        );
+        assert!(rotated.decrypt_str("wrong_purpose", &ct1).is_err());
+        let mut tampered = ct1.clone();
+        tampered.push('A');
+        assert!(rotated.decrypt_str("oauth_token", &tampered).is_err());
+
+        // Advancing clock expires signed URLs and signed cookies.
+        clock.advance(StdDuration::from_secs(120));
+        assert!(!rotated.verify_signed_url(&signed_url));
+        assert!(rotated.verify_cookie(&jar, "prefs").is_none());
+    }
+
+    #[tokio::test]
+    async fn magic_link_supports_key_rotation_and_clock_expiry_of_lockout() {
+        let clock = Clock::system();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let old_key = "old-secret-key-at-least-thirty-two-bytes-aaaa";
+        let new_key = "new-secret-key-at-least-thirty-two-bytes-bbbb";
+        let old_auth = Auth::new(db.clone(), old_key, false).with_clock(clock.clone());
+        let issued = old_auth
+            .issue_magic_link("rot@example.com", "sign_in", 30)
+            .await
+            .unwrap();
+
+        let rotated = Auth::new(db, new_key, false)
+            .with_clock(clock.clone())
+            .with_previous_secret_keys(vec![old_key.to_string()]);
+        let consumed = rotated
+            .consume_magic_link("rot@example.com", "sign_in", &issued.code)
+            .await
+            .unwrap();
+        assert!(consumed.is_some());
+
+        // Lockout expires deterministically when injectable clock advances past 15 minutes.
+        for _ in 0..5 {
+            assert!(rotated
+                .consume_magic_link("lock@example.com", "sign_in", "BAD000")
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let fresh = rotated
+            .issue_magic_link("lock@example.com", "sign_in", 30)
+            .await
+            .unwrap();
+        clock.advance(StdDuration::from_secs(16 * 60));
+        let ok = rotated
+            .consume_magic_link("lock@example.com", "sign_in", &fresh.code)
+            .await
+            .unwrap();
+        assert!(ok.is_some());
     }
 }

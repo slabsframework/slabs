@@ -52,10 +52,9 @@ Publish to `ctx.realtime` only after `tx.commit().await?` succeeds. Browsers wil
 Create `slabs/notes/create_note.rs` to insert a note and broadcast an HTML fragment after commit:
 
 ```rust
-use axum::{extract::State, http::StatusCode, Form};
+use axum::{extract::State, http::StatusCode};
 use serde::Deserialize;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 pub fn slab() -> SlabDef {
     SlabDef::post("/notes", handle)
@@ -71,7 +70,7 @@ pub struct Input {
 
 async fn handle(
     State(ctx): State<AppCtx>,
-    Form(input): Form<Input>,
+    SlabForm(input): SlabForm<Input>,
 ) -> SlabResult<StatusCode> {
     let body = input.body.trim().to_string();
     if body.is_empty() {
@@ -79,7 +78,7 @@ async fn handle(
     }
 
     let note_id = id::new("nte");
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
     sqlx::query("INSERT INTO notes (id, body, created_at) VALUES (?, ?, ?)")
@@ -113,7 +112,7 @@ In a page slab such as `slabs/notes/list_notes.rs`, add `hx-ext="sse"`, `sse-con
 ```rust
 section id="notes-list"
         hx-ext="sse"
-        sse-connect="/notes/stream"
+        sse-connect=(crate::routes::realtime::notes_sse())
         sse-swap="note_created"
         hx-swap="afterbegin"
         class="space-y-2" {

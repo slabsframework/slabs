@@ -134,7 +134,7 @@ impl Cache {
         )
         .bind(key)
         .bind(&now_str)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(self.db.reader())
         .await?;
 
         Ok(row.map(|(v,)| v))

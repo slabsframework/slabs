@@ -61,7 +61,7 @@ use std::time::Instant;
 
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BYTES: usize = 4096;
-const JOB_LEASE_SECONDS: i64 = 300;
+const JOB_LEASE_SECONDS: i64 = 330;
 const JOB_TIMEOUT_SECONDS: u64 = 300;
 const STALE_RECLAIM_INTERVAL_SECS: u64 = 30;
 
@@ -336,7 +336,7 @@ impl Jobs {
         sqlx::query(
             "UPDATE slabs_jobs
              SET status = 'done', locked_until = NULL, updated_at = ?
-             WHERE id = ?",
+             WHERE id = ? AND status = 'running'",
         )
         .bind(&now_str)
         .bind(job_id)
@@ -345,14 +345,15 @@ impl Jobs {
         Ok(())
     }
 
-    /// Permanently mark `job_id` as `dead`, truncating `error` to 4096 bytes and clearing its lease.
+    /// Permanently mark `job_id` as `dead`, redacting secrets and truncating `error` to 4096 bytes.
     pub async fn mark_dead(&self, job_id: &str, error: &str) -> SlabResult<()> {
         let now_str = format_utc(self.clock.now());
-        let truncated = truncate_error(error);
+        let redacted = slabs_core::redact::redact_text(error);
+        let truncated = truncate_error(&redacted);
         sqlx::query(
             "UPDATE slabs_jobs
              SET status = 'dead', locked_until = NULL, last_error = ?, updated_at = ?
-             WHERE id = ?",
+             WHERE id = ? AND status = 'running'",
         )
         .bind(truncated)
         .bind(&now_str)
@@ -378,11 +379,12 @@ impl Jobs {
             sqlx::query(
                 "UPDATE slabs_jobs
                  SET status = 'dead', locked_until = NULL, last_error = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND status = 'running' AND attempts = ?",
             )
             .bind(truncated)
             .bind(&now_str)
             .bind(&job.id)
+            .bind(job.attempts)
             .execute(self.db.pool())
             .await?;
         } else {
@@ -397,12 +399,13 @@ impl Jobs {
             sqlx::query(
                 "UPDATE slabs_jobs
                  SET status = 'pending', locked_until = NULL, run_at = ?, last_error = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND status = 'running' AND attempts = ?",
             )
             .bind(&next_run_str)
             .bind(truncated)
             .bind(&now_str)
             .bind(&job.id)
+            .bind(job.attempts)
             .execute(self.db.pool())
             .await?;
         }

@@ -607,6 +607,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let status = Command::new("cargo")
                     .args(["sqlx", "prepare", "--", "-p", &pkg, "--all-targets"])
+                    .current_dir(&cli.app_dir)
                     .env("DATABASE_URL", &url)
                     .status()
                     .await;
@@ -1013,7 +1014,7 @@ async fn handle(
 
     let fragment = maud! {{
         section id="{feature}-{name}" class="space-y-4" {{
-            h1 class="text-2xl font-bold" {{ "{name}" }}
+            h1 class="text-xl sm:text-2xl font-bold tracking-tight" {{ "{name}" }}
             p class="text-muted-foreground" {{ "TODO: render {feature}.{name} content." }}
         }}
     }};
@@ -1025,11 +1026,12 @@ async fn handle(
     let page = html::Page::new(
         "{name}",
         maud! {{
-            main class="mx-auto max-w-3xl px-6 py-10 space-y-6" {{
+            main class="mx-auto w-full max-w-3xl px-4 sm:px-6 py-8 sm:py-10 space-y-6" {{
                 (fragment)
             }}
         }},
     )
+    .theme(ctx.config.default_theme)
     .stylesheets(&ctx.assets.stylesheet_urls())
     .scripts(&ctx.assets.behavior_urls());
 
@@ -1237,14 +1239,14 @@ struct PendingAttachment {{
     bytes: Bytes,
 }}
 
-/// Render a zero-JS Basecoat bug-report form posting multipart data to `{route_path}`.
+/// Render a zero-JS, responsive Basecoat bug-report form posting multipart data to `{route_path}`.
 pub fn bug_report_form(source_file: &str) -> Markup {{
     maud! {{
         form
             method="post"
             action="{route_path}"
             enctype="multipart/form-data"
-            class="form grid gap-4"
+            class="form grid gap-4 w-full max-w-2xl"
         {{
             input type="hidden" name="source_file" value=(source_file);
             div class="grid gap-1.5" {{
@@ -1255,7 +1257,7 @@ pub fn bug_report_form(source_file: &str) -> Markup {{
                     type="text"
                     maxlength="200"
                     placeholder="Short summary of what went wrong"
-                    class="input";
+                    class="input w-full";
             }}
             div class="grid gap-1.5" {{
                 label for="bug-report-description" class="label" {{ "What happened?" }}
@@ -1267,7 +1269,7 @@ pub fn bug_report_form(source_file: &str) -> Markup {{
                     maxlength="4000"
                     rows="5"
                     placeholder="Describe what you expected and what happened instead."
-                    class="textarea" {{}}
+                    class="textarea w-full" {{}}
             }}
             div class="grid gap-1.5" {{
                 label for="bug-report-attachments" class="label" {{
@@ -1279,9 +1281,9 @@ pub fn bug_report_form(source_file: &str) -> Markup {{
                     type="file"
                     multiple
                     accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,text/plain,.txt,.log"
-                    class="input";
+                    class="input w-full";
             }}
-            button type="submit" class="btn" {{ "Submit bug report" }}
+            button type="submit" class="btn w-full sm:w-auto justify-self-start" {{ "Submit bug report" }}
         }}
     }}
 }}
@@ -1558,8 +1560,8 @@ async fn handle(
 
     let return_href = referer_path.as_deref().unwrap_or("/");
     let confirmation = maud! {{
-        section class="mx-auto max-w-xl px-6 py-12 space-y-4" {{
-            h1 class="text-2xl font-semibold tracking-tight" {{ "Bug report submitted" }}
+        section class="mx-auto w-full max-w-xl px-4 sm:px-6 py-10 sm:py-12 space-y-4" {{
+            h1 class="text-xl sm:text-2xl font-semibold tracking-tight" {{ "Bug report submitted" }}
             p class="text-muted-foreground" {{
                 "Reference ID: " code {{ (record.id) }}
             }}
@@ -1573,12 +1575,11 @@ async fn handle(
 
     Ok((
         StatusCode::CREATED,
-        html::document(
-            "Bug report submitted",
-            &ctx.assets.stylesheet_urls(),
-            &ctx.assets.behavior_urls(),
-            confirmation,
-        ),
+        html::Page::new("Bug report submitted", confirmation)
+            .theme(ctx.config.default_theme)
+            .stylesheets(&ctx.assets.stylesheet_urls())
+            .scripts(&ctx.assets.behavior_urls())
+            .render(),
     )
         .into_response())
 }}
@@ -1961,19 +1962,21 @@ pub fn slab() -> SlabDef {{
 }}
 
 async fn handle(State(ctx): State<AppCtx>) -> Markup {{
-    html::document(
+    html::Page::new(
         "{name}",
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {{
-            main class="mx-auto max-w-2xl px-6 py-16 space-y-4" {{
-                h1 class="text-3xl font-bold tracking-tight" {{ "{name}" }}
+            main class="mx-auto w-full max-w-2xl px-4 sm:px-6 py-10 sm:py-16 space-y-4" {{
+                h1 class="text-2xl sm:text-3xl font-bold tracking-tight" {{ "{name}" }}
                 p class="text-muted-foreground" {{
                     "Built with Slabs Transaction Scripts, raw SQL, Tailwind v4, Basecoat, HTMX, and Alpine."
                 }}
             }}
         }},
     )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render()
 }}
 
 #[cfg(test)]
@@ -5539,10 +5542,15 @@ fn scan_rust_file(
             }
         }
 
-        // Rule 1: SQL injection risk (`format!(` or `+` inside `sqlx::query(`, `sqlx::query_as(`, `sqlx::raw_sql(`)
-        for sql_call in ["sqlx::query(", "sqlx::query_as(", "sqlx::raw_sql("] {
-            if let Some(pos) = code.find(sql_call) {
-                let arg_slice = extract_call_arg_slice(&code_lines, idx, pos + sql_call.len());
+        // Rule 1: SQL injection risk (`format!(` or `+` inside `sqlx::query*` / `sqlx::raw_sql`)
+        for sql_fn in [
+            "sqlx::query_scalar",
+            "sqlx::query_as",
+            "sqlx::query",
+            "sqlx::raw_sql",
+        ] {
+            if let Some(open_paren_end) = find_sql_call_open_paren(code, sql_fn) {
+                let arg_slice = extract_call_arg_slice(&code_lines, idx, open_paren_end);
                 if has_sql_interpolation(&arg_slice) {
                     report.findings.push(SecurityFinding {
                         severity: Severity::Error,
@@ -5550,7 +5558,7 @@ fn scan_rust_file(
                         file: path.to_path_buf(),
                         line: line_no,
                         message: format!(
-                            "dynamic SQL construction (`format!(` or `+`) inside `{sql_call}...)`; use parameterized `.bind(...)` instead"
+                            "dynamic SQL construction (`format!(` or `+`) inside `{sql_fn}(...)`; use parameterized `.bind(...)` instead"
                         ),
                     });
                 }
@@ -5587,13 +5595,18 @@ fn scan_rust_file(
 
         // Rule 4: Hardcoded secrets
         if let Some(secret_kind) = detect_hardcoded_secret(code_no_comment, is_slabs_core_crate) {
-            report.findings.push(SecurityFinding {
-                severity: Severity::Error,
-                rule: "hardcoded-secret",
-                file: path.to_path_buf(),
-                line: line_no,
-                message: format!("possible hardcoded secret ({secret_kind})"),
-            });
+            let allow_marker = "// slabs:allow-secret:";
+            let has_allow_here = raw_line.contains(allow_marker);
+            let has_allow_prev = idx > 0 && lines[idx - 1].contains(allow_marker);
+            if !has_allow_here && !has_allow_prev {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "hardcoded-secret",
+                    file: path.to_path_buf(),
+                    line: line_no,
+                    message: format!("possible hardcoded secret ({secret_kind})"),
+                });
+            }
         }
 
         // Rule 5: Panic hazards (`.unwrap()` or `.expect(` outside `#[cfg(test)]` in `slabs/` and `jobs/`)
@@ -6869,6 +6882,46 @@ fn detect_hardcoded_secret(line: &str, skip_dev_sentinel: bool) -> Option<&'stat
     None
 }
 
+fn find_sql_call_open_paren(code: &str, sql_fn: &str) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = code[start..].find(sql_fn) {
+        let pos = start + rel;
+        let mut i = pos + sql_fn.len();
+        // Ensure we didn't match a prefix of a longer identifier (e.g. `sqlx::query` inside `sqlx::query_as`)
+        if i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'!')
+        {
+            start = i;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        // Skip optional turbofish `::<...>`
+        if bytes.get(i..i + 3) == Some(b"::<") {
+            i += 3;
+            let mut angle_depth = 1usize;
+            while i < bytes.len() && angle_depth > 0 {
+                match bytes[i] {
+                    b'<' => angle_depth += 1,
+                    b'>' => angle_depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if bytes.get(i) == Some(&b'(') {
+            return Some(i + 1);
+        }
+        start = pos + sql_fn.len();
+    }
+    None
+}
+
 fn contains_resend_api_key(line: &str) -> bool {
     let bytes = line.as_bytes();
     let prefix = concat!("re", "_");
@@ -6882,7 +6935,11 @@ fn contains_resend_api_key(line: &str) -> bool {
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
                 .count();
-            if token_len >= 16 {
+            let token = &tail[..token_len];
+            let has_upper_or_digit = token
+                .iter()
+                .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if token_len >= 20 && has_upper_or_digit {
                 return true;
             }
         }
@@ -7085,7 +7142,10 @@ fn validate_job_run_request(
     let canonical_payload = serde_json::to_string(&parsed)?;
 
     let jobs = discover_cli_jobs(app_dir)?;
-    if !jobs.is_empty() && !jobs.iter().any(|j| j.name == trimmed) {
+    if trimmed != "slabs.deliver_webhook"
+        && !jobs.is_empty()
+        && !jobs.iter().any(|j| j.name == trimmed)
+    {
         let available = jobs
             .iter()
             .map(|j| j.name.as_str())
@@ -7180,6 +7240,7 @@ async fn run_dev(
         .is_ok_and(|s| s.success());
 
     let mut app_cmd = Command::new("cargo");
+    app_cmd.current_dir(app_dir);
     if has_cargo_watch {
         println!("[slabs dev] starting `{pkg}` with `cargo watch` (auto-reloads on .rs edits)");
         app_cmd.args([
@@ -9120,7 +9181,7 @@ fn format_perf_table(payload: &Value) -> String {
             .iter()
             .map(|r| {
                 let p95 = value_f64(r, &["p95_ms", "p95"]);
-                let max = value_f64(r, &["max_ms", "max"]);
+                let max = value_f64(r, &["max_latency_ms", "max_ms", "max"]);
                 let reqs = value_u64(r, &["requests", "requests_total", "count"]);
                 (r, p95, max, reqs)
             })

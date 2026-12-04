@@ -79,13 +79,13 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use slabs_core::{id, SlabError, SlabResult};
+use slabs_core::{id, redact::redact_text, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use slabs_jobs::Jobs;
 use sqlx::{Sqlite, Transaction};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -127,9 +127,20 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80
         || (segs[0] & 0xffc0) == 0xfec0
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010) // ORCHID
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020) // ORCHIDv2
+        || segs[0] == 0x2002 // 6to4
         || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
         || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
         || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+        || (segs[0] == 0
+            && segs[1] == 0
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0xffff
+            && segs[5] == 0)
+    // IPv4-translated (::ffff:0:0/96)
     {
         return false;
     }
@@ -210,11 +221,29 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
 
 fn build_http_client(allow_local: bool) -> reqwest::Client {
     reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(SafeDnsResolver { allow_local }))
         .build()
         .expect("failed to build reqwest client")
+}
+
+/// Build an SSRF-hardened [`reqwest::Client`] for outbound application HTTP calls.
+///
+/// Uses a 10-second connect timeout, a 30-second overall request timeout, disables automatic
+/// redirects (which could otherwise bounce to private IPs), and resolves DNS through Slabs'
+/// global-IP-only resolver blocking loopback, RFC 1918, link-local, CGNAT, ULA, and IPv4-mapped
+/// private addresses.
+#[must_use]
+pub fn build_ssrf_safe_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver { allow_local: false }))
+        .build()
+        .expect("failed to build SSRF-safe reqwest client")
 }
 
 async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
@@ -315,23 +344,40 @@ pub struct WebhookDelivery {
 #[derive(Debug, Clone)]
 pub struct Webhooks {
     db: Db,
+    clock: Clock,
     jobs: Jobs,
     allow_local: bool,
-    http: reqwest::Client,
-    http_local: reqwest::Client,
+    http: Arc<OnceLock<reqwest::Client>>,
+    http_local: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Webhooks {
     /// Create a webhook manager backed by `db` and `jobs` with strict SSRF protection (`allow_local = false`),
-    /// no HTTP redirects, and a 10-second HTTP timeout.
+    /// lazily initialized HTTP clients, no HTTP redirects, and a 10-second HTTP timeout.
     #[must_use]
     pub fn new(db: Db, jobs: Jobs) -> Self {
         Self {
             db,
+            clock: Clock::system(),
             jobs,
             allow_local: false,
-            http: build_http_client(false),
-            http_local: build_http_client(true),
+            http: Arc::new(OnceLock::new()),
+            http_local: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Attach an injectable [`Clock`] for deterministic timestamps and idempotency expiry in tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn http_client(&self, allow_local: bool) -> &reqwest::Client {
+        if allow_local {
+            self.http_local.get_or_init(|| build_http_client(true))
+        } else {
+            self.http.get_or_init(|| build_http_client(false))
         }
     }
 
@@ -507,9 +553,19 @@ impl Webhooks {
         scope: &str,
         key: &str,
     ) -> SlabResult<bool> {
-        let now = Utc::now();
-        let created_at = utc_timestamp(now);
+        let now = self.clock.now();
+        let now_str = utc_timestamp(now);
         let expires_at = utc_timestamp(now + ChronoDuration::days(DEFAULT_IDEMPOTENCY_TTL_DAYS));
+        // Evict an expired key with the same (scope, key) so re-claims do not wait for housekeeping.
+        sqlx::query(
+            "DELETE FROM slabs_idempotency_keys
+             WHERE scope = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+        )
+        .bind(scope)
+        .bind(key)
+        .bind(&now_str)
+        .execute(&mut **tx)
+        .await?;
         let res = sqlx::query(
             "INSERT OR IGNORE INTO slabs_idempotency_keys (scope, key, expires_at, created_at)
              VALUES (?, ?, ?, ?)",
@@ -517,7 +573,7 @@ impl Webhooks {
         .bind(scope)
         .bind(key)
         .bind(&expires_at)
-        .bind(&created_at)
+        .bind(&now_str)
         .execute(&mut **tx)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -525,7 +581,7 @@ impl Webhooks {
 
     /// Delete all expired rows from `slabs_idempotency_keys` and return the number of rows removed.
     pub async fn purge_expired_idempotency_keys(&self) -> SlabResult<u64> {
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
         let res = sqlx::query(
             "DELETE FROM slabs_idempotency_keys WHERE expires_at IS NOT NULL AND expires_at <= ?",
         )
@@ -564,7 +620,7 @@ impl Webhooks {
         let signing_secret = format!("whsec_{}", hex::encode(secret_bytes));
         let actions_json = serde_json::to_string(subscribed_actions)
             .map_err(|e| SlabError::internal(format!("serialize actions: {e}")))?;
-        let created_at = utc_timestamp(Utc::now());
+        let created_at = utc_timestamp(self.clock.now());
 
         sqlx::query(
             "INSERT INTO slabs_webhooks
@@ -614,7 +670,7 @@ impl Webhooks {
         .fetch_all(&mut **tx)
         .await?;
 
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
         let envelope = json!({
             "action": action,
             "scope_id": scope_id,
@@ -670,8 +726,19 @@ impl Webhooks {
     /// `allow_local` is `true`), caps response reading to 2 KiB, and marks the delivery `delivered`
     /// on 2xx responses or `failed` on transport or non-2xx errors.
     pub async fn deliver_http(&self, delivery_id: &str, allow_local: bool) -> SlabResult<i64> {
-        let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT w.url, d.action, d.payload_json, d.signature
+        #[derive(sqlx::FromRow)]
+        struct DeliveryAttemptRow {
+            url: String,
+            active: bool,
+            action: String,
+            payload_json: String,
+            signature: String,
+            status: String,
+            response_status: Option<i64>,
+        }
+
+        let row: Option<DeliveryAttemptRow> = sqlx::query_as(
+            "SELECT w.url, w.active, d.action, d.payload_json, d.signature, d.status, d.response_status
              FROM slabs_webhook_deliveries d
              JOIN slabs_webhooks w ON w.id = d.webhook_id
              WHERE d.id = ?",
@@ -680,11 +747,29 @@ impl Webhooks {
         .fetch_optional(self.db.reader())
         .await?;
 
-        let Some((url, action, payload_json, signature)) = row else {
+        let Some(DeliveryAttemptRow {
+            url,
+            active,
+            action,
+            payload_json,
+            signature,
+            status,
+            response_status: prev_status,
+        }) = row
+        else {
             return Err(SlabError::not_found(format!(
                 "webhook delivery `{delivery_id}` not found"
             )));
         };
+
+        if status == "delivered" {
+            return Ok(prev_status.unwrap_or(200));
+        }
+        if !active {
+            let msg = "webhook subscription is inactive";
+            self.mark_failed(delivery_id, None, msg).await?;
+            return Err(SlabError::forbidden(msg));
+        }
 
         if let Err(validation_err) = Self::validate_url_with_policy(&url, allow_local) {
             let msg = format!("refusing webhook delivery: {validation_err}");
@@ -692,11 +777,7 @@ impl Webhooks {
             return Err(SlabError::forbidden(msg));
         }
 
-        let client = if allow_local {
-            &self.http_local
-        } else {
-            &self.http
-        };
+        let client = self.http_client(allow_local);
 
         let resp = match client
             .post(&url)
@@ -799,7 +880,7 @@ impl Webhooks {
 
     /// Mark `delivery_id` as `delivered` with `response_status` and clear `last_error`.
     pub async fn mark_delivered(&self, delivery_id: &str, response_status: i64) -> SlabResult<()> {
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
         sqlx::query(
             "UPDATE slabs_webhook_deliveries
              SET status = 'delivered', response_status = ?, last_error = NULL, delivered_at = ?
@@ -813,20 +894,21 @@ impl Webhooks {
         Ok(())
     }
 
-    /// Mark `delivery_id` as `failed` with an optional HTTP status code and error message.
+    /// Mark `delivery_id` as `failed` with an optional HTTP status code and redacted error message.
     pub async fn mark_failed(
         &self,
         delivery_id: &str,
         response_status: Option<i64>,
         error: &str,
     ) -> SlabResult<()> {
+        let redacted = sanitize_error_summary(&redact_text(error));
         sqlx::query(
             "UPDATE slabs_webhook_deliveries
              SET status = 'failed', response_status = ?, last_error = ?
              WHERE id = ?",
         )
         .bind(response_status)
-        .bind(error)
+        .bind(&redacted)
         .bind(delivery_id)
         .execute(self.db.pool())
         .await?;

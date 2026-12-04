@@ -72,7 +72,9 @@ use sha2::{Digest, Sha256};
 use slabs_assets::Assets;
 use slabs_auth::Auth;
 use slabs_cache::Cache;
-use slabs_core::{AppConfig, AppManifest, Clock, JobMeta, RouteMeta, SlabError, SlabResult};
+use slabs_core::{
+    AppConfig, AppEnv, AppManifest, Clock, JobMeta, RouteMeta, SlabError, SlabResult,
+};
 use slabs_db::{AuditLog, Db, IncidentInput, IncidentOutcome, IncidentRecord, Incidents};
 use slabs_jobs::{JobRecord, Jobs};
 use slabs_mail::{MailTransport, Mailer};
@@ -109,7 +111,9 @@ const HOUSEKEEPING_INTERVAL_SECS: u64 = 3600;
 const LATENCY_BUCKETS_MS: [u64; 8] = [10, 25, 50, 100, 250, 500, 1000, 2500];
 const BASECOAT_CSS: &str = concat!(
     "@view-transition { navigation: auto; }\n",
-    include_str!("../assets/vendor/basecoat.min.css")
+    include_str!("../assets/vendor/basecoat.min.css"),
+    "\n",
+    include_str!("../assets/vendor/basecoat-system-dark.css")
 );
 
 /// Generates time-sortable prefixed ULID `X-Request-Id` headers (`req_01j...`).
@@ -169,7 +173,23 @@ impl RateLimiter {
         let can_prune =
             now.saturating_duration_since(guard.last_prune) >= RATE_LIMIT_PRUNE_INTERVAL;
 
-        if !guard.buckets.contains_key(key) && guard.buckets.len() >= MAX_RATE_LIMIT_ENTRIES {
+        if let Some(entry) = guard.buckets.get_mut(key) {
+            if entry.1 <= now {
+                entry.0 = 0;
+                entry.1 = now + window;
+            }
+            if entry.0 >= max_requests {
+                let retry_after = entry.1.saturating_duration_since(now).as_secs().max(1);
+                return Err(SlabError::too_many_requests(
+                    retry_after,
+                    "rate limit exceeded, please try again shortly",
+                ));
+            }
+            entry.0 += 1;
+            return Ok(max_requests - entry.0);
+        }
+
+        if guard.buckets.len() >= MAX_RATE_LIMIT_ENTRIES {
             if can_prune {
                 guard.buckets.retain(|_, (_, expires_at)| *expires_at > now);
                 guard.last_prune = now;
@@ -185,26 +205,15 @@ impl RateLimiter {
             guard.last_prune = now;
         }
 
-        let entry = guard
-            .buckets
-            .entry(key.to_string())
-            .or_insert((0, now + window));
-
-        if entry.1 <= now {
-            entry.0 = 0;
-            entry.1 = now + window;
-        }
-
-        if entry.0 >= max_requests {
-            let retry_after = entry.1.saturating_duration_since(now).as_secs().max(1);
+        if max_requests == 0 {
             return Err(SlabError::too_many_requests(
-                retry_after,
+                window.as_secs().max(1),
                 "rate limit exceeded, please try again shortly",
             ));
         }
 
-        entry.0 += 1;
-        Ok(max_requests - entry.0)
+        guard.buckets.insert(key.to_string(), (1, now + window));
+        Ok(max_requests - 1)
     }
 
     /// Enforce both a per-IP rate limit and a per-account rate limit in a single call.
@@ -273,6 +282,14 @@ where
             Err(JsonRejection::JsonDataError(err)) => {
                 Err(SlabError::validation("body", err.body_text()))
             }
+            Err(JsonRejection::MissingJsonContentType(err)) => {
+                Err(SlabError::unsupported_media_type(err.body_text()))
+            }
+            Err(JsonRejection::BytesRejection(err))
+                if err.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+            {
+                Err(SlabError::payload_too_large(err.body_text()))
+            }
             Err(err) => Err(SlabError::bad_request(err.body_text())),
         }
     }
@@ -280,8 +297,9 @@ where
 
 /// URL-encoded form extractor that converts Axum rejections into Slabs' structured [`SlabError`] envelope.
 ///
-/// Maps deserialization failures to HTTP `422` (`validation_error`) and content-type/body failures
-/// to HTTP `400` (`bad_request`).
+/// Maps deserialization failures to HTTP `422` (`validation_error`), missing/wrong `Content-Type`
+/// to HTTP `415` (`unsupported_media_type`), oversized bodies to HTTP `413` (`payload_too_large`),
+/// and other body failures to HTTP `400` (`bad_request`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlabForm<T>(pub T);
 
@@ -299,6 +317,14 @@ where
                 err @ (FormRejection::FailedToDeserializeForm(_)
                 | FormRejection::FailedToDeserializeFormBody(_)),
             ) => Err(SlabError::validation("form", err.body_text())),
+            Err(FormRejection::InvalidFormContentType(err)) => {
+                Err(SlabError::unsupported_media_type(err.body_text()))
+            }
+            Err(FormRejection::BytesRejection(err))
+                if err.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+            {
+                Err(SlabError::payload_too_large(err.body_text()))
+            }
             Err(err) => Err(SlabError::bad_request(err.body_text())),
         }
     }
@@ -330,33 +356,18 @@ fn map_query_rejection(err: &QueryRejection) -> SlabError {
     SlabError::bad_request(err.body_text())
 }
 
-/// Returns `true` when the client prefers JSON over HTML based on `Accept` and `HX-Request` headers.
+/// Returns `true` when the client prefers JSON over HTML based on `Accept` (honoring `q=`
+/// quality weights) and `HX-Request` headers.
 ///
 /// HTMX requests (`HX-Request: true`) always return `false` so fragment swaps receive HTML.
 #[must_use]
 pub fn wants_json(headers: &HeaderMap) -> bool {
-    if headers
-        .get("hx-request")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        return false;
-    }
-    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let lower = accept.to_ascii_lowercase();
-    let Some(json_pos) = lower.find("application/json") else {
-        return false;
-    };
-    match lower.find("text/html") {
-        Some(html_pos) => json_pos < html_pos,
-        None => true,
-    }
+    slabs_html::htmx::wants_json(headers)
 }
 
 /// Content-negotiated response returning either server-rendered Maud HTML or JSON from one slab.
 ///
+/// Sets `Vary: Accept, HX-Request` so intermediate caches do not mix HTML and JSON variants.
 /// Use this to keep write state machines and security guards in one file instead of duplicating
 /// them across separate HTML and JSON endpoints.
 #[derive(Debug)]
@@ -384,10 +395,13 @@ impl<T> HtmlOrJson<T> {
 
 impl<T: Serialize> IntoResponse for HtmlOrJson<T> {
     fn into_response(self) -> Response {
-        match self {
+        let mut resp = match self {
             Self::Html(markup) => markup.into_response(),
             Self::Json(value) => Json(value).into_response(),
-        }
+        };
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept, HX-Request"));
+        resp
     }
 }
 
@@ -532,26 +546,19 @@ struct HttpMetrics {
     requests: AtomicU64,
     errors_5xx: AtomicU64,
     latency_ms: AtomicU64,
-    route_sources: Mutex<HashMap<(String, String), String>>,
+    route_sources: OnceLock<HashMap<(String, String), String>>,
     routes: Mutex<HashMap<(String, String), RouteHistogram>>,
 }
 
 impl HttpMetrics {
-    fn register_route_source(&self, method: &str, path: &str, source_file: String) {
-        let mut guard = self
-            .route_sources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert((method.to_ascii_uppercase(), path.to_owned()), source_file);
+    fn set_route_sources(&self, sources: HashMap<(String, String), String>) {
+        let _ = self.route_sources.set(sources);
     }
 
     fn source_file(&self, method: &str, route: &str) -> String {
-        let guard = self
-            .route_sources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .get(&(method.to_ascii_uppercase(), route.to_owned()))
+        self.route_sources
+            .get()
+            .and_then(|map| map.get(&(method.to_ascii_uppercase(), route.to_owned())))
             .cloned()
             .unwrap_or_else(|| format!("route:{route}"))
     }
@@ -662,6 +669,7 @@ pub struct AppCtx {
     pub audit: AuditLog,
     /// Deduplicated SQLite-backed runtime incident tracker.
     pub incidents: Incidents,
+    http_client: Arc<OnceLock<reqwest::Client>>,
     draining: Arc<AtomicBool>,
     metrics: Arc<HttpMetrics>,
 }
@@ -675,6 +683,9 @@ fn resolve_mail_from(env_val: Option<&str>, app_name: &str) -> String {
 
 impl AppCtx {
     /// Initialize database connections and all framework subsystems from `config`.
+    ///
+    /// In [`AppEnv::Test`], external mail and S3 environment variables are ignored so parallel
+    /// tests stay isolated from ambient shell configuration.
     pub async fn connect(config: AppConfig) -> SlabResult<Self> {
         let clock = Clock::system();
         let db = Db::connect(&config.database_url).await?;
@@ -686,22 +697,38 @@ impl AppCtx {
             std::env::var("SLABS_MAIL_FROM").ok().as_deref(),
             &config.app_name,
         );
-        let mail = Mailer::with_transport(db.clone(), mail_from, MailTransport::from_env());
-        let storage_backend = match S3Config::from_env() {
-            Some(s3) => StorageBackend::S3(s3),
-            None => StorageBackend::Local {
+        let mail_transport = if config.env == AppEnv::Test {
+            MailTransport::OutboxOnly
+        } else {
+            MailTransport::from_env()
+        };
+        let mail = Mailer::with_transport(db.clone(), mail_from, mail_transport)
+            .with_env(config.env)
+            .with_clock(clock.clone());
+        let storage_backend = if config.env == AppEnv::Test {
+            StorageBackend::Local {
                 root_dir: config.storage_dir.clone(),
-            },
+            }
+        } else {
+            match S3Config::from_env() {
+                Some(s3) => StorageBackend::S3(s3),
+                None => StorageBackend::Local {
+                    root_dir: config.storage_dir.clone(),
+                },
+            }
         };
         let storage = Storage::with_backend(db.clone(), storage_backend)
-            .with_max_blob_bytes(config.max_blob_bytes);
+            .with_max_blob_bytes(config.max_blob_bytes)
+            .with_clock(clock.clone());
         let cache = Cache::new(db.clone()).with_clock(clock.clone());
         let realtime = Realtime::new();
-        let webhooks = Webhooks::new(db.clone(), jobs.clone());
+        let webhooks = Webhooks::new(db.clone(), jobs.clone())
+            .with_allow_local(config.webhooks_allow_local)
+            .with_clock(clock.clone());
         let assets = Assets::from_dir(&config.assets_dir);
         let rate_limit = RateLimiter::new();
-        let audit = AuditLog::new(db.clone());
-        let incidents = Incidents::new(db.clone());
+        let audit = AuditLog::new(db.clone()).with_clock(clock.clone());
+        let incidents = Incidents::new(db.clone()).with_clock(clock.clone());
 
         Ok(Self {
             config,
@@ -718,9 +745,22 @@ impl AppCtx {
             rate_limit,
             audit,
             incidents,
+            http_client: Arc::new(OnceLock::new()),
             draining: Arc::new(AtomicBool::new(false)),
             metrics: Arc::new(HttpMetrics::default()),
         })
+    }
+
+    /// Return a lazily initialized, SSRF-hardened [`reqwest::Client`] for outbound HTTP requests
+    /// from slabs and background jobs.
+    ///
+    /// Configured with a 10-second connect timeout, 30-second total timeout, no automatic
+    /// redirects, and Slabs' global-IP-only DNS resolver blocking loopback, private, link-local,
+    /// CGNAT, ULA, and IPv4-mapped internal addresses.
+    #[must_use]
+    pub fn http_client(&self) -> &reqwest::Client {
+        self.http_client
+            .get_or_init(slabs_webhooks::build_ssrf_safe_http_client)
     }
 
     /// Mark this server instance as draining so `GET /health/ready` immediately returns HTTP `503`.
@@ -818,8 +858,8 @@ impl AppCtx {
 
             tokio::select! {
                 () = tokio::time::sleep(startup_delay) => {}
-                _ = rx.changed() => {
-                    if *rx.borrow() {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
                         return;
                     }
                 }
@@ -833,8 +873,8 @@ impl AppCtx {
 
                 tokio::select! {
                     () = tokio::time::sleep(interval) => {}
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
                             break;
                         }
                     }
@@ -1261,7 +1301,10 @@ impl JobRegistry {
 
     /// Spawn background job worker tasks without an external shutdown signal.
     pub fn spawn_workers(&self, ctx: &AppCtx) {
-        let (_tx, rx) = watch::channel(false);
+        static NEVER_SHUTDOWN: OnceLock<watch::Sender<bool>> = OnceLock::new();
+        let rx = NEVER_SHUTDOWN
+            .get_or_init(|| watch::channel(false).0)
+            .subscribe();
         let _ = self.spawn_workers_with_shutdown(ctx, &rx);
     }
 
@@ -1297,7 +1340,10 @@ impl JobRegistry {
 
     /// Spawn recurring schedule tasks without an external shutdown signal.
     pub fn spawn_schedules(&self, ctx: &AppCtx, schedules: Vec<ScheduleDef>) {
-        let (_tx, rx) = watch::channel(false);
+        static NEVER_SHUTDOWN: OnceLock<watch::Sender<bool>> = OnceLock::new();
+        let rx = NEVER_SHUTDOWN
+            .get_or_init(|| watch::channel(false).0)
+            .subscribe();
         let _ = self.spawn_schedules_with_shutdown(ctx, schedules, &rx);
     }
 
@@ -1331,8 +1377,10 @@ impl JobRegistry {
                                 );
                             }
                         }
-                        _ = rx.changed() => {
-                            break;
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1375,13 +1423,16 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
     let max_body_bytes = ctx.config.max_body_bytes;
     let mut grouped: BTreeMap<String, MethodRouter<AppCtx>> = BTreeMap::new();
     let mut skip_csrf_routes: HashSet<(String, String)> = HashSet::new();
+    let mut route_sources: HashMap<(String, String), String> = HashMap::new();
     for slab in slabs {
         if slab.skip_csrf {
             skip_csrf_routes.insert((slab.method.to_ascii_uppercase(), slab.path.clone()));
         }
         let source_file = derive_slab_source_file(&slab);
-        ctx.metrics
-            .register_route_source(&slab.method, &slab.path, source_file);
+        route_sources.insert(
+            (slab.method.to_ascii_uppercase(), slab.path.clone()),
+            source_file,
+        );
         let limit = slab.max_body_bytes.unwrap_or(max_body_bytes);
         let slab_router: MethodRouter<AppCtx> = slab
             .router
@@ -1397,6 +1448,7 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
             }
         }
     }
+    ctx.metrics.set_route_sources(route_sources);
 
     let has_custom_health = grouped.contains_key("/health");
     let has_custom_health_live = grouped.contains_key("/health/live");
@@ -1555,17 +1607,18 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if request.uri().query().is_none() {
-            tracing::debug_span!(
+            let safe_path = slabs_core::redact::redact_text(request.uri().path());
+            tracing::info_span!(
                 "http_request",
                 method = %request.method(),
-                uri = %request.uri().path(),
+                uri = %safe_path,
                 version = ?request.version(),
                 request_id = %request_id,
             )
         } else {
             let raw_uri = request.uri().to_string();
             let safe_uri = slabs_core::redact::redact_uri_str(&raw_uri);
-            tracing::debug_span!(
+            tracing::info_span!(
                 "http_request",
                 method = %request.method(),
                 uri = %safe_uri,
@@ -1897,7 +1950,7 @@ async fn metrics_middleware(State(ctx): State<AppCtx>, request: Request, next: N
 
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "internal server error" })),
+                Json(json!({ "error": "internal_error", "message": "internal server error" })),
             )
                 .into_response()
         }
@@ -1935,16 +1988,34 @@ async fn csrf_middleware(State(state): State<CsrfState>, request: Request, next:
         return next.run(request).await;
     }
 
-    let method = request.method().as_str().to_ascii_uppercase();
-    let matched_path = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or_else(|| request.uri().path(), MatchedPath::as_str);
-    if state
-        .skip_routes
-        .contains(&(method, matched_path.to_owned()))
-    {
-        return next.run(request).await;
+    if !state.skip_routes.is_empty() {
+        let method = request.method().as_str().to_ascii_uppercase();
+        let matched_path = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map_or_else(|| request.uri().path(), MatchedPath::as_str);
+        if state
+            .skip_routes
+            .contains(&(method, matched_path.to_owned()))
+        {
+            return next.run(request).await;
+        }
+    }
+
+    let origin_header = headers
+        .get(header::ORIGIN)
+        .map(|val| val.to_str().map(str::trim));
+
+    if let Some(Ok(origin_raw)) = origin_header {
+        if state
+            .ctx
+            .config
+            .cors_origins
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(origin_raw))
+        {
+            return next.run(request).await;
+        }
     }
 
     if headers
@@ -1956,8 +2027,8 @@ async fn csrf_middleware(State(state): State<CsrfState>, request: Request, next:
             .into_response();
     }
 
-    if let Some(origin_val) = headers.get(header::ORIGIN) {
-        let Ok(origin_raw) = origin_val.to_str().map(str::trim) else {
+    if let Some(origin_res) = origin_header {
+        let Ok(origin_raw) = origin_res else {
             return SlabError::forbidden("invalid Origin header").into_response();
         };
         if !is_allowed_origin(origin_raw, headers, &state.ctx.config.cors_origins) {
@@ -1986,6 +2057,12 @@ fn is_allowed_origin(origin_raw: &str, headers: &HeaderMap, cors_origins: &[Stri
         return false;
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if origin_uri.query().is_some()
+        || (!origin_uri.path().is_empty() && origin_uri.path() != "/")
+        || origin_raw.ends_with('/')
+    {
         return false;
     }
     let Some(authority) = origin_uri.authority() else {
@@ -2073,7 +2150,11 @@ fn is_metrics_authorized(ctx: &AppCtx, headers: &HeaderMap) -> Result<(), Status
         let provided = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
+            .and_then(|v| {
+                v.get(..7)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                    .map(|_| &v[7..])
+            });
         match provided {
             Some(token) if constant_time_eq_sha256(token.as_bytes(), expected.as_bytes()) => Ok(()),
             _ => Err(StatusCode::UNAUTHORIZED),
@@ -3260,7 +3341,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         let panic_body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(panic_body["error"], "internal server error");
+        assert_eq!(panic_body["error"], "internal_error");
+        assert_eq!(panic_body["message"], "internal server error");
 
         // 2. 5xx error is recorded
         let (status, _, _) = send(

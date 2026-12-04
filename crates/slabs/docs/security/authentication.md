@@ -47,11 +47,10 @@ Your application owns its `users` table in `migrations/`. `ctx.auth.hash_passwor
 Create a user and session cookie atomically inside one transaction:
 
 ```rust
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::State, http::StatusCode};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use slabs::prelude::*;
-use sqlx::types::chrono::Utc;
 
 #[derive(Debug, Deserialize)]
 pub struct SignUpInput {
@@ -62,14 +61,14 @@ pub struct SignUpInput {
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Json(input): Json<SignUpInput>,
+    SlabJson(input): SlabJson<SignUpInput>,
 ) -> SlabResult<(StatusCode, CookieJar)> {
     let email = input.email.trim().to_lowercase();
     ctx.rate_limit.check(&format!("auth:signup:{email}"), 5, 300)?;
 
     let user_id = id::new("usr");
     let password_hash = ctx.auth.hash_password(&input.password).await?;
-    let now = Utc::now().to_rfc3339();
+    let now = ctx.clock.now_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
     sqlx::query(
@@ -217,6 +216,24 @@ Ok(meta.into_safe_stream_response(body, true))
 
 When you need signing or verification without a database handle (such as in unit tests), construct a stateless handle with `Auth::for_signing(secret_key, cookie_secure)`.
 
+## Signed URLs, signed cookies, and encrypted columns
+
+`ctx.auth` also provides three purpose-bound primitives that rotate cleanly across `SLABS_PREVIOUS_SECRET_KEYS`:
+
+- **Signed URLs:** `ctx.auth.sign_url("/downloads/blb_123", Duration::from_secs(300))?` appends `expires=<unix>&sig=<hmac>` (preserving existing query parameters and `#fragment`). Verify the full incoming URI with `ctx.auth.verify_signed_url(&uri.to_string())`.
+- **Signed cookies:** `ctx.auth.sign_cookie("prefs", "compact", Duration::from_secs(86_400))?` creates an `HttpOnly`, `SameSite=Lax` cookie bound to its own cookie name so it cannot be transplanted to another cookie. Read and verify with `ctx.auth.verify_cookie(&jar, "prefs")`.
+- **Authenticated encryption (AES-256-GCM):** `ctx.auth.encrypt_str("oauth_token", &access_token)?` encrypts sensitive database columns (OAuth tokens, TOTP seeds, third-party API keys) with a SHA-256 purpose-derived key and a random 12-byte nonce (`v1.<base64url>`). Decrypt with `ctx.auth.decrypt_str("oauth_token", &stored)?`.
+
+```rust
+// Signed temporary download link
+let url = ctx.auth.sign_url("/downloads/blb_01j...", Duration::from_secs(300))?;
+assert!(ctx.auth.verify_signed_url(&url));
+
+// Encrypted third-party token stored in SQLite
+let ciphertext = ctx.auth.encrypt_str("github_oauth", &oauth_access_token)?;
+let plaintext = ctx.auth.decrypt_str("github_oauth", &ciphertext)?;
+```
+
 ## Rotate `SLABS_SECRET_KEY` without logging users out
 
 Replacing `SLABS_SECRET_KEY` immediately invalidates every active signed token, CSRF token, and flash cookie signed with the old key. To rotate keys without disruption:
@@ -241,7 +258,7 @@ In your mutation slab, return `htmx::flash_redirect`. It sets the signed cookie 
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
-    Form(input): Form<ProfileForm>,
+    SlabForm(input): SlabForm<ProfileForm>,
 ) -> SlabResult<axum::response::Response> {
     let session = ctx.auth.require_session(&jar).await?;
     // ... update profile in SQLite ...
@@ -294,7 +311,7 @@ For unauthenticated endpoints such as login or password reset, extract the calle
 async fn handle(
     State(ctx): State<AppCtx>,
     ClientIp(ip): ClientIp,
-    Json(input): Json<SignInInput>,
+    SlabJson(input): SlabJson<SignInInput>,
 ) -> SlabResult<StatusCode> {
     let email = input.email.trim().to_lowercase();
     ctx.rate_limit.check_pair(
