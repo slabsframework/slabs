@@ -111,9 +111,9 @@ if let Some(expr) = slabs::db::fts5_query(user_input) {
 
 `fts5_query` strips double quotes and ASCII control characters, splits on whitespace, caps tokens at 64 characters (up to 16 tokens), wraps each token as `"token"*`, and joins them with `AND`. Blank input returns `None`.
 
-## Understand the SQLite `DbAdapter` boundary
+## Database adapters: SQLite today, PostgreSQL / MySQL / other engines next
 
-Slabs is SQLite-first. `slabs-db` isolates SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum:
+Slabs is **SQLite-first**, not SQLite-only. `slabs-db` isolates all SQLite pool management, WAL tuning, migrations, schema dumping, and query validation behind `SqliteAdapter` inside a `#[non_exhaustive]` `DbAdapter` enum on top of SQLx:
 
 ```rust
 use slabs::db::{Db, DbAdapter, DbEngine};
@@ -123,6 +123,9 @@ assert_eq!(db.engine(), DbEngine::Sqlite);
 assert!(matches!(db.adapter(), DbAdapter::Sqlite(_)));
 ```
 
-- `Db::adapter()` exposes the active `DbAdapter` variant (`DbAdapter::Sqlite(SqliteAdapter)`), and `Db::engine()` returns `DbEngine::Sqlite`.
-- `Db::connect` checks `DbEngine::detect(database_url)` first and fails closed with `SlabError::BadRequest` (`400 Bad Request`) when given a `postgres://` or `postgresql://` URL, preventing SQLite from creating a stray local file named `postgres:`.
-- Full PostgreSQL adapter support is deferred to a future release. Keeping SQLite behind the `#[non_exhaustive]` `DbAdapter` boundary allows additional database engines to plug into `Db` later without breaking application callers.
+Why this seam matters:
+
+- **Zero-ops SQLite out of the box:** Single-node web apps ship with split WAL pools, `BEGIN IMMEDIATE` write transactions, off-path background WAL checkpointing, embedded `sqlx::migrate!`, and Litestream replication.
+- **Clean path for PostgreSQL, MySQL, and other SQL adapters:** Because `Db` delegates engine behavior through `#[non_exhaustive] DbAdapter` and `sqlx` already supports PostgreSQL and MySQL, future adapters (`PostgresAdapter`, `MysqlAdapter`, or custom SQL engines) can plug into `Db` without rewriting `AppCtx`, `SlabsApp`, or slab architecture.
+- **Fail-closed engine detection:** `Db::connect` checks `DbEngine::detect(database_url)` first and returns `SlabError::BadRequest` (`400 Bad Request`) when given a `postgres://` or `postgresql://` URL, preventing SQLite from creating a stray local file named `postgres:`.
+- **Stable inspection API:** `Db::adapter()` exposes the active `DbAdapter` variant (`DbAdapter::Sqlite(SqliteAdapter)`), and `Db::engine()` returns `DbEngine::Sqlite`. Because `DbAdapter` is `#[non_exhaustive]`, downstream `match` expressions stay forward-compatible as new adapters arrive.
