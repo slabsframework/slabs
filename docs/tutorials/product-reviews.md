@@ -94,7 +94,7 @@ async fn run(ctx: AppCtx, raw: Value) -> SlabResult<()> {
 
 ## 3. Submit reviews atomically with safe Markdown and SSE
 
-Create `slabs/reviews/create_review.rs`. Inside one `BEGIN IMMEDIATE` transaction, insert the review, index it into `reviews_fts`, and enqueue `notify_new_review` with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`. After commit, render the sanitized Markdown HTML with `html::render_markdown` and publish the fragment on `ctx.realtime`:
+Create `slabs/reviews/create_review.rs`. Inside one `BEGIN IMMEDIATE` transaction, verify the product exists, reject a duplicate review from the same user with `409 Conflict`, insert the review, index it into `reviews_fts`, and enqueue `notify_new_review` with `ctx.jobs.enqueue_in_tx(&mut tx, ...)`. After commit, render the sanitized Markdown HTML with `html::render_markdown` and publish the fragment on `ctx.realtime`:
 
 ```rust
 use axum::{
@@ -127,20 +127,46 @@ async fn handle(
     Form(input): Form<Input>,
 ) -> SlabResult<(StatusCode, Markup)> {
     let session = ctx.auth.require_session(&jar).await?;
-    ctx.rate_limit.check(&format!("review:{}", session.user_id), 10, 300)?;
+    ctx.rate_limit
+        .check(&format!("review:{}", session.user_id), 10, 300)?;
 
     let body_md = input.body_md.trim().to_string();
     if !(1..=5).contains(&input.rating) {
-        return Err(SlabError::validation("rating", "Rating must be between 1 and 5"));
+        return Err(SlabError::validation(
+            "rating",
+            "Rating must be between 1 and 5",
+        ));
     }
     if body_md.is_empty() || body_md.len() > 2000 {
-        return Err(SlabError::validation("body_md", "Review must be 1 to 2000 characters"));
+        return Err(SlabError::validation(
+            "body_md",
+            "Review must be 1 to 2000 characters",
+        ));
     }
 
     let review_id = id::new("rev");
     let now = Utc::now().to_rfc3339();
 
     let mut tx = ctx.db.begin().await?;
+    let product_exists: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM products WHERE id = ?")
+            .bind(&product_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if product_exists.is_none() {
+        return Err(SlabError::not_found("product not found"));
+    }
+
+    let duplicate: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM reviews WHERE product_id = ? AND user_id = ?")
+            .bind(&product_id)
+            .bind(&session.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if duplicate.is_some() {
+        return Err(SlabError::conflict("you have already reviewed this product"));
+    }
+
     sqlx::query(
         "INSERT INTO reviews (id, product_id, user_id, rating, body_md, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -193,9 +219,12 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+
     #[tokio::test]
-    async fn requires_authentication_to_post_review() {
+    async fn sanitizes_markdown_indexes_fts_enqueues_mail_and_blocks_duplicates() {
         let app = crate::test_app().await;
+
         app.post_form_with_cookie(
             "/products/prd_1/reviews",
             "",
@@ -203,6 +232,60 @@ mod tests {
         )
         .await
         .assert_unauthorized();
+
+        let sign_up = app
+            .post_form_with_cookie(
+                "/sign-up",
+                "",
+                "email=sam%40example.com&display_name=Sam&password=correct-horse-battery",
+            )
+            .await;
+        sign_up.assert_created();
+        let cookie = sign_up.session_cookie().expect("session cookie");
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_mug', 'Cast Iron Mug', '', 2400, 8, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        let created = app
+            .post_form_with_cookie(
+                "/products/prd_mug/reviews",
+                &cookie,
+                "rating=5&body_md=**Sturdy**+mug+%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+            )
+            .await;
+        created.assert_created();
+        let html = created.text();
+        assert!(html.contains("<strong>Sturdy</strong>"));
+        assert!(!html.contains("<script>"));
+
+        app.post_form_with_cookie(
+            "/products/prd_mug/reviews",
+            &cookie,
+            "rating=4&body_md=Duplicate",
+        )
+        .await
+        .assert_status(StatusCode::CONFLICT);
+
+        let fts_hits: Vec<(String,)> = sqlx::query_as(
+            "SELECT review_id FROM reviews_fts WHERE reviews_fts MATCH ?",
+        )
+        .bind(slabs::db::fts5_query("sturdy").expect("fts query"))
+        .fetch_all(app.ctx.db.reader())
+        .await
+        .expect("query reviews_fts");
+        assert_eq!(fts_hits.len(), 1);
+
+        let drained = app.drain_jobs().await;
+        assert_eq!(drained, 1);
+
+        let emails = app.sent_emails().await;
+        assert_eq!(emails.len(), 1);
+        assert!(emails[0].subject.contains("New 5-star review on Cast Iron Mug"));
     }
 }
 ```
@@ -244,7 +327,127 @@ mod tests {
 }
 ```
 
-In `slabs/products/show_product.rs`, connect the reviews list with `hx-ext="sse"`, `sse-connect=(format!("/products/{}/reviews/stream", product.id))`, `sse-swap="review"`, and `hx-swap="afterbegin"`.
+Update `slabs/products/show_product.rs` to load existing reviews via the `idx_reviews_product_created` index, render each review with `html::render_markdown`, include the review form, and connect the reviews container with `hx-ext="sse"`, `sse-connect`, `sse-swap="review"`, and `hx-swap="afterbegin"`:
+
+```rust
+use axum::extract::{Path, State};
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {
+    SlabDef::get("/products/{product_id}", handle)
+        .name("products.show_product")
+        .summary("Render a single product detail page with live reviews")
+        .public()
+}
+
+#[derive(sqlx::FromRow)]
+struct ProductDetail {
+    id: String,
+    name: String,
+    description: String,
+    price_cents: i64,
+    inventory_count: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReviewRow {
+    id: String,
+    rating: i64,
+    body_md: String,
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    Path(product_id): Path<String>,
+) -> SlabResult<Markup> {
+    let product: ProductDetail = sqlx::query_as(
+        "SELECT id, name, description, price_cents, inventory_count
+         FROM products
+         WHERE id = ?",
+    )
+    .bind(&product_id)
+    .fetch_optional(ctx.db.reader())
+    .await?
+    .ok_or_else(|| SlabError::not_found("product not found"))?;
+
+    let reviews: Vec<ReviewRow> = sqlx::query_as(
+        "SELECT id, rating, body_md
+         FROM reviews
+         WHERE product_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT 50",
+    )
+    .bind(&product.id)
+    .fetch_all(ctx.db.reader())
+    .await?;
+
+    Ok(html::document(
+        &product.name,
+        &ctx.assets.stylesheet_urls(),
+        &ctx.assets.behavior_urls(),
+        maud! {
+            main class="mx-auto max-w-2xl px-6 py-10 space-y-6" {
+                a href="/products" class="text-sm text-muted-foreground hover:underline" { "Back to catalog" }
+                h1 class="text-3xl font-bold" { (product.name) }
+                p class="text-lg font-medium" { (format!("${:.2}", product.price_cents as f64 / 100.0)) }
+                p class="text-muted-foreground" { (product.description) }
+                p class="text-sm" { (format!("Inventory: {}", product.inventory_count)) }
+                div id=(format!("product-actions-{}", product.id)) {}
+
+                section class="space-y-4 pt-4 border-t" {
+                    h2 class="text-xl font-semibold" { "Customer reviews" }
+
+                    form hx-post=(format!("/products/{}/reviews", product.id))
+                         hx-swap="none"
+                         "hx-on::after-request"="this.reset()"
+                         class="card p-4 space-y-3" {
+                        input type="number" name="rating" min="1" max="5" value="5" required class="input w-24";
+                        textarea name="body_md" rows="3" placeholder="Write a review in Markdown..." required class="textarea w-full" {}
+                        button type="submit" class="btn" { "Post review" }
+                    }
+
+                    div id=(format!("reviews-list-{}", product.id))
+                        hx-ext="sse"
+                        sse-connect=(format!("/products/{}/reviews/stream", product.id))
+                        sse-swap="review"
+                        hx-swap="afterbegin"
+                        class="space-y-3" {
+                        @for review in &reviews {
+                            article id=(format!("review-{}", review.id)) class="card p-4 space-y-2" {
+                                div class="text-sm font-semibold" { (format!("{} / 5 stars", review.rating)) }
+                                div class="prose text-sm" { (html::render_markdown(&review.body_md)) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn renders_product_reviews_and_sse_stream_attributes() {
+        let app = crate::test_app().await;
+        app.get("/products/prd_missing").await.assert_not_found();
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_1', 'Enamel Kettle', 'Heavy-gauge steel', 4800, 12, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        app.get("/products/prd_1")
+            .await
+            .assert_ok()
+            .assert_contains("Enamel Kettle")
+            .assert_contains("/products/prd_1/reviews/stream");
+    }
+}
+```
 
 ## 5. Run final checks and test in an ephemeral sandbox
 

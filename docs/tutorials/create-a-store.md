@@ -185,9 +185,23 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn returns_not_found_for_missing_product() {
+    async fn shows_existing_product_and_returns_not_found_for_missing() {
         let app = crate::test_app().await;
         app.get("/products/prd_missing").await.assert_not_found();
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_1', 'Enamel Kettle', 'Heavy-gauge steel', 4800, 12, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        app.get("/products/prd_1")
+            .await
+            .assert_ok()
+            .assert_contains("Enamel Kettle")
+            .assert_contains("$48.00");
     }
 }
 ```
@@ -295,7 +309,193 @@ mod tests {
 }
 ```
 
-Add `slabs/products/update_product.rs` and `slabs/products/delete_product.rs` following the same pattern (`SlabDef::patch("/products/{product_id}", handle)` and `SlabDef::delete("/products/{product_id}", handle)`), checking `rows_affected() == 0` to return `SlabError::not_found("product not found")`.
+Next, create `slabs/products/update_product.rs` to update a product inside a transaction and return `404 Not Found` if `rows_affected() == 0`:
+
+```rust
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use slabs::prelude::*;
+use sqlx::types::chrono::Utc;
+
+pub fn slab() -> SlabDef {
+    SlabDef::patch("/products/{product_id}", handle)
+        .name("products.update_product")
+        .summary("Update an existing product's details")
+        .public()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Input {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub price_cents: i64,
+    pub inventory_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub price_cents: i64,
+    pub inventory_count: i64,
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    Path(product_id): Path<String>,
+    Json(input): Json<Input>,
+) -> SlabResult<(StatusCode, Json<Output>)> {
+    let name = input.name.trim().to_string();
+    let description = input.description.trim().to_string();
+
+    let mut v = Validate::new();
+    v.required("name", &name);
+    v.max_len("name", &name, 140);
+    v.check(
+        "price_cents",
+        input.price_cents >= 0,
+        "Price must be non-negative",
+    );
+    v.check(
+        "inventory_count",
+        input.inventory_count >= 0,
+        "Inventory must be non-negative",
+    );
+    v.finish()?;
+
+    let now = Utc::now().to_rfc3339();
+    let mut tx = ctx.db.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE products
+         SET name = ?, description = ?, price_cents = ?, inventory_count = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&description)
+    .bind(input.price_cents)
+    .bind(input.inventory_count)
+    .bind(&now)
+    .bind(&product_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        return Err(SlabError::not_found("product not found"));
+    }
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(Output {
+            id: product_id,
+            name,
+            price_cents: input.price_cents,
+            inventory_count: input.inventory_count,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn updates_existing_product_and_rejects_missing() {
+        let app = crate::test_app().await;
+
+        app.patch_json_with_cookie(
+            "/products/prd_missing",
+            "",
+            &json!({ "name": "Mug", "price_cents": 1200, "inventory_count": 3 }),
+        )
+        .await
+        .assert_not_found();
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_edit', 'Old Mug', '', 1200, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        app.patch_json_with_cookie(
+            "/products/prd_edit",
+            "",
+            &json!({ "name": "Stoneware Mug", "description": "Glazed", "price_cents": 1800, "inventory_count": 9 }),
+        )
+        .await
+        .assert_ok()
+        .assert_contains("Stoneware Mug");
+    }
+}
+```
+
+Create `slabs/products/delete_product.rs` to delete a product inside a transaction and return `204 No Content`:
+
+```rust
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+};
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {
+    SlabDef::delete("/products/{product_id}", handle)
+        .name("products.delete_product")
+        .summary("Delete a product by id")
+        .public()
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    Path(product_id): Path<String>,
+) -> SlabResult<StatusCode> {
+    let mut tx = ctx.db.begin().await?;
+    let deleted = sqlx::query("DELETE FROM products WHERE id = ?")
+        .bind(&product_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if deleted.rows_affected() == 0 {
+        return Err(SlabError::not_found("product not found"));
+    }
+    tx.commit().await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn deletes_existing_product_and_returns_not_found_for_missing() {
+        let app = crate::test_app().await;
+
+        app.delete_with_cookie("/products/prd_missing", "")
+            .await
+            .assert_not_found();
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_del', 'Camp Cup', '', 900, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        app.delete_with_cookie("/products/prd_del", "")
+            .await
+            .assert_no_content();
+
+        app.get("/products/prd_del").await.assert_not_found();
+    }
+}
+```
 
 ## 5. Verify with `slabs check` and run locally
 
