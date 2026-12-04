@@ -1031,7 +1031,12 @@ fn emit_routes_module(code: &mut String, route_builders: &BTreeMap<String, Vec<(
                 for seg in rendered_segments {
                     match seg {
                         RouteSegment::Literal(lit) => {
-                            let _ = writeln!(code, "            out.push_str({lit:?});");
+                            let mut chars = lit.chars();
+                            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                                let _ = writeln!(code, "            out.push({ch:?});");
+                            } else {
+                                let _ = writeln!(code, "            out.push_str({lit:?});");
+                            }
                         }
                         RouteSegment::Param(ident) => {
                             let _ = writeln!(
@@ -1356,7 +1361,7 @@ mod tests {
             root.join("slabs/cards/show_card.rs"),
             r#"
 pub fn slab() -> SlabDef {
-    SlabDef::get("/boards/{board_id}/cards/{type}", handle).public()
+    SlabDef::get("/boards/{board_id}/{type}", handle).public()
 }
 async fn handle() {}
 "#,
@@ -1385,6 +1390,8 @@ async fn handle() {}
         assert!(res
             .code
             .contains("super::encode_segment(&board_id.to_string(), &mut out);"));
+        assert!(res.code.contains("out.push('/');"));
+        assert!(!res.code.contains("out.push_str(\"/\");"));
         assert!(res
             .code
             .contains("super::encode_segment(&type_param.to_string(), &mut out);"));
