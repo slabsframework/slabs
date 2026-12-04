@@ -40,7 +40,64 @@ let page = html::Page::new("Store", body)
 
 `html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` with the default dark theme.
 
-When several features share an application-wide shell (such as a navigation bar or footer), place that helper in `slabs/_layout.rs` instead of creating a `views/` directory. `slabs-build` declares top-level `_`-prefixed files in `slabs/` as `pub mod _layout;` inside `discovered_slabs` without registering any route, so any slab can call `crate::discovered_slabs::_layout::shell(...)`.
+### Multiple explicit layouts with `slabs/_layout.rs`
+
+When several features share an application-wide shell (such as a navigation bar, flash banner slot, or footer), place those layout functions in `slabs/_layout.rs` instead of creating a `views/` directory. `slabs-build` declares every top-level `_`-prefixed file in `slabs/` as a module inside `discovered_slabs` without registering any route, so you can define multiple layouts as plain Rust functions in `slabs/_layout.rs` (or split them across files such as `slabs/_layout.rs` and `slabs/_auth_layout.rs`):
+
+```rust
+// slabs/_layout.rs
+use slabs::prelude::*;
+
+pub fn app(ctx: &AppCtx, title: &str, flash: Option<&Flash>, body: Markup) -> Markup {
+    html::Page::new(
+        title,
+        maud! {
+            header class="border-b px-6 py-3 flex items-center justify-between" {
+                a href="/" class="font-semibold" { "Store" }
+                nav class="flex gap-4 text-sm" {
+                    a href="/products" { "Products" }
+                    a href="/settings" { "Settings" }
+                }
+            }
+            main class="mx-auto max-w-4xl px-6 py-8 space-y-6" {
+                (html::flash_banner(flash))
+                (body)
+            }
+        },
+    )
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render()
+}
+
+pub fn auth(ctx: &AppCtx, title: &str, body: Markup) -> Markup {
+    html::Page::new(
+        title,
+        maud! {
+            main class="mx-auto max-w-md px-6 py-16 space-y-6" {
+                (body)
+            }
+        },
+    )
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render()
+}
+```
+
+Any slab then chooses its layout explicitly on the return line:
+
+```rust
+Ok(crate::discovered_slabs::_layout::app(&ctx, "Products", flash.as_ref(), body))
+// Or for a sign-in page:
+Ok(crate::discovered_slabs::_layout::auth(&ctx, "Sign in", body))
+```
+
+Slabs intentionally avoids an implicit default layout that wraps HTML responses automatically:
+
+- HTMX fragment slabs return raw `Markup` directly without opting out of a page wrapper.
+- Request-scoped layout inputs (the active user, flash message, page title, or description) are checked by `rustc` as normal function arguments instead of being hidden in middleware or request extensions.
+- Any engineer or coding agent reading one slab sees the exact layout function that wraps the response.
 
 ## Safe JSON embedding and guarded redirects
 
