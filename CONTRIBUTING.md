@@ -4,14 +4,14 @@ This guide explains when to update the documentation, how pages are organized, h
 
 ## When to contribute
 
-Documentation pull requests are welcome whenever they improve accuracy or clarity:
+Agent-written contributions are welcome and encouraged. Pull requests are welcome whenever they improve accuracy or clarity:
 
 - **Fix mistakes:** Correct inaccurate API signatures, wrong CLI flags, outdated environment variables, broken links, or mismatched SQL and HTML snippets.
 - **Add missing documentation:** Document existing framework capabilities, configuration options, error codes, or operational workflows that are not yet covered.
 - **Write better examples:** Replace incomplete snippets with clear, runnable examples and co-located tests, especially in `docs/tutorials/`.
 - **Update for a new release:** Update affected guides, version metadata, and release tags when a new [`sogamoso/slabs`](https://github.com/sogamoso/slabs) version warrants documentation changes.
 
-Ground every change in the real framework source code. Verify every crate name, function signature, CLI flag, SQLite table, and environment variable against `sogamoso/slabs`, and do not document unimplemented APIs.
+Ground every change in the real framework source code and keep all examples aligned with the [architectural principles](docs/architecture/principles.md). Verify every crate name, function signature, CLI flag, SQLite table, and environment variable against `sogamoso/slabs`, and do not document unimplemented APIs.
 
 ## Local setup and builds
 
