@@ -51,7 +51,7 @@ Pages in `docs/` are organized into eight sections:
 - `/llms.txt` lists every documentation page with its raw Markdown URL.
 - `/llms-full.txt` concatenates the full documentation into one file.
 - `/raw/<section>/<slug>.md` contains the raw Markdown source for every page.
-- `/versions.json` and `/<version>/` serve archived snapshots (`v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.0`), `/main/` reflects the `main` branch, and `/` serves the latest release.
+- `/versions.json` and `/<version>/` serve archived snapshots of all versions (`v1.x.x`, `v0.x.x`, ...), `/main/` reflects the `main` branch, and `/` serves the latest release.
 
 ## Deployment and contributing
 
