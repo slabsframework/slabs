@@ -290,7 +290,7 @@ v.finish()?;
 
 ## Paginate lists with keyset cursors
 
-Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `Query(page): Query<Pagination>`, fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the `Vec` to `CursorPage::from_rows`:
+Avoid `OFFSET` scans and extra `COUNT(*)` queries by pairing `Pagination` with `CursorPage::from_rows`. Extract `SlabQuery(page): SlabQuery<Pagination>`, fetch `page.fetch_limit(default, max)` rows (`clamped_limit + 1`), and pass the `Vec` to `CursorPage::from_rows`:
 
 ```rust
 use axum::{extract::State, Json};

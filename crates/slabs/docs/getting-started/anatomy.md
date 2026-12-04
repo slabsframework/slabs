@@ -133,19 +133,21 @@ pub fn slab() -> SlabDef {
 }
 
 async fn handle(State(ctx): State<AppCtx>) -> Markup {
-    html::document(
+    html::Page::new(
         "my_app",
-        &ctx.assets.stylesheet_urls(),
-        &ctx.assets.behavior_urls(),
         maud! {
-            main class="mx-auto max-w-2xl px-6 py-16 space-y-4" {
-                h1 class="text-3xl font-bold tracking-tight" { "my_app" }
+            main class="mx-auto w-full max-w-2xl px-4 sm:px-6 py-10 sm:py-16 space-y-4" {
+                h1 class="text-2xl sm:text-3xl font-bold tracking-tight" { "my_app" }
                 p class="text-muted-foreground" {
                     "Built with Slabs Transaction Scripts, raw SQL, Tailwind v4, Basecoat, HTMX, and Alpine."
                 }
             }
         },
     )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render()
 }
 
 #[cfg(test)]

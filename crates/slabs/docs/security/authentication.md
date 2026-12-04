@@ -283,17 +283,18 @@ async fn handle(
     let _session = ctx.auth.require_session(&jar).await?;
     let (jar, flash) = htmx::take_flash(&ctx.auth, jar);
 
-    let page = html::document(
+    let page = html::Page::new(
         "Settings",
-        &ctx.assets.stylesheet_urls(),
-        &[],
         maud! {
-            main class="mx-auto max-w-2xl p-6 space-y-4" {
+            main class="mx-auto w-full max-w-2xl px-4 sm:px-6 py-6 space-y-4" {
                 (html::flash_banner(flash.as_ref()))
                 h1 { "Settings" }
             }
         },
-    );
+    )
+    .theme(ctx.config.default_theme)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .render();
 
     Ok((jar, page))
 }
