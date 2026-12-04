@@ -80,7 +80,10 @@ async fn handle(
     let session = ctx.auth.require_session(&jar).await?;
     let name = input.name.trim().to_string();
     if name.is_empty() || name.len() > 100 {
-        return Err(SlabError::validation("name", "Wishlist name must be 1 to 100 characters"));
+        return Err(SlabError::validation(
+            "name",
+            "Wishlist name must be 1 to 100 characters",
+        ));
     }
 
     let wishlist_id = id::new("wls");
@@ -113,19 +116,47 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct CreatedWishlist {
+        id: String,
+        share_token: String,
+    }
+
     #[tokio::test]
-    async fn requires_authentication_to_create_wishlist() {
+    async fn creates_user_owned_wishlist_and_rejects_anonymous() {
         let app = crate::test_app().await;
+
         app.post_form_with_cookie("/wishlists", "", "name=Birthday")
             .await
             .assert_unauthorized();
+
+        let sign_up = app
+            .post_form_with_cookie(
+                "/sign-up",
+                "",
+                "email=alice%40example.com&display_name=Alice&password=correct-horse-battery",
+            )
+            .await;
+        sign_up.assert_created();
+        let cookie = sign_up.session_cookie().expect("session cookie");
+
+        let created = app
+            .post_form_with_cookie("/wishlists", &cookie, "name=Birthday&is_public=true")
+            .await;
+        created.assert_created();
+
+        let body: CreatedWishlist = created.json();
+        assert!(body.id.starts_with("wls_"));
+        assert!(body.share_token.starts_with("shr_"));
     }
 }
 ```
 
 ## 3. Toggle items with ownership scoping and HTMX
 
-Create `slabs/wishlists/toggle_item.rs`. Before inserting or deleting a row in `wishlist_items`, verify inside the transaction that `wishlists.user_id = session.user_id` so one user cannot mutate another user's wishlist:
+Create `slabs/wishlists/toggle_item.rs`. Inside the transaction, verify both that `wishlists.user_id = session.user_id` (so one user cannot mutate another user's wishlist) and that the product exists before inserting into `wishlist_items`:
 
 ```rust
 use axum::{
@@ -150,29 +181,36 @@ async fn handle(
     let session = ctx.auth.require_session(&jar).await?;
     let mut tx = ctx.db.begin().await?;
 
-    let owned: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM wishlists WHERE id = ? AND user_id = ?",
-    )
-    .bind(&wishlist_id)
-    .bind(&session.user_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let owned: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM wishlists WHERE id = ? AND user_id = ?")
+            .bind(&wishlist_id)
+            .bind(&session.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
     if owned.is_none() {
         return Err(SlabError::not_found("wishlist not found"));
     }
 
-    let deleted = sqlx::query(
-        "DELETE FROM wishlist_items WHERE wishlist_id = ? AND product_id = ?",
-    )
-    .bind(&wishlist_id)
-    .bind(&product_id)
-    .execute(&mut *tx)
-    .await?;
+    let deleted =
+        sqlx::query("DELETE FROM wishlist_items WHERE wishlist_id = ? AND product_id = ?")
+            .bind(&wishlist_id)
+            .bind(&product_id)
+            .execute(&mut *tx)
+            .await?;
 
     let saved = if deleted.rows_affected() > 0 {
         false
     } else {
+        let product_exists: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM products WHERE id = ?")
+                .bind(&product_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if product_exists.is_none() {
+            return Err(SlabError::not_found("product not found"));
+        }
+
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO wishlist_items (wishlist_id, product_id, added_at)
@@ -188,7 +226,11 @@ async fn handle(
 
     tx.commit().await?;
 
-    let label = if saved { "Saved in wishlist" } else { "Save to wishlist" };
+    let label = if saved {
+        "Saved in wishlist"
+    } else {
+        "Save to wishlist"
+    };
     Ok((
         StatusCode::OK,
         maud! {
@@ -204,12 +246,69 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct CreatedWishlist {
+        id: String,
+    }
+
     #[tokio::test]
-    async fn rejects_unauthenticated_toggle() {
+    async fn toggles_owned_items_and_blocks_other_users() {
         let app = crate::test_app().await;
+
         app.post_empty_with_cookie("/wishlists/wls_1/items/prd_1", "")
             .await
             .assert_unauthorized();
+
+        let alice_res = app
+            .post_form_with_cookie(
+                "/sign-up",
+                "",
+                "email=alice%40example.com&display_name=Alice&password=correct-horse-battery",
+            )
+            .await;
+        alice_res.assert_created();
+        let alice = alice_res.session_cookie().expect("alice cookie");
+
+        let bob_res = app
+            .post_form_with_cookie(
+                "/sign-up",
+                "",
+                "email=bob%40example.com&display_name=Bob&password=another-strong-password",
+            )
+            .await;
+        bob_res.assert_created();
+        let bob = bob_res.session_cookie().expect("bob cookie");
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_kettle', 'Kettle', '', 4200, 5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        let wl_res = app
+            .post_form_with_cookie("/wishlists", &alice, "name=Camp+Gear")
+            .await;
+        wl_res.assert_created();
+        let wl: CreatedWishlist = wl_res.json();
+
+        let path = format!("/wishlists/{}/items/prd_kettle", wl.id);
+        app.post_empty_with_cookie(&path, &bob)
+            .await
+            .assert_not_found();
+
+        app.post_empty_with_cookie(&path, &alice)
+            .await
+            .assert_ok()
+            .assert_contains("Saved in wishlist");
+
+        app.post_empty_with_cookie(&path, &alice)
+            .await
+            .assert_ok()
+            .assert_contains("Save to wishlist");
     }
 }
 ```
@@ -289,12 +388,67 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct CreatedWishlist {
+        id: String,
+        share_token: String,
+    }
+
     #[tokio::test]
-    async fn returns_not_found_for_unknown_share_token() {
+    async fn serves_public_wishlist_and_hides_private_or_unknown_tokens() {
         let app = crate::test_app().await;
         app.get("/shared/wishlists/shr_unknown")
             .await
             .assert_not_found();
+
+        let sign_up = app
+            .post_form_with_cookie(
+                "/sign-up",
+                "",
+                "email=nora%40example.com&display_name=Nora&password=correct-horse-battery",
+            )
+            .await;
+        sign_up.assert_created();
+        let cookie = sign_up.session_cookie().expect("session cookie");
+
+        sqlx::query(
+            "INSERT INTO products (id, name, description, price_cents, inventory_count, created_at, updated_at)
+             VALUES ('prd_pan', 'Cast Iron Pan', '', 6500, 4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(app.ctx.db.pool())
+        .await
+        .expect("seed product");
+
+        let private_res = app
+            .post_form_with_cookie("/wishlists", &cookie, "name=Private+List")
+            .await;
+        private_res.assert_created();
+        let private_wl: CreatedWishlist = private_res.json();
+
+        app.get(&format!("/shared/wishlists/{}", private_wl.share_token))
+            .await
+            .assert_not_found();
+
+        let public_res = app
+            .post_form_with_cookie("/wishlists", &cookie, "name=Kitchen+Gifts&is_public=true")
+            .await;
+        public_res.assert_created();
+        let public_wl: CreatedWishlist = public_res.json();
+
+        app.post_empty_with_cookie(
+            &format!("/wishlists/{}/items/prd_pan", public_wl.id),
+            &cookie,
+        )
+        .await
+        .assert_ok();
+
+        app.get(&format!("/shared/wishlists/{}", public_wl.share_token))
+            .await
+            .assert_ok()
+            .assert_contains("Kitchen Gifts")
+            .assert_contains("Cast Iron Pan");
     }
 }
 ```
