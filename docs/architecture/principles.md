@@ -32,7 +32,7 @@ A three-line `build.rs` calls `slabs_build::discover()`. At build time, `slabs-b
 
 - Creating a new endpoint, background job, recurring schedule, or migration touches zero existing files. Export `pub fn schedule() -> ScheduleDef` directly inside `jobs/<name>.rs` for automatic discovery via `collect_schedules()`, and create migrations with `slabs new migration <name>` (`migrations/<YYYYMMDDHHMMSS>_<slug>.sql` with UTC timestamps and +1s collision bumping) so parallel agents never collide on sequential numbers.
 - Deleting an endpoint removes one file cleanly, with no dead route entries or orphaned helpers left behind.
-- Helper modules inside `slabs/` or `jobs/` start with `_` (such as `_layout.rs` or `_helpers.rs`), and `slabs-build` skips them automatically.
+- Helper modules starting with `_` (such as `slabs/_layout.rs` or `slabs/<feature>/_helpers.rs`) are declared as modules inside `discovered_slabs` without registering any route in `collect_slabs()`.
 - Multiple slabs can register different HTTP verbs on the same path, and `slabs-http` merges them into one Axum 0.8 `MethodRouter`.
 - Compiled `assets/styles/app.css` is gitignored by default so parallel UI edits never conflict on generated CSS.
 
