@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.9.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.10.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
 
 ## Rustdoc API reference
 
@@ -28,7 +28,7 @@ cargo doc --open
 | `slabs-cache` | [docs.rs](https://docs.rs/slabs-cache/latest/slabs_cache/) | SQLite TTL key-value cache (`Cache`) supporting string and JSON entries (`set`, `get`, `set_json`, `get_json`, `delete`, `purge_expired`). |
 | `slabs-realtime` | [docs.rs](https://docs.rs/slabs-realtime/latest/slabs_realtime/) | In-process `tokio::sync::broadcast` topic hub (`Realtime`) with `sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, online presence (`track_presence`, `list_presence`, `PresenceGuard`, `PresenceEntry`), and `validate_ws_origin`. |
 | `slabs-webhooks` | [docs.rs](https://docs.rs/slabs-webhooks/latest/slabs_webhooks/) | Outbound HMAC-SHA256 signed webhooks (`Webhooks`) with `register`, `dispatch_in_tx`, `deliver_http` (with SSRF-safe DNS resolver blocking non-global IPv4/IPv6 addresses at connect time), and inbound verification (`verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`, `purge_expired_idempotency_keys`). |
-| `slabs-test` | [docs.rs](https://docs.rs/slabs-test/latest/slabs_test/) | Isolated parallel test runner (`TestApp::boot`) with in-memory SQLite, temporary storage directory, `acting_as` / `acting_as_bearer`, chainable `TestResponse::assert_*` helpers, `drain_jobs`, `run_job_now`, and `sent_emails`. |
+| `slabs-test` | [docs.rs](https://docs.rs/slabs-test/latest/slabs_test/) | Isolated parallel test runner (`TestApp::boot`) with in-memory SQLite, temporary storage directory, `post_form` / `post_form_with_cookie`, `acting_as` / `acting_as_bearer`, chainable `TestResponse::assert_*` helpers, `drain_jobs`, `run_job_now`, and `sent_emails`. |
 | `slabs-cli` | [crates.io](https://crates.io/crates/slabs-cli) | Command-line tool (`slabs`) for app/slab/bug-report/job/timestamped-migration creation, `slabs docs`, `slabs doctor`, `slabs deploy init --target <kamal\|fly\|vps>`, `slabs incidents`, `slabs check` (with `missing-auth-guard`, `possible-idor`, automatic offline `[sql]` schema and `?`/`.bind(...)` count checks, `--explain`, and `--strict-explain`), `slabs manifest --diff --fail-on-auth-downgrade`, `slabs dev --ephemeral`, `slabs fmt`, Tailwind builds, SQLite database tasks, and route listing. |
 
 ## `AppCtx` fields
@@ -92,7 +92,7 @@ Enable image decoding and thumbnail resizing by turning on the `images` feature 
 
 ```toml
 [dependencies]
-slabs = { package = "slabs-framework", version = "0.9", features = ["images"] }
+slabs = { package = "slabs-framework", version = "0.10", features = ["images"] }
 ```
 
 With `images` enabled, `ctx.storage.put_resized_image(filename, data, max_width, max_height)` decodes uploaded bytes on a blocking worker thread, scales the image to fit within `max_width` by `max_height` while keeping aspect ratio, re-encodes as PNG, normalizes the filename extension to `.png`, and saves it through `Storage::put`.
