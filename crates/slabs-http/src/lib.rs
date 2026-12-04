@@ -70,7 +70,7 @@ use sha2::{Digest, Sha256};
 use slabs_assets::Assets;
 use slabs_auth::Auth;
 use slabs_cache::Cache;
-use slabs_core::{AppConfig, AppManifest, JobMeta, RouteMeta, SlabError, SlabResult};
+use slabs_core::{AppConfig, AppManifest, Clock, JobMeta, RouteMeta, SlabError, SlabResult};
 use slabs_db::{AuditLog, Db, IncidentInput, IncidentOutcome, IncidentRecord, Incidents};
 use slabs_jobs::{JobRecord, Jobs};
 use slabs_mail::{MailTransport, Mailer};
@@ -496,6 +496,8 @@ fn derive_slab_source_file(slab: &SlabDef) -> String {
 pub struct AppCtx {
     /// Runtime application configuration loaded from environment variables or defaults.
     pub config: AppConfig,
+    /// Injectable UTC clock shared across auth, cache, jobs, and slab handlers.
+    pub clock: Clock,
     /// Shared database connection pool.
     pub db: Db,
     /// Authentication, session, magic-link, and access-token helper.
@@ -534,10 +536,12 @@ fn resolve_mail_from(env_val: Option<&str>, app_name: &str) -> String {
 impl AppCtx {
     /// Initialize database connections and all framework subsystems from `config`.
     pub async fn connect(config: AppConfig) -> SlabResult<Self> {
+        let clock = Clock::system();
         let db = Db::connect(&config.database_url).await?;
         let auth = Auth::new(db.clone(), config.secret_key.clone(), config.cookie_secure)
-            .with_previous_secret_keys(config.previous_secret_keys.clone());
-        let jobs = Jobs::new(db.clone());
+            .with_previous_secret_keys(config.previous_secret_keys.clone())
+            .with_clock(clock.clone());
+        let jobs = Jobs::new(db.clone()).with_clock(clock.clone());
         let mail_from = resolve_mail_from(
             std::env::var("SLABS_MAIL_FROM").ok().as_deref(),
             &config.app_name,
@@ -551,7 +555,7 @@ impl AppCtx {
         };
         let storage = Storage::with_backend(db.clone(), storage_backend)
             .with_max_blob_bytes(config.max_blob_bytes);
-        let cache = Cache::new(db.clone());
+        let cache = Cache::new(db.clone()).with_clock(clock.clone());
         let realtime = Realtime::new();
         let webhooks = Webhooks::new(db.clone(), jobs.clone());
         let assets = Assets::from_dir(&config.assets_dir);
@@ -561,6 +565,7 @@ impl AppCtx {
 
         Ok(Self {
             config,
+            clock,
             db,
             auth,
             jobs,

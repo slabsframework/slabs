@@ -50,7 +50,7 @@
 
 use chrono::{Duration, SecondsFormat, Utc};
 use serde::{de::DeserializeOwned, Serialize};
-use slabs_core::{SlabError, SlabResult};
+use slabs_core::{Clock, SlabError, SlabResult};
 use slabs_db::Db;
 
 fn format_utc_timestamp(dt: chrono::DateTime<Utc>) -> String {
@@ -77,13 +77,24 @@ fn compute_expiry(now: chrono::DateTime<Utc>, ttl_seconds: i64) -> SlabResult<St
 #[derive(Debug, Clone)]
 pub struct Cache {
     db: Db,
+    clock: Clock,
 }
 
 impl Cache {
     /// Creates a [`Cache`] backed by the given [`Db`] handle.
     #[must_use]
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self {
+            db,
+            clock: Clock::system(),
+        }
+    }
+
+    /// Attach an injectable [`Clock`] for deterministic TTL expiration in tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Upserts `value` under `key` in `slabs_cache` with a UTC expiration of `now + ttl_seconds`.
@@ -91,7 +102,7 @@ impl Cache {
     /// Overwrites any existing value and TTL for `key`. Returns [`SlabError::BadRequest`] if
     /// `ttl_seconds <= 0` or if computing the expiration timestamp overflows.
     pub async fn set(&self, key: &str, value: &str, ttl_seconds: i64) -> SlabResult<()> {
-        let now = Utc::now();
+        let now = self.clock.now();
         let expires_at = compute_expiry(now, ttl_seconds)?;
         let updated_at = format_utc_timestamp(now);
 
@@ -117,7 +128,7 @@ impl Cache {
     ///
     /// Returns `Ok(None)` if `key` is absent or expired. Does not delete expired rows.
     pub async fn get(&self, key: &str) -> SlabResult<Option<String>> {
-        let now_str = format_utc_timestamp(Utc::now());
+        let now_str = format_utc_timestamp(self.clock.now());
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT value_text FROM slabs_cache WHERE cache_key = ? AND expires_at > ?",
         )
@@ -166,7 +177,7 @@ impl Cache {
 
     /// Deletes all `slabs_cache` rows where `expires_at <= Utc::now()` and returns the deleted row count.
     pub async fn purge_expired(&self) -> SlabResult<u64> {
-        let now_str = format_utc_timestamp(Utc::now());
+        let now_str = format_utc_timestamp(self.clock.now());
         let res = sqlx::query("DELETE FROM slabs_cache WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db.pool())

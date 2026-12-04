@@ -70,7 +70,7 @@ use sqlx::{
     Sqlite, SqlitePool, Transaction,
 };
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -909,17 +909,56 @@ impl Incidents {
     }
 }
 
+/// Target WAL size (~1,000 4 KiB pages) at which the background checkpointer runs `PASSIVE`.
+pub const WAL_PASSIVE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Ceiling WAL size (~10,000 4 KiB pages) at which the background checkpointer runs `RESTART`
+/// to prevent unbounded WAL growth under sustained writes.
+pub const WAL_RESTART_BYTES: u64 = 40 * 1024 * 1024;
+
+/// Result returned by `PRAGMA wal_checkpoint(PASSIVE | RESTART | TRUNCATE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointStats {
+    /// Non-zero if the checkpoint was blocked by a busy reader/writer.
+    pub busy: i64,
+    /// Total number of frames currently in the WAL file.
+    pub log_frames: i64,
+    /// Number of WAL frames copied back into the main database file.
+    pub checkpointed_frames: i64,
+}
+
+fn sqlite_wal_path(database_url: &str) -> Option<PathBuf> {
+    let trimmed = database_url.trim();
+    if trimmed == "sqlite::memory:" || trimmed.contains("mode=memory") {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    let path_part = without_scheme.split('?').next().unwrap_or(without_scheme);
+    if path_part.is_empty() || path_part == ":memory:" {
+        return None;
+    }
+    let mut wal = path_part.to_string();
+    wal.push_str("-wal");
+    Some(PathBuf::from(wal))
+}
+
 /// `SQLite` database adapter tuned for concurrent WAL workloads.
 ///
-/// Holds two pools on file-backed databases:
-/// - A single-connection writer pool (`max_connections(1)`) used by [`SqliteAdapter::writer`], [`SqliteAdapter::pool`], and [`SqliteAdapter::begin`] (`BEGIN IMMEDIATE`).
+/// Holds three pools on file-backed databases:
+/// - A single-connection writer pool (`max_connections(1)`) used by [`SqliteAdapter::writer`], [`SqliteAdapter::pool`], and [`SqliteAdapter::begin`] (`BEGIN IMMEDIATE`), with `wal_autocheckpoint = 0` so HTTP write requests never stall on synchronous checkpoints.
 /// - A 16-connection read-only pool used by [`SqliteAdapter::reader`] for parallel `SELECT` queries.
+/// - A dedicated 1-connection checkpointer pool used by [`SqliteAdapter::spawn_wal_checkpointer_with_shutdown`] to run non-blocking `PASSIVE` checkpoints (and a `RESTART` safety ceiling at [`WAL_RESTART_BYTES`]).
 ///
 /// In-memory databases (`sqlite::memory:` or `mode=memory`) share the single writer pool for both reads and writes.
 #[derive(Debug, Clone)]
 pub struct SqliteAdapter {
     read_pool: SqlitePool,
     write_pool: SqlitePool,
+    checkpoint_pool: Option<SqlitePool>,
+    wal_path: Option<PathBuf>,
 }
 
 impl SqliteAdapter {
@@ -927,8 +966,9 @@ impl SqliteAdapter {
     ///
     /// Creates the database file when missing and enables `foreign_keys = ON`, `synchronous = NORMAL`,
     /// `cache_size = -64000`, `temp_store = MEMORY`, `trusted_schema = OFF`, and `secure_delete = ON`.
-    /// File-backed databases also enable `journal_mode = WAL`, `mmap_size = 268435456`, and a separate
-    /// 16-connection read-only pool. Returns [`SlabError::Internal`] if `database_url` cannot be parsed.
+    /// File-backed databases also enable `journal_mode = WAL`, `wal_autocheckpoint = 0`,
+    /// `mmap_size = 268435456`, a separate 16-connection read-only pool, and a dedicated 1-connection
+    /// WAL checkpointer pool. Returns [`SlabError::Internal`] if `database_url` cannot be parsed.
     pub async fn connect(database_url: &str) -> SlabResult<Self> {
         let is_memory = database_url == "sqlite::memory:" || database_url.contains("mode=memory");
 
@@ -946,6 +986,7 @@ impl SqliteAdapter {
         if !is_memory {
             write_opts = write_opts
                 .journal_mode(SqliteJournalMode::Wal)
+                .pragma("wal_autocheckpoint", "0")
                 .pragma("mmap_size", "268435456");
         }
 
@@ -956,9 +997,9 @@ impl SqliteAdapter {
             .connect_with(write_opts)
             .await?;
 
-        let read_pool = if is_memory {
+        let (read_pool, checkpoint_pool, wal_path) = if is_memory {
             // In-memory SQLite databases are per-connection, so share the single pool in tests.
-            write_pool.clone()
+            (write_pool.clone(), None, None)
         } else {
             let read_opts = SqliteConnectOptions::from_str(database_url)
                 .map_err(|e| SlabError::internal(format!("invalid DATABASE_URL: {e}")))?
@@ -970,16 +1011,36 @@ impl SqliteAdapter {
                 .pragma("trusted_schema", "OFF")
                 .pragma("mmap_size", "268435456");
 
-            SqlitePoolOptions::new()
+            let read_pool = SqlitePoolOptions::new()
                 .max_connections(16)
                 .acquire_timeout(Duration::from_secs(5))
                 .connect_with(read_opts)
-                .await?
+                .await?;
+
+            let ckpt_opts = SqliteConnectOptions::from_str(database_url)
+                .map_err(|e| SlabError::internal(format!("invalid DATABASE_URL: {e}")))?
+                .foreign_keys(true)
+                .busy_timeout(Duration::from_secs(5))
+                .pragma("wal_autocheckpoint", "0");
+
+            let checkpoint_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(5))
+                .connect_with(ckpt_opts)
+                .await?;
+
+            (
+                read_pool,
+                Some(checkpoint_pool),
+                sqlite_wal_path(database_url),
+            )
         };
 
         Ok(Self {
             read_pool,
             write_pool,
+            checkpoint_pool,
+            wal_path,
         })
     }
 
@@ -1182,14 +1243,95 @@ impl SqliteAdapter {
         Ok(())
     }
 
+    /// Runs `PRAGMA wal_checkpoint(PASSIVE)` on the dedicated checkpointer connection (without
+    /// stalling active writers or readers).
+    pub async fn checkpoint_passive(&self) -> SlabResult<WalCheckpointStats> {
+        let pool = self.checkpoint_pool.as_ref().unwrap_or(&self.write_pool);
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+                .fetch_one(pool)
+                .await?;
+        Ok(WalCheckpointStats {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(RESTART)` on the dedicated checkpointer connection to bound WAL
+    /// growth once the file crosses [`WAL_RESTART_BYTES`].
+    pub async fn checkpoint_restart(&self) -> SlabResult<WalCheckpointStats> {
+        let pool = self.checkpoint_pool.as_ref().unwrap_or(&self.write_pool);
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            sqlx::query_as("PRAGMA wal_checkpoint(RESTART)")
+                .fetch_one(pool)
+                .await?;
+        Ok(WalCheckpointStats {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// Spawns a background WAL checkpointer task for file-backed `SQLite` databases that watches
+    /// the `-wal` file size and runs `PASSIVE` checkpoints at [`WAL_PASSIVE_BYTES`] (and `RESTART`
+    /// at [`WAL_RESTART_BYTES`]) off the HTTP write hot path.
+    ///
+    /// Returns `None` for in-memory databases. Exits cleanly when `shutdown` becomes `true`.
+    #[must_use]
+    pub fn spawn_wal_checkpointer_with_shutdown(
+        &self,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let wal_path = self.wal_path.clone()?;
+        let adapter = self.clone();
+        let mut shutdown_rx = shutdown.clone();
+
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        let wal_bytes = tokio::fs::metadata(&wal_path)
+                            .await
+                            .map_or(0, |m| m.len());
+                        if wal_bytes >= WAL_RESTART_BYTES {
+                            if let Err(err) = adapter.checkpoint_restart().await {
+                                tracing::warn!(error = %err, wal_bytes, "background WAL RESTART checkpoint failed");
+                            }
+                        } else if wal_bytes >= WAL_PASSIVE_BYTES {
+                            if let Err(err) = adapter.checkpoint_passive().await {
+                                tracing::warn!(error = %err, wal_bytes, "background WAL PASSIVE checkpoint failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer pool and cleanly closes
-    /// both the reader and writer connection pools.
+    /// the reader, checkpointer, and writer connection pools.
     pub async fn checkpoint_and_close(&self) {
         if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.write_pool)
             .await
         {
             tracing::warn!(error = %err, "SQLite WAL checkpoint failed during shutdown");
+        }
+        if let Some(ref ckpt_pool) = self.checkpoint_pool {
+            ckpt_pool.close().await;
         }
         self.read_pool.close().await;
         self.write_pool.close().await;
@@ -1405,8 +1547,30 @@ impl Db {
         self.sqlite().ping().await
     }
 
+    /// Runs `PRAGMA wal_checkpoint(PASSIVE)` on the dedicated checkpointer connection.
+    pub async fn checkpoint_passive(&self) -> SlabResult<WalCheckpointStats> {
+        self.sqlite().checkpoint_passive().await
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(RESTART)` on the dedicated checkpointer connection.
+    pub async fn checkpoint_restart(&self) -> SlabResult<WalCheckpointStats> {
+        self.sqlite().checkpoint_restart().await
+    }
+
+    /// Spawns the background WAL checkpointer task for file-backed `SQLite` databases.
+    ///
+    /// Returns `None` for in-memory databases. `SlabsApp::serve` starts and drains this task
+    /// automatically alongside background job workers and housekeeping.
+    #[must_use]
+    pub fn spawn_wal_checkpointer_with_shutdown(
+        &self,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.sqlite().spawn_wal_checkpointer_with_shutdown(shutdown)
+    }
+
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the writer pool and cleanly closes
-    /// both the reader and writer connection pools.
+    /// all connection pools.
     ///
     /// Logs a warning if the checkpoint fails rather than panicking so graceful
     /// shutdown always completes cleanly.
@@ -2489,5 +2653,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sys_jobs, 0);
+    }
+
+    #[tokio::test]
+    async fn background_wal_checkpointer_and_over_capacity_write_contention_succeed() {
+        let path = std::env::temp_dir().join(format!(
+            "slabs_wal_checkpointer_{}.db",
+            slabs_core::id::new("db")
+        ));
+        let url = format!("sqlite://{}", path.display());
+        let db = Db::connect(&url).await.unwrap();
+
+        let (autockpt,): (i64,) = sqlx::query_as("PRAGMA wal_autocheckpoint")
+            .fetch_one(db.writer())
+            .await
+            .unwrap();
+        assert_eq!(autockpt, 0);
+
+        sqlx::query("CREATE TABLE events (id TEXT PRIMARY KEY, seq INTEGER NOT NULL)")
+            .execute(db.writer())
+            .await
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let ckpt_handle = db
+            .spawn_wal_checkpointer_with_shutdown(&shutdown_rx)
+            .expect("file-backed db must spawn checkpointer");
+
+        // Exercise 32 concurrent writers (> writer pool capacity of 1) + 20 concurrent readers (> reader pool capacity of 16)
+        let mut handles = Vec::new();
+        for seq in 0..32_i64 {
+            let db_w = db.clone();
+            handles.push(tokio::spawn(async move {
+                let mut tx = db_w.begin().await.unwrap();
+                let id = slabs_core::id::new("evt");
+                sqlx::query("INSERT INTO events (id, seq) VALUES (?, ?)")
+                    .bind(&id)
+                    .bind(seq)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }));
+        }
+        for _ in 0..20 {
+            let db_r = db.clone();
+            handles.push(tokio::spawn(async move {
+                let (_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events")
+                    .fetch_one(db_r.reader())
+                    .await
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let (distinct_ids,): (i64,) = sqlx::query_as("SELECT COUNT(DISTINCT id) FROM events")
+            .fetch_one(db.reader())
+            .await
+            .unwrap();
+        assert_eq!(distinct_ids, 32);
+
+        let passive = db.checkpoint_passive().await.unwrap();
+        assert!(passive.log_frames >= 0);
+        let restart = db.checkpoint_restart().await.unwrap();
+        assert_eq!(restart.busy, 0);
+
+        let _ = shutdown_tx.send(true);
+        ckpt_handle.await.unwrap();
+        db.checkpoint_and_close().await;
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

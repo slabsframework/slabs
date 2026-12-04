@@ -57,7 +57,7 @@ use http::{header, HeaderMap};
 use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slabs_core::{id, SlabError, SlabResult};
+use slabs_core::{id, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
@@ -211,6 +211,7 @@ impl fmt::Debug for AccessTokenIssued {
 #[derive(Clone)]
 pub struct Auth {
     db: Option<Db>,
+    clock: Clock,
     secret_key: String,
     previous_secret_keys: Vec<String>,
     cookie_secure: bool,
@@ -243,6 +244,7 @@ impl Auth {
     pub fn new(db: Db, secret_key: impl Into<String>, cookie_secure: bool) -> Self {
         Self {
             db: Some(db),
+            clock: Clock::system(),
             secret_key: secret_key.into(),
             previous_secret_keys: Vec::new(),
             cookie_secure,
@@ -256,12 +258,20 @@ impl Auth {
     pub fn for_signing(secret_key: impl Into<String>, cookie_secure: bool) -> Self {
         Self {
             db: None,
+            clock: Clock::system(),
             secret_key: secret_key.into(),
             previous_secret_keys: Vec::new(),
             cookie_secure,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attach an injectable [`Clock`] for deterministic session, token, and magic-link expiry tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Attach previous secret keys accepted during signature verification for zero-downtime key rotation.
@@ -463,7 +473,9 @@ impl Auth {
     ) -> SlabResult<String> {
         let ttl_secs = i64::try_from(ttl.as_secs())
             .map_err(|_| SlabError::bad_request("token ttl exceeds supported range"))?;
-        let exp = Utc::now()
+        let exp = self
+            .clock
+            .now()
             .timestamp()
             .checked_add(ttl_secs)
             .ok_or_else(|| SlabError::bad_request("token expiration timestamp overflow"))?;
@@ -500,7 +512,7 @@ impl Auth {
         let envelope = sqlx::types::Json::<SignedTokenEnvelope<T>>::decode_from_bytes(&raw)
             .map_err(|_| invalid())?
             .0;
-        if envelope.p != purpose || envelope.exp <= Utc::now().timestamp() {
+        if envelope.p != purpose || envelope.exp <= self.clock.now().timestamp() {
             return Err(invalid());
         }
         Ok(envelope.d)
@@ -527,7 +539,7 @@ impl Auth {
         let session_id = id::new("ses");
         let raw_token = self.generate_token();
         let token_hash = self.hash_token(&raw_token);
-        let now = Utc::now();
+        let now = self.clock.now();
         let expires = now
             .checked_add_signed(Duration::days(ttl_days))
             .ok_or_else(|| SlabError::bad_request("session expiration timestamp overflow"))?;
@@ -639,7 +651,7 @@ impl Auth {
             return Ok(None);
         };
         let token_hash = self.hash_token(cookie.value());
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
 
         let session: Option<Session> = sqlx::query_as(
             "SELECT id, user_id, role, expires_at, created_at
@@ -717,7 +729,7 @@ impl Auth {
 
     /// Delete all expired session rows from `slabs_sessions` and return the number of rows removed.
     pub async fn cleanup_expired_sessions(&self) -> SlabResult<u64> {
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
         let res = sqlx::query("DELETE FROM slabs_sessions WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db()?.pool())
@@ -784,7 +796,7 @@ impl Auth {
         let code = self.generate_short_code(6);
         let email = email.trim().to_lowercase();
         let code_hash = self.hash_magic_link_code(&email, purpose, &code);
-        let now = Utc::now();
+        let now = self.clock.now();
         let expires = now
             .checked_add_signed(Duration::minutes(ttl_minutes))
             .ok_or_else(|| SlabError::bad_request("magic link expiration timestamp overflow"))?;
@@ -906,7 +918,7 @@ impl Auth {
         }
 
         let code_hash = self.hash_magic_link_code(&email_lower, purpose, &sanitized);
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
 
         let consumed: Option<(String, String, String)> = sqlx::query_as(
             "DELETE FROM slabs_magic_links
@@ -937,7 +949,7 @@ impl Auth {
 
     /// Delete all expired magic link rows and return the number of rows removed.
     pub async fn cleanup_expired_magic_links(&self) -> SlabResult<u64> {
-        let now_str = utc_timestamp(Utc::now());
+        let now_str = utc_timestamp(self.clock.now());
         let res = sqlx::query("DELETE FROM slabs_magic_links WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db()?.pool())
@@ -965,7 +977,7 @@ impl Auth {
             ));
         }
 
-        let now = Utc::now();
+        let now = self.clock.now();
         let expires_at = match ttl_days {
             Some(days) => {
                 if !(1..=3650).contains(&days) {
@@ -1054,7 +1066,7 @@ impl Auth {
                 .or_else(|| auth_hdr.strip_prefix("bearer "))
             {
                 let token_hash = self.hash_token(raw_token.trim());
-                let now = Utc::now();
+                let now = self.clock.now();
                 let now_str = utc_timestamp(now);
 
                 let db = self.db()?;

@@ -19,14 +19,16 @@ http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slabs-core.workspace = true
+slabs-db.workspace = true
 slabs-http.workspace = true
+slabs-jobs.workspace = true
 slabs-mail.workspace = true
 sqlx.workspace = true
+tokio.workspace = true
 tower.workspace = true
 
 [dev-dependencies]
 axum-extra.workspace = true
-tokio.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

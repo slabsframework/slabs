@@ -51,7 +51,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use slabs_core::{id, SlabError, SlabResult};
+use slabs_core::{id, Clock, SlabError, SlabResult};
 use slabs_db::{Db, IncidentInput, Incidents};
 use sqlx::{Sqlite, Transaction};
 use std::future::Future;
@@ -130,13 +130,24 @@ pub struct JobRecord {
 #[derive(Debug, Clone)]
 pub struct Jobs {
     db: Db,
+    clock: Clock,
 }
 
 impl Jobs {
     /// Create a job queue handle backed by `db`.
     #[must_use]
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self {
+            db,
+            clock: Clock::system(),
+        }
+    }
+
+    /// Attach an injectable [`Clock`] for deterministic scheduling and backoff tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Return aggregate job counts across lifecycle states using the read pool.
@@ -199,7 +210,7 @@ impl Jobs {
         let delay_seconds = delay_seconds.clamp(0, 2_592_000);
 
         let job_id = id::new("job");
-        let now = Utc::now();
+        let now = self.clock.now();
         let run_at = now
             .checked_add_signed(Duration::seconds(delay_seconds))
             .ok_or_else(|| SlabError::internal("job run_at timestamp overflow"))?;
@@ -241,7 +252,7 @@ impl Jobs {
     /// `attempts` by 1, and records a 300-second lease in `locked_until`. Returns `None` when
     /// no job is ready.
     pub async fn claim_next(&self) -> SlabResult<Option<JobRecord>> {
-        let now = Utc::now();
+        let now = self.clock.now();
         let now_str = format_utc(now);
         let locked_until = now
             .checked_add_signed(Duration::seconds(JOB_LEASE_SECONDS))
@@ -278,7 +289,7 @@ impl Jobs {
     /// and marks rows with `attempts >= max_attempts` as `dead`. Returns the total number
     /// of reclaimed jobs.
     pub async fn reclaim_stale_jobs(&self) -> SlabResult<u64> {
-        let now_str = format_utc(Utc::now());
+        let now_str = format_utc(self.clock.now());
         let mut tx = self.db.begin().await?;
 
         let dead_res = sqlx::query(
@@ -321,7 +332,7 @@ impl Jobs {
 
     /// Mark `job_id` as `done` in `slabs_jobs` and clear its lease.
     pub async fn mark_done(&self, job_id: &str) -> SlabResult<()> {
-        let now_str = format_utc(Utc::now());
+        let now_str = format_utc(self.clock.now());
         sqlx::query(
             "UPDATE slabs_jobs
              SET status = 'done', locked_until = NULL, updated_at = ?
@@ -336,7 +347,7 @@ impl Jobs {
 
     /// Permanently mark `job_id` as `dead`, truncating `error` to 4096 bytes and clearing its lease.
     pub async fn mark_dead(&self, job_id: &str, error: &str) -> SlabResult<()> {
-        let now_str = format_utc(Utc::now());
+        let now_str = format_utc(self.clock.now());
         let truncated = truncate_error(error);
         sqlx::query(
             "UPDATE slabs_jobs
@@ -358,7 +369,7 @@ impl Jobs {
     /// schedules `run_at` with exponential backoff (`2^attempts` seconds, base capped at
     /// 1024 seconds) plus 0..=30% jitter.
     pub async fn mark_failed(&self, job: &JobRecord, err_msg: &str) -> SlabResult<()> {
-        let now = Utc::now();
+        let now = self.clock.now();
         let now_str = format_utc(now);
         let truncated = truncate_error(err_msg);
 
@@ -408,7 +419,7 @@ impl Jobs {
         }
         let days = i64::try_from(older_than_days).unwrap_or(i64::MAX);
         let cutoff = Duration::try_days(days)
-            .and_then(|delta| Utc::now().checked_sub_signed(delta))
+            .and_then(|delta| self.clock.now().checked_sub_signed(delta))
             .ok_or_else(|| SlabError::internal("job retention cutoff timestamp overflow"))?;
         let cutoff_str = format_utc(cutoff);
         let res = sqlx::query(
@@ -430,7 +441,7 @@ impl Jobs {
             "SELECT id, job_name, queue, payload_json, status, attempts, max_attempts,
                     run_at, locked_until, last_error, created_at, updated_at
              FROM slabs_jobs
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, id DESC
              LIMIT ?",
         )
         .bind(limit)

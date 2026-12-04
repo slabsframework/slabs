@@ -89,12 +89,113 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
+
+/// Injectable UTC clock for production wall-clock reads and deterministic time-travel tests.
+///
+/// Production code reads real system time via [`Clock::system`] (the default on `AppCtx`).
+/// In co-located tests, call `app.advance_time(Duration)` (or [`Clock::advance`] / [`Clock::fixed`])
+/// to test session expiration, magic links, cache TTLs, and delayed background jobs without sleeps.
+#[derive(Debug, Clone)]
+pub struct Clock {
+    state: Arc<RwLock<ClockState>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClockState {
+    System { offset_ms: i64 },
+    Fixed(DateTime<Utc>),
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+impl Clock {
+    /// Create a clock backed by live UTC system time with zero offset.
+    #[must_use]
+    pub fn system() -> Self {
+        Self {
+            state: Arc::new(RwLock::new(ClockState::System { offset_ms: 0 })),
+        }
+    }
+
+    /// Create a frozen clock pinned at `at` until [`Clock::advance`] or [`Clock::set`] is called.
+    #[must_use]
+    pub fn fixed(at: DateTime<Utc>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(ClockState::Fixed(at))),
+        }
+    }
+
+    /// Return the current UTC timestamp according to this clock.
+    #[must_use]
+    pub fn now(&self) -> DateTime<Utc> {
+        let state = *self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state {
+            ClockState::System { offset_ms } => {
+                Utc::now() + ChronoDuration::milliseconds(offset_ms)
+            }
+            ClockState::Fixed(at) => at,
+        }
+    }
+
+    /// Return [`Clock::now`] formatted as a fixed-width UTC RFC 3339 microsecond string
+    /// (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) suitable for lexicographic `SQLite` ordering.
+    #[must_use]
+    pub fn now_rfc3339(&self) -> String {
+        self.now().to_rfc3339_opts(SecondsFormat::Micros, true)
+    }
+
+    /// Advance this clock forward by `delta` (visible to all clones sharing this handle).
+    pub fn advance(&self, delta: std::time::Duration) {
+        let delta_ms = i64::try_from(delta.as_millis()).unwrap_or(i64::MAX);
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            ClockState::System { ref mut offset_ms } => {
+                *offset_ms = offset_ms.saturating_add(delta_ms);
+            }
+            ClockState::Fixed(ref mut at) => {
+                if let Some(next) = at.checked_add_signed(ChronoDuration::milliseconds(delta_ms)) {
+                    *at = next;
+                }
+            }
+        }
+    }
+
+    /// Pin this clock to an explicit fixed UTC timestamp `at`.
+    pub fn set(&self, at: DateTime<Utc>) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = ClockState::Fixed(at);
+    }
+
+    /// Reset this clock back to live system UTC time with zero offset.
+    pub fn reset(&self) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = ClockState::System { offset_ms: 0 };
+    }
+}
 
 /// Prefix-tagged, time-sortable ULID generator (for example `msg_01j...` or `usr_01j...`).
 ///
@@ -1791,5 +1892,28 @@ mod tests {
             Some("registry.fly.io/app:sha")
         );
         assert_eq!(resolve_git_sha(None, None, None, None), None);
+    }
+
+    #[test]
+    fn clock_system_advance_fixed_and_reset_work() {
+        let clock = Clock::system();
+        let cloned = clock.clone();
+        let t0 = clock.now();
+        clock.advance(std::time::Duration::from_secs(120));
+        let t1 = cloned.now();
+        assert!((t1 - t0).num_seconds() >= 119);
+
+        let fixed_at = DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        clock.set(fixed_at);
+        assert_eq!(cloned.now(), fixed_at);
+        assert_eq!(cloned.now_rfc3339(), "2030-01-02T03:04:05.000000Z");
+
+        clock.advance(std::time::Duration::from_secs(30));
+        assert_eq!(cloned.now_rfc3339(), "2030-01-02T03:04:35.000000Z");
+
+        clock.reset();
+        assert!((cloned.now() - Utc::now()).num_seconds().abs() <= 2);
     }
 }

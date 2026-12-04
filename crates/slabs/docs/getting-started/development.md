@@ -36,8 +36,11 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 - `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` outside `#[cfg(test)]` (`panic-hazard`).
 - Bare `#[allow(...)]` attributes outside `#[cfg(test)]` in `slabs/` and `jobs/` (`bare-allow-in-slab`; fix the warning or use `#[expect(..., reason = "...")]`).
 - Forbidden MVC directories (`models/`, `controllers/`, `repositories/`, `services/`) or central `src/routes.rs` files (`forbidden-mvc-layout`).
+- Junk-drawer module names (`utils`, `util`, `common`, `shared`, `misc` files or directories under `src/` or `slabs/`, while `_helpers.rs` and `_layout.rs` stay allowed) (`junk-drawer-module`).
 - Cross-feature or sibling-action imports inside discovered slabs (`cross-slab-import`; `_`-prefixed helpers such as `discovered_slabs::_layout` and `super::_helpers` remain allowed).
 - Multiple `SlabDef` routes registered inside one slab file (`multi-route-slab`).
+- Oversized slab files exceeding 600 non-test lines (`oversized-slab` warning; co-located `#[cfg(test)]` blocks do not count, and `// slabs:allow-oversized: <reason>` opts out).
+- Fixed `tokio::time::sleep(` or `std::thread::sleep(` calls inside `#[cfg(test)]` blocks in `slabs/` and `jobs/` (`test-sleep` warning; prefer `app.advance_time(...)` or `slabs::test::eventually(...)`, or add `// slabs:allow-test-sleep: <reason>`).
 - SQL writes executed on `ctx.db.reader()` (`write-on-reader-pool`), pure reads executed on `ctx.db.writer()` / `ctx.db.pool()` (`select-on-writer-pool` warning), and multi-write handlers or SQL writes paired with non-transactional `ctx.jobs.enqueue` / `ctx.webhooks.dispatch` / `ctx.audit.record` outside `ctx.db.begin()` (`untransacted-multi-write`).
 - Slab files under `slabs/` that neither call an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) nor explicitly opt out with `.public()` (`missing-auth-guard` hard error; `// slabs:allow-public: <reason>` also opts out).
 - Slab files under `slabs/` that have no co-located `#[cfg(test)]` module (`missing-test` warning in full `slabs check`, hard error in `--slab` / `--changed`).
@@ -165,7 +168,7 @@ Slabs separates lint strictness between framework crates and application crates 
 | Scope | Configured lints |
 | --- | --- |
 | Framework crates (`crates/*`) | `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, `clippy::pedantic`, `allow_attributes_without_reason = "warn"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, and `await_holding_refcell_ref = "deny"`. |
-| Application crates (`slabs new app`) | `unsafe_code = "forbid"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `indexing_slicing = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `allow_attributes_without_reason = "deny"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`, `disallowed_methods = "deny"`, and `disallowed_types = "deny"`, paired with `clippy.toml`. |
+| Application crates (`slabs new app`) | `unsafe_code = "forbid"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `indexing_slicing = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `allow_attributes_without_reason = "deny"`, `let_underscore_must_use = "deny"`, `unused_result_ok = "deny"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`, `disallowed_methods = "deny"`, and `disallowed_types = "deny"`, paired with `clippy.toml`. |
 
 Generated applications put these lints directly in `Cargo.toml`:
 
@@ -184,13 +187,15 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 allow_attributes_without_reason = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
 ```
 
-`slabs new app` also writes a root `clippy.toml` that exempts co-located `#[cfg(test)]` modules (`allow-unwrap-in-tests`, `allow-expect-in-tests`, `allow-panic-in-tests`, `allow-indexing-slicing-in-tests`, `allow-dbg-in-tests`, `allow-print-in-tests`) and blocks `std::thread::sleep`, blocking `std::fs::*` calls, detached `tokio::task::spawn`, raw `sqlx::Pool::{connect, connect_with, begin}`, `sqlx::sqlite::SqlitePoolOptions`, and legacy `slabs_db::Db::pool` in production handler code. Each `disallowed-methods` / `disallowed-types` entry prints a prescriptive `reason` naming the right `AppCtx` API and `Run: slabs docs read <topic>` guide.
+`slabs new app` also writes a root `clippy.toml` that exempts co-located `#[cfg(test)]` modules (`allow-unwrap-in-tests`, `allow-expect-in-tests`, `allow-panic-in-tests`, `allow-indexing-slicing-in-tests`, `allow-dbg-in-tests`, `allow-print-in-tests`) and blocks `std::thread::sleep`, blocking `std::fs::*` calls, detached `tokio::task::spawn`, silent `core::result::Result::unwrap_or_default`, raw `sqlx::Pool::{connect, connect_with, begin}`, `sqlx::sqlite::SqlitePoolOptions`, and legacy `slabs_db::Db::pool` in production handler code. Each `disallowed-methods` / `disallowed-types` entry prints a prescriptive `reason` naming the right `AppCtx` API and `Run: slabs docs read <topic>` guide.
 
 ## Enforce permissive licenses and advisories with `deny.toml`
 
@@ -235,9 +240,15 @@ app.get_with_bearer("/api/cards", &token)
 
 Available response assertions include `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_redirect`, `assert_contains`, and `assert_header`.
 
-## Keep development builds fast and small
+For deterministic time and side-effect testing without fixed sleeps:
 
-`slabs new app` configures `Cargo.toml` to keep full line numbers for your application code while stripping debug symbols from third-party dependencies:
+- `app.advance_time(Duration::from_secs(...))` advances the injectable `ctx.clock` shared by `Auth`, `Cache`, and `Jobs` (expiring sessions/cache keys and unlocking delayed jobs immediately).
+- `slabs::test::eventually(timeout, || async { ... })` polls an asynchronous condition every 10ms until it becomes true or times out.
+- `app.enqueued_jobs().await`, `app.audit_entries(limit).await`, and `app.sent_emails().await` inspect transactional side effects directly.
+
+## Keep development builds fast and release binaries lean
+
+`slabs new app` configures `Cargo.toml` to keep full line numbers for your application code while stripping debug symbols from third-party dependencies in dev builds, and enables thin LTO + symbol stripping in release builds:
 
 ```toml
 [profile.dev]
@@ -245,6 +256,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 ```
 
 This reduces linker time and disk usage when multiple agents compile in separate Git worktrees.

@@ -1,0 +1,3 @@
+# Framework workspace Clippy guardrails (inspired by Basecamp's Rust crates)
+msrv = "1.85"
+avoid-breaking-exported-api = true

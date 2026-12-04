@@ -13,6 +13,7 @@ description = "Core error, ID, config, and manifest primitives for Slabs"
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 hex.workspace = true
 http.workspace = true
 rand_core.workspace = true

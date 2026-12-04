@@ -2280,6 +2280,7 @@ name = "slabs-core"
 version = "0.11.0"
 dependencies = [
  "axum",
+ "chrono",
  "hex",
  "http",
  "rand_core 0.6.4",
@@ -2356,6 +2357,7 @@ version = "0.11.0"
 dependencies = [
  "axum",
  "chrono",
+ "flate2",
  "futures-util",
  "hex",
  "hmac",
@@ -2460,7 +2462,9 @@ dependencies = [
  "serde",
  "serde_json",
  "slabs-core",
+ "slabs-db",
  "slabs-http",
+ "slabs-jobs",
  "slabs-mail",
  "sqlx",
  "tokio",

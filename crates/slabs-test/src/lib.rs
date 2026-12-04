@@ -57,10 +57,14 @@ use http_body_util::BodyExt;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use slabs_core::{id, AppConfig};
+use slabs_db::AuditEntry;
 use slabs_http::{build_router, AppCtx, JobDef, JobRegistry, SlabDef};
+use slabs_jobs::JobRecord;
 use slabs_mail::SentEmail;
 use sqlx::migrate::Migrator;
+use std::future::Future;
 use std::path::PathBuf;
+use std::time::Duration;
 use tower::ServiceExt;
 
 /// Isolated in-process application instance for parallel Transaction Script tests.
@@ -333,6 +337,52 @@ impl TestApp {
             .await
             .expect("failed to list sent emails")
     }
+
+    /// Advance this test app's injectable [`slabs_core::Clock`] by `delta`.
+    ///
+    /// Affects session expiration, cache TTLs, and delayed job readiness across `self.ctx`.
+    pub fn advance_time(&self, delta: Duration) {
+        self.ctx.clock.advance(delta);
+    }
+
+    /// Return up to 100 recently enqueued background jobs from `slabs_jobs`.
+    pub async fn enqueued_jobs(&self) -> Vec<JobRecord> {
+        self.ctx
+            .jobs
+            .list_recent(100)
+            .await
+            .expect("failed to list enqueued jobs")
+    }
+
+    /// Return up to `limit` (clamped to `1..=500`) recent audit entries from `slabs_audit_log`.
+    pub async fn audit_entries(&self, limit: i64) -> Vec<AuditEntry> {
+        self.ctx
+            .audit
+            .list_recent(limit)
+            .await
+            .expect("failed to list audit entries")
+    }
+}
+
+/// Poll an async `condition` every 10ms until it returns `true`, or panic once `timeout` elapses.
+///
+/// Prefer this over fixed `tokio::time::sleep` delays in tests that observe asynchronous side effects.
+pub async fn eventually<F, Fut>(timeout: Duration, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition did not become true within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 impl Drop for TestApp {
@@ -560,5 +610,100 @@ mod tests {
             .await
             .assert_ok()
             .assert_contains("true:slabs");
+    }
+
+    #[tokio::test]
+    async fn advance_time_enqueued_jobs_audit_entries_and_eventually_work() {
+        let migrator = empty_migrator();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_job = ran.clone();
+
+        let app = TestApp::boot(
+            "test-clock-and-assertions",
+            &migrator,
+            vec![SlabDef::get("/whoami", whoami).name("auth.whoami")],
+            vec![JobDef::new("delayed_ping", move |_ctx, _payload| {
+                let ran_job = ran_job.clone();
+                async move {
+                    ran_job.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+            })],
+        )
+        .await;
+
+        let cookie = app.acting_as("usr_clock", "member").await;
+        app.get_with_cookie("/whoami", &cookie).await.assert_ok();
+
+        app.ctx.cache.set("greeting", "hello", 60).await.unwrap();
+        assert_eq!(
+            app.ctx.cache.get("greeting").await.unwrap(),
+            Some("hello".to_owned())
+        );
+
+        let mut tx = app.ctx.db.begin().await.unwrap();
+        app.ctx
+            .jobs
+            .enqueue_with_options_in_tx(
+                &mut tx,
+                "delayed_ping",
+                "default",
+                serde_json::json!({ "ok": true }),
+                3,
+                300,
+            )
+            .await
+            .unwrap();
+        app.ctx
+            .audit
+            .record_in_tx(
+                &mut tx,
+                Some("usr_clock"),
+                "ping.scheduled",
+                "job",
+                "delayed_ping",
+                &serde_json::json!({ "delay": 300 }),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let jobs = app.enqueued_jobs().await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_name, "delayed_ping");
+
+        let audits = app.audit_entries(10).await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "ping.scheduled");
+
+        // Job is not ready yet before advancing time.
+        assert_eq!(app.drain_jobs().await, 0);
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Advance 10 minutes: cache expires and delayed job becomes ready, while 7-day session stays valid.
+        app.advance_time(Duration::from_secs(600));
+        assert_eq!(app.ctx.cache.get("greeting").await.unwrap(), None);
+        assert_eq!(app.drain_jobs().await, 1);
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        app.get_with_cookie("/whoami", &cookie).await.assert_ok();
+
+        // Advance 8 days: 7-day session expires.
+        app.advance_time(Duration::from_secs(8 * 24 * 3600));
+        app.get_with_cookie("/whoami", &cookie)
+            .await
+            .assert_unauthorized();
+
+        // eventually() waits for an async signal to flip.
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_task = ready.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ready_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        eventually(Duration::from_millis(500), || {
+            let ready = ready.clone();
+            async move { ready.load(std::sync::atomic::Ordering::SeqCst) }
+        })
+        .await;
     }
 }

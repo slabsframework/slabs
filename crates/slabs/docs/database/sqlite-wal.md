@@ -11,10 +11,11 @@ SQLite allows many concurrent readers alongside one active writer in Write-Ahead
 
 ## How `slabs_db::Db` and `SqliteAdapter` solve it
 
-`Db` wraps an explicit `#[non_exhaustive]` `DbAdapter` enum (`DbAdapter::Sqlite(SqliteAdapter)`). For every file-backed SQLite database, `SqliteAdapter::connect` creates two distinct `SqlitePool` instances:
+`Db` wraps an explicit `#[non_exhaustive]` `DbAdapter` enum (`DbAdapter::Sqlite(SqliteAdapter)`). For every file-backed SQLite database, `SqliteAdapter::connect` opens split pools plus an off-path WAL checkpointer connection:
 
 - `ctx.db.reader()` holds up to 16 connections opened with `read_only(true)` and a 5-second `busy_timeout`. Concurrent HTTP requests execute `SELECT` queries in parallel without blocking writers or each other.
-- `ctx.db.writer()` (aliased as `ctx.db.pool()`) holds a single connection (`max_connections(1)`) with a 10-second `busy_timeout`. Tokio queues concurrent writers in memory on the pool semaphore instead of letting multiple SQLite connections collide on the file lock.
+- `ctx.db.writer()` (aliased as `ctx.db.pool()`) holds a single connection (`max_connections(1)`) with a 10-second `busy_timeout` and `PRAGMA wal_autocheckpoint = 0`. Tokio queues concurrent writers in memory on the pool semaphore instead of letting multiple SQLite connections collide on the file lock, and HTTP write transactions never stall on inline checkpoints.
+- `SlabsApp::serve` automatically spawns a dedicated background WAL checkpointer (`ctx.db.spawn_wal_checkpointer_with_shutdown(&shutdown_rx)`) on its own 1-connection pool. Every 2 seconds, it inspects the `-wal` file size and runs `PRAGMA wal_checkpoint(PASSIVE)` above 4 MiB or `PRAGMA wal_checkpoint(RESTART)` above 40 MiB, plus a final `TRUNCATE` checkpoint during graceful shutdown (`checkpoint_and_close()`).
 
 When you call `ctx.db.begin().await?`, `slabs-db` runs `BEGIN IMMEDIATE` on the single writer connection (`begin_with("BEGIN IMMEDIATE")`). SQLite acquires the write lock up front before any read runs inside the transaction, so a write-upgrade deadlock cannot happen.
 
@@ -32,14 +33,15 @@ When you call `ctx.db.begin().await?`, `slabs-db` runs `BEGIN IMMEDIATE` on the 
 | `trusted_schema` | `OFF` | Blocks untrusted SQL functions or triggers from running inside views or schemas. |
 | `secure_delete` | `ON` | Overwrites deleted row content with zeros so freed pages do not retain old data. |
 | `mmap_size` | `268435456` (file-backed only) | Memory-maps up to 256 MiB of the database file for fast read access. |
+| `wal_autocheckpoint` | `0` (file-backed writer only) | Disables inline write-path checkpoints so the background checkpointer runs `PASSIVE` / `RESTART` checkpoints off the HTTP request path. |
 | `busy_timeout` | `10s` writer, `5s` reader | Waits cleanly during brief checkpoints or external CLI migrations. |
 
 ## In-memory databases during parallel tests
 
 SQLite isolates `:memory:` databases per connection, so opening a second connection creates a separate empty database. When `database_url` is `"sqlite::memory:"` or contains `"mode=memory"`, `SqliteAdapter::connect` clones the single writer pool for `reader()`. Your slabs still call `ctx.db.reader()` and `ctx.db.begin()` identically in production and in `cargo nextest run`.
 
-## SQLite-first architecture and the `DbAdapter` boundary
+## SQLite-first architecture and the multi-database `DbAdapter` seam
 
-SQLite with split WAL pools handles single-node web applications with thousands of reads per second and zero external database operations, while Litestream replicates WAL frames continuously to S3-compatible storage.
+SQLite with split WAL pools and off-path background checkpointing handles single-node web applications with thousands of reads per second and zero external database operations, while Litestream replicates WAL frames continuously to S3-compatible storage.
 
-Slabs is SQLite-first and isolates all SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside `#[non_exhaustive] DbAdapter` (`Db::adapter()`, `Db::engine()`). Calling `Db::connect` with a `postgres://` or `postgresql://` URL fails closed immediately with `400 Bad Request` so SQLite never creates a stray file named `postgres:`. Full PostgreSQL adapter support is deferred to a future release and will plug into `DbAdapter` without breaking application code.
+At the same time, Slabs is designed so teams are never locked out of networked SQL databases as requirements grow. `slabs-db` isolates all SQLite pool management, WAL tuning, migrations, and query validation behind `SqliteAdapter` inside `#[non_exhaustive] DbAdapter` (`Db::adapter()`, `Db::engine()`), keeping SQLx as the shared async foundation. Calling `Db::connect` with a `postgres://` or `postgresql://` URL fails closed immediately with `400 Bad Request` so SQLite never creates a stray file named `postgres:`. Future adapters for PostgreSQL, MySQL, and other SQL engines will plug into `DbAdapter` without breaking application code.

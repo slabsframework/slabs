@@ -60,12 +60,12 @@ pub use slabs_test as test;
 pub use slabs_webhooks as webhooks;
 
 pub use slabs_core::{
-    fingerprint, id, position, slug, AppConfig, AppEnv, AppManifest, JobMeta, RouteMeta, SlabError,
-    SlabResult, Validate,
+    fingerprint, id, position, slug, AppConfig, AppEnv, AppManifest, Clock, JobMeta, RouteMeta,
+    SlabError, SlabResult, Validate,
 };
 pub use slabs_db::{
     AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord, Incidents,
-    Pagination,
+    Pagination, WalCheckpointStats,
 };
 pub use slabs_html::{json_script, redirect_external, Flash, FlashKind, Page, Theme};
 pub use slabs_http::{
@@ -84,7 +84,7 @@ pub use slabs_realtime::{
 pub mod prelude {
     pub use slabs_auth::{Principal, Session, SESSION_COOKIE_NAME};
     pub use slabs_core::{
-        fingerprint, id, position, slug, AppConfig, AppEnv, SlabError, SlabResult, Validate,
+        fingerprint, id, position, slug, AppConfig, AppEnv, Clock, SlabError, SlabResult, Validate,
     };
     pub use slabs_db::{
         AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord,
@@ -169,6 +169,13 @@ impl SlabsApp {
             .job_registry
             .spawn_workers_with_shutdown(&self.ctx, &shutdown_rx);
         worker_handles.push(self.ctx.spawn_housekeeping_with_shutdown(&shutdown_rx));
+        if let Some(ckpt_handle) = self
+            .ctx
+            .db
+            .spawn_wal_checkpointer_with_shutdown(&shutdown_rx)
+        {
+            worker_handles.push(ckpt_handle);
+        }
         if !self.schedules.is_empty() {
             worker_handles.extend(self.job_registry.spawn_schedules_with_shutdown(
                 &self.ctx,
