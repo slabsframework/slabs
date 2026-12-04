@@ -4,14 +4,13 @@ Read [`PRINCIPLES.md`](PRINCIPLES.md) and [`AGENTS.md`](AGENTS.md) before openin
 
 ## What to contribute
 
-Good pull requests keep Slabs small, explicit, and predictable for parallel contributors and coding agents:
+Agent-written contributions are welcome and encouraged. Bug fixes and performance improvements are always welcome. New features and breaking changes must follow the eight engineering principles in [`PRINCIPLES.md`](PRINCIPLES.md).
 
-- **Bug fixes** accompanied by a focused unit or integration test that fails before the fix and passes after it.
-- **Security and guardrail improvements** in core crates, `slabs check`, `slabs doctor`, or `slabs manifest`.
-- **Small, explicit API and CLI improvements** that remove real friction while preserving Slabs' Transaction Script architecture (no ORM layers, hidden model callbacks, or central route registries).
-- **Documentation, rustdoc, and skill fixes** that keep crate docs, `skills/*/SKILL.md`, and bundled offline docs in `crates/slabs/docs/` accurate.
-
-For large design changes, breaking API changes, or new workspace crates, open an issue first to agree on the approach before writing code.
+- **Bug fixes:** Include a focused unit or integration test that fails before the fix and passes after it.
+- **Performance improvements:** Include a benchmark or measurement showing the improvement without weakening safety defaults.
+- **Security and guardrail improvements:** Strengthen core crates, `slabs check`, `slabs doctor`, or `slabs manifest`.
+- **New features and breaking changes:** Must preserve Slabs' Transaction Script architecture (no ORM layers, hidden model callbacks, or central route registries). Open an issue first for large design changes, breaking API changes, or new workspace crates so we align on the approach before writing code.
+- **Documentation, rustdoc, and skill fixes:** Keep crate docs, `skills/*/SKILL.md`, and bundled offline docs in `crates/slabs/docs/` accurate.
 
 ## Workspace layout
 
