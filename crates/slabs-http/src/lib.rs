@@ -327,7 +327,8 @@ impl RouteHistogram {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss
+        clippy::cast_precision_loss,
+        reason = "histogram quantile target is bounded by positive u64 request counts"
     )]
     fn percentile_ms(&self, quantile: f64) -> u64 {
         if self.requests == 0 {
@@ -358,7 +359,10 @@ impl RouteHistogram {
         self.percentile_ms(0.99)
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "approximate millisecond latency average for metrics reporting"
+    )]
     fn avg_latency_ms(&self) -> f64 {
         if self.requests > 0 {
             self.latency_ms_total as f64 / self.requests as f64
@@ -1930,7 +1934,10 @@ async fn metrics_handler(State(ctx): State<AppCtx>, headers: HeaderMap) -> Respo
     let requests_total = ctx.metrics.requests.load(Ordering::Relaxed);
     let errors_5xx_total = ctx.metrics.errors_5xx.load(Ordering::Relaxed);
     let latency_ms_total = ctx.metrics.latency_ms.load(Ordering::Relaxed);
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "approximate millisecond latency average for metrics reporting"
+    )]
     let avg_latency_ms = if requests_total > 0 {
         latency_ms_total as f64 / requests_total as f64
     } else {

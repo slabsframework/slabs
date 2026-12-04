@@ -577,7 +577,10 @@ impl AppEnv {
 
 /// Runtime configuration loaded from `SLABS_*` and `DATABASE_URL` environment variables.
 #[derive(Clone, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "AppConfig mirrors flat SLABS_* boolean environment flags directly"
+)]
 pub struct AppConfig {
     /// Deployment environment (`SLABS_ENV`, default [`AppEnv::Development`]).
     pub env: AppEnv,

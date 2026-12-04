@@ -479,7 +479,11 @@ impl Jobs {
     ///   incident, and any job finishing in `>= slow_job_ms` records a `"slow_job"` incident.
     ///
     /// Returns the spawned [`tokio::task::JoinHandle`]s so callers can await graceful drain.
-    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value,
+        reason = "public worker spawner preserves explicit telemetry parameters without an extra config struct"
+    )]
     pub fn spawn_workers_with_telemetry<F, Fut>(
         &self,
         concurrency: usize,

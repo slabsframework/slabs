@@ -72,7 +72,9 @@ pub use slabs_http::{
     build_router, client_ip, AppCtx, ClientIp, JobDef, JobRegistry, RateLimiter, ScheduleDef,
     SlabDef,
 };
-pub use slabs_realtime::{validate_ws_origin, PresenceEntry, PresenceGuard};
+pub use slabs_realtime::{
+    format_ws_envelope, validate_ws_origin, PresenceEntry, PresenceGuard, WsPeer, WsStream,
+};
 
 /// Standard Slabs types, helpers, and `maud` HTML macros re-exported for slab and job files.
 ///
@@ -93,7 +95,9 @@ pub mod prelude {
     };
     pub use slabs_http::{client_ip, AppCtx, ClientIp, JobDef, ScheduleDef, SlabDef};
     pub use slabs_mail::Email;
-    pub use slabs_realtime::{validate_ws_origin, PresenceEntry, PresenceGuard};
+    pub use slabs_realtime::{
+        format_ws_envelope, validate_ws_origin, PresenceEntry, PresenceGuard, WsPeer, WsStream,
+    };
     pub use slabs_storage::BlobMeta;
 }
 

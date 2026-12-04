@@ -344,7 +344,7 @@ fn discover_in(manifest_dir: &Path, out_dir: &Path) -> Result<DiscoverOutput, St
     code.push_str(
         "/// Returns all auto-discovered [`::slabs::ScheduleDef`] recurring schedules from `jobs/*.rs` files exporting `pub fn schedule()`.\n",
     );
-    code.push_str("#[allow(dead_code)]\n");
+    code.push_str("#[allow(dead_code, reason = \"apps without scheduled jobs may not call collect_schedules\")]\n");
     code.push_str("#[must_use]\n");
     code.push_str("pub fn collect_schedules() -> Vec<::slabs::ScheduleDef> {\n");
     code.push_str("    vec![\n");

@@ -46,20 +46,24 @@
 //! }
 //! ```
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fmt;
+use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::BroadcastStream;
 
 /// Maximum number of concurrent active topics tracked in memory.
@@ -468,6 +472,288 @@ impl Realtime {
                 .text("ping"),
         )
     }
+
+    /// Build a managed `WebSocket` stream subscribed to `topic` without manual `tokio::spawn` tasks.
+    ///
+    /// Applies [`MAX_WS_MESSAGE_BYTES`] and [`MAX_WS_FRAME_BYTES`] limits, sends periodic
+    /// `WebSocket` ping frames (every 25 seconds by default), skips lagged broadcasts without
+    /// dropping slow clients, and optionally holds a [`PresenceGuard`] for the lifetime of the
+    /// socket. Always validate the upgrade request first with [`validate_ws_origin`].
+    ///
+    /// Call `.into_response()` for a broadcast-only socket, or chain [`.on_text`](WsStream::on_text)
+    /// / [`.on_message`](WsStream::on_message) for bidirectional handling.
+    pub fn ws_stream(&self, ws: WebSocketUpgrade, topic: impl Into<String>) -> WsStream {
+        WsStream {
+            realtime: self.clone(),
+            ws,
+            topic: topic.into(),
+            max_message_size: MAX_WS_MESSAGE_BYTES,
+            max_frame_size: MAX_WS_FRAME_BYTES,
+            ping_interval: Duration::from_secs(25),
+            presence: None,
+        }
+    }
+}
+
+/// Handle passed to [`WsStream::on_text`] and [`WsStream::on_message`] callbacks for a connected
+/// `WebSocket` client.
+///
+/// Cheap to clone and move into `async move` blocks. Use [`WsPeer::publish_json`] /
+/// [`WsPeer::publish_text`] to broadcast to every subscriber on the room topic, or
+/// [`WsPeer::send_text`] / [`WsPeer::send_json`] to reply directly to this client.
+#[derive(Debug, Clone)]
+pub struct WsPeer {
+    realtime: Realtime,
+    topic: String,
+    outbound: mpsc::Sender<Message>,
+}
+
+impl WsPeer {
+    /// Return the realtime topic name this `WebSocket` peer is subscribed to.
+    #[must_use]
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    /// Return a reference to the underlying [`Realtime`] hub.
+    #[must_use]
+    pub fn realtime(&self) -> &Realtime {
+        &self.realtime
+    }
+
+    /// Broadcast a text payload to every subscriber on this peer's topic.
+    pub fn publish_text(&self, event: &str, data: impl Into<String>) -> usize {
+        self.realtime.publish_text(&self.topic, event, data)
+    }
+
+    /// Serialize `payload` as JSON and broadcast it to every subscriber on this peer's topic.
+    pub fn publish_json<T: Serialize>(&self, event: &str, payload: &T) -> usize {
+        self.realtime.publish_json(&self.topic, event, payload)
+    }
+
+    /// Broadcast an HTML fragment to every subscriber on this peer's topic.
+    pub fn publish_html(&self, event: &str, html: impl Into<String>) -> usize {
+        self.realtime.publish_html(&self.topic, event, html)
+    }
+
+    /// Queue a raw `WebSocket` [`Message`] to be sent directly to this client.
+    ///
+    /// Returns `false` if the client socket has already closed.
+    pub async fn send(&self, message: Message) -> bool {
+        self.outbound.send(message).await.is_ok()
+    }
+
+    /// Queue a UTF-8 text frame to be sent directly to this client.
+    ///
+    /// Returns `false` if the client socket has already closed.
+    pub async fn send_text(&self, text: impl Into<String>) -> bool {
+        self.send(Message::Text(text.into().into())).await
+    }
+
+    /// Serialize `payload` as JSON and queue it as a text frame for this client.
+    ///
+    /// Returns `false` if serialization fails or the client socket has already closed.
+    pub async fn send_json<T: Serialize>(&self, payload: &T) -> bool {
+        let Ok(text) = serde_json::to_string(payload) else {
+            return false;
+        };
+        self.send_text(text).await
+    }
+
+    /// Request a clean `WebSocket` close frame for this client.
+    ///
+    /// Returns `false` if the client socket has already closed.
+    pub async fn close(&self) -> bool {
+        self.send(Message::Close(None)).await
+    }
+}
+
+/// Builder returned by [`Realtime::ws_stream`] for driving a topic-backed `WebSocket` in a single
+/// structured async loop with zero `tokio::spawn` calls in application slabs.
+pub struct WsStream {
+    realtime: Realtime,
+    ws: WebSocketUpgrade,
+    topic: String,
+    max_message_size: usize,
+    max_frame_size: usize,
+    ping_interval: Duration,
+    presence: Option<(String, Value)>,
+}
+
+impl fmt::Debug for WsStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsStream")
+            .field("topic", &self.topic)
+            .field("max_message_size", &self.max_message_size)
+            .field("max_frame_size", &self.max_frame_size)
+            .field("ping_interval", &self.ping_interval)
+            .field("has_presence", &self.presence.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WsStream {
+    /// Override the maximum incoming `WebSocket` message size in bytes (defaults to
+    /// [`MAX_WS_MESSAGE_BYTES`]).
+    #[must_use]
+    pub const fn max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
+        self
+    }
+
+    /// Override the maximum incoming `WebSocket` frame size in bytes (defaults to
+    /// [`MAX_WS_FRAME_BYTES`]).
+    #[must_use]
+    pub const fn max_frame_size(mut self, bytes: usize) -> Self {
+        self.max_frame_size = bytes;
+        self
+    }
+
+    /// Override the keep-alive `WebSocket` ping interval (defaults to 25 seconds).
+    #[must_use]
+    pub const fn ping_interval(mut self, interval: Duration) -> Self {
+        self.ping_interval = interval;
+        self
+    }
+
+    /// Automatically track a [`PresenceGuard`] for `(key, meta)` on this topic while the
+    /// `WebSocket` connection stays open.
+    #[must_use]
+    pub fn presence(mut self, key: impl Into<String>, meta: Value) -> Self {
+        self.presence = Some((key.into(), meta));
+        self
+    }
+
+    /// Upgrade the connection and invoke `handler` for every incoming non-control `WebSocket`
+    /// [`Message`] (`Text` or `Binary`).
+    pub fn on_message<F, Fut>(self, handler: F) -> Response
+    where
+        F: FnMut(WsPeer, Message) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let Self {
+            realtime,
+            ws,
+            topic,
+            max_message_size,
+            max_frame_size,
+            ping_interval,
+            presence,
+        } = self;
+
+        ws.max_message_size(max_message_size)
+            .max_frame_size(max_frame_size)
+            .on_upgrade(move |socket| {
+                run_ws_loop(socket, realtime, topic, ping_interval, presence, handler)
+            })
+    }
+
+    /// Upgrade the connection and invoke `handler` for every incoming UTF-8 `WebSocket` text frame.
+    pub fn on_text<F, Fut>(self, mut handler: F) -> Response
+    where
+        F: FnMut(WsPeer, String) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.on_message(move |peer, msg| {
+            let fut = match msg {
+                Message::Text(text) => Some(handler(peer, text.to_string())),
+                _ => None,
+            };
+            async move {
+                if let Some(fut) = fut {
+                    fut.await;
+                }
+            }
+        })
+    }
+}
+
+impl IntoResponse for WsStream {
+    fn into_response(self) -> Response {
+        self.on_message(|_peer, _msg| async {})
+    }
+}
+
+/// Format a [`RealtimeMessage`] into the standard JSON envelope sent over `WebSocket` text frames:
+/// `{"event": "<event>", "data": <parsed JSON or string>}`.
+#[must_use]
+pub fn format_ws_envelope(msg: &RealtimeMessage) -> String {
+    let data = serde_json::from_str::<Value>(&msg.data)
+        .unwrap_or_else(|_| Value::String(msg.data.clone()));
+    json!({
+        "event": msg.event,
+        "data": data,
+    })
+    .to_string()
+}
+
+async fn run_ws_loop<F, Fut>(
+    mut socket: WebSocket,
+    realtime: Realtime,
+    topic: String,
+    ping_interval_dur: Duration,
+    presence: Option<(String, Value)>,
+    mut on_message: F,
+) where
+    F: FnMut(WsPeer, Message) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let mut sub = realtime.subscribe(&topic);
+    let _presence_guard = presence.map(|(key, meta)| realtime.track_presence(&topic, key, meta));
+    let (direct_tx, mut direct_rx) = mpsc::channel::<Message>(64);
+    let peer = WsPeer {
+        realtime,
+        topic,
+        outbound: direct_tx,
+    };
+
+    let safe_ping = if ping_interval_dur.is_zero() {
+        Duration::from_secs(25)
+    } else {
+        ping_interval_dur
+    };
+    let mut ping_interval = tokio::time::interval(safe_ping);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            maybe_direct = direct_rx.recv() => match maybe_direct {
+                Some(msg) => {
+                    let is_close = matches!(msg, Message::Close(_));
+                    if socket.send(msg).await.is_err() || is_close {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            },
+            recv = sub.recv() => match recv {
+                Ok(msg) => {
+                    let envelope = format_ws_envelope(&msg);
+                    if socket.send(Message::Text(envelope.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Skip lagged broadcasts so slow WebSocket clients stay connected.
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(msg)) => {
+                    on_message(peer.clone(), msg).await;
+                }
+            },
+        }
+    }
 }
 
 /// Validate `WebSocket` upgrade request headers against Cross-Site WebSocket Hijacking (CSWSH).
@@ -705,5 +991,162 @@ mod tests {
         assert!(!validate_ws_origin(&missing, &[]));
         missing.insert(header::ORIGIN, HeaderValue::from_static("null"));
         assert!(!validate_ws_origin(&missing, &[]));
+    }
+
+    #[test]
+    fn format_ws_envelope_preserves_json_and_wraps_plain_text() {
+        let json_msg = RealtimeMessage {
+            topic: "room:1".to_string(),
+            event: "presence.typing".to_string(),
+            data: r#"{"user":"Ada"}"#.to_string(),
+        };
+        let parsed: Value = serde_json::from_str(&format_ws_envelope(&json_msg)).unwrap();
+        assert_eq!(parsed["event"], "presence.typing");
+        assert_eq!(parsed["data"]["user"], "Ada");
+
+        let text_msg = RealtimeMessage {
+            topic: "room:1".to_string(),
+            event: "notice".to_string(),
+            data: "hello world".to_string(),
+        };
+        let parsed_text: Value = serde_json::from_str(&format_ws_envelope(&text_msg)).unwrap();
+        assert_eq!(parsed_text["event"], "notice");
+        assert_eq!(parsed_text["data"], "hello world");
+    }
+
+    async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+
+        loop {
+            let mut header = [0u8; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            let opcode = header[0] & 0x0f;
+            let len_byte = header[1] & 0x7f;
+            let payload_len = match len_byte {
+                126 => {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).await.unwrap();
+                    usize::from(u16::from_be_bytes(ext))
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    stream.read_exact(&mut ext).await.unwrap();
+                    usize::try_from(u64::from_be_bytes(ext)).unwrap()
+                }
+                n => usize::from(n),
+            };
+            let mut payload = vec![0u8; payload_len];
+            stream.read_exact(&mut payload).await.unwrap();
+            if opcode == 0x1 {
+                return String::from_utf8(payload).unwrap();
+            }
+        }
+    }
+
+    async fn write_masked_ws_frame(stream: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(6 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f));
+        assert!(payload.len() < 126);
+        frame.push(0x80 | u8::try_from(payload.len()).unwrap());
+        frame.extend_from_slice(&mask);
+        for (idx, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[idx % 4]);
+        }
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_stream_handles_bidirectional_messages_direct_replies_and_presence_cleanup() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = Realtime::new();
+        let rt_route = rt.clone();
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let rt = rt_route.clone();
+                async move {
+                    rt.ws_stream(ws, "room:42")
+                        .presence("usr_ada", json!({ "name": "Ada" }))
+                        .on_text(|peer, text| async move {
+                            if text.trim() == "typing" {
+                                peer.publish_json("presence.typing", &json!({ "user": "Ada" }));
+                                let _ = peer.send_json(&json!({ "ack": true })).await;
+                            }
+                        })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        // Read HTTP 101 response headers until `\r\n\r\n`
+        let mut resp_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).await.unwrap();
+            resp_buf.push(byte[0]);
+        }
+        let resp_head = String::from_utf8(resp_buf).unwrap();
+        assert!(
+            resp_head.starts_with("HTTP/1.1 101"),
+            "unexpected handshake: {resp_head}"
+        );
+
+        // First frame broadcast on connect is the presence join event
+        let join_frame = read_ws_text_frame(&mut client).await;
+        let join_json: Value = serde_json::from_str(&join_frame).unwrap();
+        assert_eq!(join_json["event"], "presence");
+        assert_eq!(join_json["data"]["action"], "join");
+        assert_eq!(rt.list_presence("room:42").len(), 1);
+
+        // Send a client text frame and verify both the direct ack and the topic broadcast arrive
+        write_masked_ws_frame(&mut client, 0x1, b"typing").await;
+        let frame_a = read_ws_text_frame(&mut client).await;
+        let frame_b = read_ws_text_frame(&mut client).await;
+        let frames = [frame_a, frame_b];
+        assert!(
+            frames.iter().any(|f| f.contains("\"ack\":true")),
+            "missing direct ack frame: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| f.contains("\"presence.typing\"")),
+            "missing broadcast typing frame: {frames:?}"
+        );
+
+        // Send Close frame and verify presence and topic subscription clean up cleanly
+        write_masked_ws_frame(&mut client, 0x8, &[]).await;
+        drop(client);
+
+        for _ in 0..40 {
+            if rt.active_topic_count() == 0 && rt.list_presence("room:42").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rt.active_topic_count(), 0);
+        assert_eq!(rt.list_presence("room:42"), Vec::new());
+
+        server.abort();
     }
 }

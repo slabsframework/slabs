@@ -1737,6 +1737,38 @@ fn scaffold_migration(app_dir: &Path, name: &str) -> Result<PathBuf, Box<dyn std
     Ok(target)
 }
 
+const APP_CLIPPY_TOML: &str = r#"# Slabs mechanical agent guardrails
+# Exempt co-located #[cfg(test)] modules from panic/print restrictions while keeping
+# runtime slab and job code panic-free and non-blocking.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+disallowed-types = [
+    { path = "sqlx::sqlite::SqlitePoolOptions", reason = "Do not open ad-hoc SQLite pools in app code; they bypass WAL split pools and graceful SIGTERM checkpoints. Use `ctx.db.reader()`, `ctx.db.writer()`, or `ctx.db.begin().await?`. Run: slabs docs read sqlite-wal" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Do not block a Tokio worker thread inside handlers or jobs. Use `tokio::time::sleep` or enqueue a delayed background job via `ctx.jobs.enqueue_with_options_in_tx`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::read", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `tokio::fs::read` or streaming blob storage via `ctx.storage.get_stream`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::read_to_string", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `tokio::fs::read_to_string` or `ctx.storage`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::write", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `ctx.storage.put_stream` / `put_scoped_stream` for user files or `tokio::fs::write`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::create_dir_all", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `tokio::fs::create_dir_all` or `ctx.storage`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::remove_file", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `ctx.storage.delete` or `tokio::fs::remove_file`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::File::open", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `tokio::fs::File::open` or `ctx.storage.get_stream`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::File::create", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `tokio::fs::File::create` or `ctx.storage.put_stream`. Run: slabs docs read transactions-and-jobs" },
+    { path = "std::fs::OpenOptions::open", reason = "Do not perform blocking filesystem I/O in endpoints or jobs. Use `tokio::fs::OpenOptions::open` or `ctx.storage`. Run: slabs docs read transactions-and-jobs" },
+    { path = "tokio::task::spawn", reason = "Do not spawn detached background tasks in route handlers; they drop on shutdown and bypass transactional outbox guarantees. Enqueue a durable job via `ctx.jobs.enqueue_in_tx(&mut tx, ...)` or drive WebSockets with `ctx.realtime.ws_stream(ws, topic)`. Run: slabs docs read transactions-and-jobs" },
+    { path = "sqlx::Pool::connect", reason = "Do not open raw SQLx pools in app code; they bypass Slabs WAL split pools and shutdown checkpoints. Use `ctx.db.reader()`, `ctx.db.writer()`, or `ctx.db.begin().await?`. Run: slabs docs read sqlite-wal" },
+    { path = "sqlx::Pool::connect_with", reason = "Do not open raw SQLx pools in app code; they bypass Slabs WAL split pools and shutdown checkpoints. Use `ctx.db.reader()`, `ctx.db.writer()`, or `ctx.db.begin().await?`. Run: slabs docs read sqlite-wal" },
+    { path = "sqlx::Pool::begin", reason = "Do not call `.begin()` directly on a raw SQLx pool; SQLite defaults to `BEGIN DEFERRED`, which deadlocks on write upgrades (`SQLITE_BUSY_SNAPSHOT`). Use `ctx.db.begin().await?` for `BEGIN IMMEDIATE`. Run: slabs docs read sqlite-wal" },
+    { path = "slabs_db::Db::pool", reason = "Avoid ambiguous `ctx.db.pool()`. Use `ctx.db.reader()` for concurrent SELECTs, `ctx.db.writer()` for single-statement writes, or `ctx.db.begin().await?` for multi-step `BEGIN IMMEDIATE` transactions. Run: slabs docs read sqlite-wal" },
+]
+"#;
+
 fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     validate_app_name(name)?;
     if dir.exists() && fs::read_dir(dir)?.next().is_some() {
@@ -1788,16 +1820,41 @@ slabs-build = "{dep_ver}"
 unsafe_code = "forbid"
 
 [lints.clippy]
-dbg_macro = "warn"
-todo = "warn"
-unimplemented = "warn"
+# Crash & panic paths (co-located #[cfg(test)] modules are exempted via clippy.toml)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+# Debug leftovers & silent lint escape hatches
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+allow_attributes_without_reason = "deny"
+
+# Async runtime safety & clippy.toml disallowed-* enforcement
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
 "#
     );
 
+    let clippy_toml = APP_CLIPPY_TOML;
+
     let build_rs = "fn main() {\n    slabs_build::discover();\n}\n";
 
+    let test_boot_line =
+        format!("    slabs::test::TestApp::boot(\"{name}\", &MIGRATOR, collect_slabs(), collect_jobs()).await");
+    let test_boot_expr = if test_boot_line.len() <= 100 {
+        test_boot_line
+    } else {
+        format!(
+            "    slabs::test::TestApp::boot(\n        \"{name}\",\n        &MIGRATOR,\n        collect_slabs(),\n        collect_jobs(),\n    )\n    .await"
+        )
+    };
     let lib_rs = format!(
         r#"use slabs::SlabsApp;
 use sqlx::migrate::Migrator;
@@ -1813,7 +1870,7 @@ pub async fn boot(config: slabs::AppConfig) -> slabs::SlabResult<SlabsApp> {{
 
 #[cfg(test)]
 pub async fn test_app() -> slabs::test::TestApp {{
-    slabs::test::TestApp::boot("{name}", &MIGRATOR, collect_slabs(), collect_jobs()).await
+{test_boot_expr}
 }}
 "#
     );
@@ -2258,6 +2315,7 @@ jobs:
     );
 
     fs::write(dir.join("Cargo.toml"), cargo_toml)?;
+    fs::write(dir.join("clippy.toml"), clippy_toml)?;
     fs::write(dir.join("build.rs"), build_rs)?;
     fs::write(dir.join("src/lib.rs"), lib_rs)?;
     fs::write(dir.join("src/main.rs"), main_rs)?;
@@ -3250,6 +3308,7 @@ struct ExtractedSqlQuery {
     allow_scan: bool,
     allow_sql: bool,
     chained_binds: Option<usize>,
+    executor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3759,14 +3818,14 @@ fn count_sql_placeholders(sql: &str) -> Option<usize> {
     }
 }
 
-fn count_chained_binds(chars: &[char], query_call_end_idx: usize) -> Option<usize> {
+fn inspect_sql_chain(chars: &[char], query_call_end_idx: usize) -> (Option<usize>, Option<String>) {
     let mut pos = query_call_end_idx;
     let mut bind_count = 0usize;
 
     loop {
         pos = skip_rust_ws_and_comments(chars, pos);
         if pos >= chars.len() || chars[pos] != '.' {
-            return None;
+            return (None, None);
         }
         pos = skip_rust_ws_and_comments(chars, pos + 1);
         let ident_start = pos;
@@ -3774,22 +3833,26 @@ fn count_chained_binds(chars: &[char], query_call_end_idx: usize) -> Option<usiz
             pos += 1;
         }
         if pos == ident_start {
-            return None;
+            return (None, None);
         }
         let method: String = chars[ident_start..pos].iter().collect();
         if matches!(
             method.as_str(),
             "if" | "match" | "for" | "while" | "bind_all" | "bind_with"
         ) {
-            return None;
+            return (None, None);
         }
 
         pos = skip_turbofish(chars, pos);
         pos = skip_rust_ws_and_comments(chars, pos);
         if pos >= chars.len() || chars[pos] != '(' {
-            return None;
+            return (None, None);
         }
-        pos = skip_balanced_parens(chars, pos)?;
+        let open_paren = pos;
+        let Some(after_close) = skip_balanced_parens(chars, open_paren) else {
+            return (None, None);
+        };
+        pos = after_close;
 
         if method == "bind" {
             bind_count += 1;
@@ -3797,7 +3860,13 @@ fn count_chained_binds(chars: &[char], query_call_end_idx: usize) -> Option<usiz
             method.as_str(),
             "fetch_one" | "fetch_optional" | "fetch_all" | "fetch" | "fetch_many" | "execute"
         ) {
-            return Some(bind_count);
+            let executor: String = chars[open_paren + 1..after_close - 1]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let executor = (!executor.is_empty()).then_some(executor);
+            return (Some(bind_count), executor);
         }
     }
 }
@@ -3974,6 +4043,7 @@ fn extract_sql_queries_from_source(
                     }
                     pos = skip_rust_ws_and_comments(&chars, pos);
                     if pos < chars.len() && chars[pos] == '(' {
+                        let call_open_paren = pos;
                         pos = skip_rust_ws_and_comments(&chars, pos + 1);
                         if skip_type_arg {
                             if let Some(after_comma) = skip_first_macro_arg_to_comma(&chars, pos) {
@@ -3998,14 +4068,19 @@ fn extract_sql_queries_from_source(
                             } else {
                                 after_lit
                             };
-                            let chained_binds = if !pat.ends_with('!')
+                            let (chained_binds, executor) = if !pat.ends_with('!')
                                 && pat.starts_with("sqlx::query")
                                 && after_comma < chars.len()
                                 && chars[after_comma] == ')'
                             {
-                                count_chained_binds(&chars, after_comma + 1)
+                                inspect_sql_chain(&chars, after_comma + 1)
+                            } else if let Some(call_end) =
+                                skip_balanced_parens(&chars, call_open_paren)
+                            {
+                                let (_, exec) = inspect_sql_chain(&chars, call_end);
+                                (None, exec)
                             } else {
-                                None
+                                (None, None)
                             };
                             out.push(ExtractedSqlQuery {
                                 line: call_line,
@@ -4013,6 +4088,7 @@ fn extract_sql_queries_from_source(
                                 allow_scan,
                                 allow_sql,
                                 chained_binds,
+                                executor,
                             });
                             line_no += chars[i..end_pos].iter().filter(|&&c| c == '\n').count();
                             i = end_pos;
@@ -4503,15 +4579,18 @@ async fn run_sql_schema_check(
         println!("            error: {}", finding.error);
         println!("            query: {}", finding.query_snippet);
         println!(
-            "            hint:  fix the SQL query or schema migration (or add `// slabs:allow-sql: <reason>`)"
+            "            fix:   fix the SQL query or schema migration (or add `// slabs:allow-sql: <reason>`)"
         );
+        println!("            doc:   Run: slabs docs read sql-and-migrations");
     }
 
     for drifted in &report.schema_drift {
         println!(
-            "  [SCHEMA] {}: out of date with migrations/ (run `slabs db dump-schema` to refresh)",
+            "  [SCHEMA] {}: out of date with migrations/",
             drifted.display()
         );
+        println!("           fix:   run `slabs db dump-schema` to regenerate schema.sql");
+        println!("           doc:   Run: slabs docs read sql-and-migrations");
     }
 
     let total_errors = report.findings.len() + report.schema_drift.len();
@@ -4597,9 +4676,10 @@ async fn run_explain_check(
         println!("         plan:  {}", finding.plan_detail);
         println!("         query: {}", finding.query_snippet);
         println!(
-            "         hint:  {} (or add `// slabs:allow-scan: <reason>`)",
+            "         fix:   {} (or add `// slabs:allow-scan: <reason>`)",
             finding.index_hint
         );
+        println!("         doc:   Run: slabs docs read sqlite-wal");
     }
 
     println!(
@@ -4857,6 +4937,27 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // 5d. Mechanical agent guardrails (`clippy.toml` + strict `[lints.clippy]`)
+    if app_dir.join("slabs").is_dir() {
+        let has_clippy_toml = app_dir.join("clippy.toml").is_file();
+        let cargo_toml = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap_or_default();
+        let has_strict_lints =
+            cargo_toml.contains("unwrap_used") && cargo_toml.contains("disallowed_methods");
+        if has_clippy_toml && has_strict_lints {
+            record(
+                "PASS",
+                "clippy guardrails",
+                "clippy.toml and strict [lints.clippy] guardrails configured",
+            );
+        } else {
+            record(
+                "WARN",
+                "clippy guardrails",
+                "missing clippy.toml or strict [lints.clippy] guardrails (unwrap_used / disallowed_methods); Run: slabs docs read development",
+            );
+        }
+    }
+
     // 6. Static security scan summary
     let report = scan_security(app_dir, is_workspace)?;
     let errors = report.error_count();
@@ -4953,6 +5054,103 @@ impl SecurityReport {
     }
 }
 
+fn rule_guidance(rule: &str) -> (&'static str, &'static str) {
+    match rule {
+        "sql-injection" => (
+            "use parameterized `sqlx::query(...).bind(...)` (or `slabs::db::fts5_query` for FTS5)",
+            "sql-and-migrations",
+        ),
+        "raw-html" => (
+            "render untrusted content via `maud!` or `html::render_markdown(&text)` (or annotate `// slabs:allow-raw-html: <reason>`)",
+            "html-and-frontend",
+        ),
+        "unsafe-code" => (
+            "remove `unsafe` / `allow(unsafe_code)` and set `unsafe_code = \"forbid\"` under `[lints.rust]`",
+            "principles",
+        ),
+        "hardcoded-secret" => (
+            "load secrets from environment variables via `AppConfig::from_env` instead of literals",
+            "configuration",
+        ),
+        "panic-hazard" => (
+            "propagate failures with `?` returning `SlabResult<T>` instead of `.unwrap()` / `.expect()`",
+            "principles",
+        ),
+        "missing-test" => (
+            "add a co-located `#[cfg(test)] mod tests` block using `crate::test_app().await` at the bottom of this slab",
+            "development",
+        ),
+        "master-key-reuse" => (
+            "pass a per-endpoint webhook signing secret from config/DB instead of `ctx.config.secret_key`",
+            "authentication",
+        ),
+        "ws-missing-origin-check" => (
+            "call `validate_ws_origin(&headers, &ctx.config)?` before upgrading the WebSocket",
+            "realtime",
+        ),
+        "unsafe-blob-response" => (
+            "return `blob_meta.into_safe_response(stream)` instead of setting `CONTENT_DISPOSITION` manually",
+            "transactions-and-jobs",
+        ),
+        "template-attr-injection" => (
+            "replace dynamic `style=(format!(...))` / `hx-vals=(format!(...))` with static Tailwind classes or serialized JSON",
+            "html-and-frontend",
+        ),
+        "service-worker-origin" => (
+            "guard the `fetch` listener with `if (url.origin !== self.location.origin) return;`",
+            "deployment",
+        ),
+        "password-timing-enum" => (
+            "call `ctx.auth.verify_password_constant_time(...)` so missing accounts match valid password timing",
+            "authentication",
+        ),
+        "session-fixation" => (
+            "call `ctx.auth.rotate_session(...)` or `rotate_session_in_tx(...)` when authenticating",
+            "authentication",
+        ),
+        "possible-idor" => (
+            "scope the query by `session.user_id` / tenant ownership (or add `// slabs:allow-unscoped: <reason>`)",
+            "authentication",
+        ),
+        "missing-auth-guard" => (
+            "call `ctx.auth.require_session(&jar).await?` (or `require_admin` / `require_auth`) on line 1, or mark the route `.public()`",
+            "authentication",
+        ),
+        "forbidden-mvc-layout" => (
+            "remove MVC layers/registries and place self-contained Transaction Scripts in `slabs/<feature>/<action>.rs` and `jobs/<name>.rs`",
+            "directory-structure",
+        ),
+        "cross-slab-import" => (
+            "duplicate small read queries/DTOs locally, or move shared helpers into `slabs/<feature>/_helpers.rs` or `slabs/_layout.rs`",
+            "directory-structure",
+        ),
+        "multi-route-slab" => (
+            "split each HTTP endpoint into its own `slabs/<feature>/<action>.rs` file exporting one `SlabDef`",
+            "routing-and-slabs",
+        ),
+        "bare-allow-in-slab" => (
+            "fix the underlying lint warning, or if genuinely unavoidable use `#[expect(<lint>, reason = \"...\")]`",
+            "principles",
+        ),
+        "write-on-reader-pool" => (
+            "execute single writes on `ctx.db.writer()` or multi-step writes inside `let mut tx = ctx.db.begin().await?;` (`&mut *tx`)",
+            "sqlite-wal",
+        ),
+        "select-on-writer-pool" => (
+            "pass `ctx.db.reader()` so concurrent SELECT queries use the 16-connection read pool (or add `// slabs:allow-writer-read: <reason>`)",
+            "sqlite-wal",
+        ),
+        "untransacted-multi-write" => (
+            "open `let mut tx = ctx.db.begin().await?;`, run writes on `&mut *tx`, use `enqueue_in_tx`/`dispatch_in_tx`/`record_in_tx`, and commit",
+            "transactions-and-jobs",
+        ),
+        _ => (
+            "review the rule violation and apply the recommended AppCtx helper",
+            "principles",
+        ),
+    }
+}
+
 fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
     let mut out = String::new();
 
@@ -4961,6 +5159,7 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
         .iter()
         .filter(|f| f.severity == Severity::Error)
     {
+        let (fix, doc_topic) = rule_guidance(finding.rule);
         let _ = writeln!(
             out,
             "  [ERR  ] ({}) {}:{}: {}",
@@ -4969,6 +5168,8 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
             finding.line,
             finding.message
         );
+        let _ = writeln!(out, "          fix: {fix}");
+        let _ = writeln!(out, "          doc: Run: slabs docs read {doc_topic}");
     }
 
     if verbose {
@@ -4977,6 +5178,7 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
             .iter()
             .filter(|f| f.severity == Severity::Warning)
         {
+            let (fix, doc_topic) = rule_guidance(finding.rule);
             let _ = writeln!(
                 out,
                 "  [WARN ] ({}) {}:{}: {}",
@@ -4985,6 +5187,8 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
                 finding.line,
                 finding.message
             );
+            let _ = writeln!(out, "          fix: {fix}");
+            let _ = writeln!(out, "          doc: Run: slabs docs read {doc_topic}");
         }
     } else {
         let mut warnings_by_rule: BTreeMap<&'static str, Vec<&SecurityFinding>> = BTreeMap::new();
@@ -5000,6 +5204,7 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
         }
 
         for (rule, list) in warnings_by_rule {
+            let (fix, doc_topic) = rule_guidance(rule);
             if list.len() <= 3 {
                 for finding in list {
                     let _ = writeln!(
@@ -5010,6 +5215,8 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
                         finding.line,
                         finding.message
                     );
+                    let _ = writeln!(out, "          fix: {fix}");
+                    let _ = writeln!(out, "          doc: Run: slabs docs read {doc_topic}");
                 }
             } else {
                 let examples = list
@@ -5023,6 +5230,8 @@ fn format_security_report(report: &SecurityReport, verbose: bool) -> String {
                     "  [WARN ] ({rule}) {} finding(s) (e.g. {examples}; pass --verbose to list all)",
                     list.len()
                 );
+                let _ = writeln!(out, "          fix: {fix}");
+                let _ = writeln!(out, "          doc: Run: slabs docs read {doc_topic}");
             }
         }
     }
@@ -5065,6 +5274,9 @@ fn scan_security(
         let pkg_name = infer_package_name_raw(&manifest);
         if manifest.is_file() {
             scan_cargo_toml(&manifest, workspace_forbids_unsafe, &mut report)?;
+        }
+        if crate_dir.join("slabs").is_dir() {
+            scan_forbidden_mvc_layout(&crate_dir, &mut report);
         }
 
         let mut scan_targets: Vec<(PathBuf, FileArea)> = Vec::new();
@@ -5280,6 +5492,36 @@ fn scan_rust_file(
             });
         }
 
+        // Rule 16: Bare `#[allow(...)]` escape hatches outside `#[cfg(test)]` in `slabs/` and `jobs/`
+        if !in_cfg_test
+            && matches!(area, FileArea::Slabs | FileArea::Jobs)
+            && (code.contains("#[allow(") || code.contains("#![allow("))
+            && !contains_unsafe_pattern(code)
+        {
+            report.findings.push(SecurityFinding {
+                severity: Severity::Error,
+                rule: "bare-allow-in-slab",
+                file: path.to_path_buf(),
+                line: line_no,
+                message: "bare `#[allow(...)]` suppresses lints in product code instead of fixing the root cause".to_string(),
+            });
+        }
+
+        // Rule 17: Cross-endpoint & cross-feature imports in discovered slabs
+        if !in_cfg_test && area == FileArea::Slabs && is_discovered_slab_file(path) {
+            if let Some(offending_path) = detect_cross_slab_import(code) {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "cross-slab-import",
+                    file: path.to_path_buf(),
+                    line: line_no,
+                    message: format!(
+                        "slab imports `{offending_path}`, coupling endpoints across slabs and breaking parallel isolation"
+                    ),
+                });
+            }
+        }
+
         if !in_cfg_test {
             // Rule 7: Master key reuse in inbound webhook HMAC verification
             for hmac_call in [
@@ -5492,10 +5734,243 @@ fn scan_rust_file(
                     });
                 }
             }
+
+            // Rule 18: Single-route-per-slab convention (`multi-route-slab`)
+            if is_discovered_slab_file(path) && route_calls.len() > 1 {
+                let line_num = lines
+                    .iter()
+                    .position(|l| l.contains("SlabDef::"))
+                    .map_or(1, |i| i + 1);
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "multi-route-slab",
+                    file: path.to_path_buf(),
+                    line: line_num,
+                    message: format!(
+                        "slab file declares {} `SlabDef` routes; one file must own a single endpoint",
+                        route_calls.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    // Rules 19, 20 & 21: SQLite WAL pool & transaction discipline in `slabs/` and `jobs/`
+    if matches!(area, FileArea::Slabs | FileArea::Jobs) {
+        let sql_queries = extract_sql_queries_from_source(&content, false);
+        let non_test_code = non_test_code_string(&content);
+        let mut non_tx_write_lines: Vec<usize> = Vec::new();
+
+        for q in &sql_queries {
+            let Some(ref exec) = q.executor else {
+                continue;
+            };
+            let uses_reader = exec.contains(".reader()");
+            let uses_writer_pool = exec.contains(".writer()") || exec.contains(".pool()");
+
+            if is_write_sql(&q.sql) {
+                if uses_reader {
+                    report.findings.push(SecurityFinding {
+                        severity: Severity::Error,
+                        rule: "write-on-reader-pool",
+                        file: path.to_path_buf(),
+                        line: q.line,
+                        message: "SQL write statement executed on `ctx.db.reader()` (read-only SQLite WAL pool)".to_string(),
+                    });
+                }
+                if uses_reader || uses_writer_pool {
+                    non_tx_write_lines.push(q.line);
+                }
+            } else if is_pure_read_sql(&q.sql)
+                && uses_writer_pool
+                && !line_has_marker(&lines, q.line, "// slabs:allow-writer-read:")
+            {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Warning,
+                    rule: "select-on-writer-pool",
+                    file: path.to_path_buf(),
+                    line: q.line,
+                    message: "read-only query executed on the 1-connection writer pool instead of `ctx.db.reader()`".to_string(),
+                });
+            }
+        }
+
+        let is_endpoint_or_job =
+            area == FileArea::Jobs || (area == FileArea::Slabs && is_discovered_slab_file(path));
+        if is_endpoint_or_job
+            && !lines
+                .iter()
+                .any(|l| l.contains("// slabs:allow-untransacted:"))
+        {
+            let has_tx_begin = non_test_code.contains(".db.begin(");
+            let has_non_tx_side_effect = non_test_code.contains(".jobs.enqueue(")
+                || non_test_code.contains(".jobs.enqueue_with_options(")
+                || non_test_code.contains(".webhooks.dispatch(")
+                || non_test_code.contains(".audit.record(");
+
+            if non_tx_write_lines.len() >= 2 {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "untransacted-multi-write",
+                    file: path.to_path_buf(),
+                    line: non_tx_write_lines[0],
+                    message: format!(
+                        "{} SQL write statements execute directly on a pool without an explicit `ctx.db.begin()` `BEGIN IMMEDIATE` transaction",
+                        non_tx_write_lines.len()
+                    ),
+                });
+            } else if let Some(&first_write_line) = non_tx_write_lines.first() {
+                if has_non_tx_side_effect && !has_tx_begin {
+                    report.findings.push(SecurityFinding {
+                        severity: Severity::Error,
+                        rule: "untransacted-multi-write",
+                        file: path.to_path_buf(),
+                        line: first_write_line,
+                        message: "SQL write runs alongside a non-transactional job/webhook/audit call outside `ctx.db.begin()`, risking split-brain state".to_string(),
+                    });
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+fn scan_forbidden_mvc_layout(crate_dir: &Path, report: &mut SecurityReport) {
+    const FORBIDDEN_DIRS: &[&str] = &["models", "controllers", "repositories", "services"];
+    for base in [crate_dir.to_path_buf(), crate_dir.join("src")] {
+        for dir_name in FORBIDDEN_DIRS {
+            let candidate = base.join(dir_name);
+            if candidate.is_dir() {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "forbidden-mvc-layout",
+                    file: candidate,
+                    line: 1,
+                    message: format!(
+                        "forbidden MVC directory `{dir_name}/` breaks Slabs' self-contained Transaction Script isolation"
+                    ),
+                });
+            }
+        }
+    }
+    let central_routes = crate_dir.join("src/routes.rs");
+    if central_routes.is_file() {
+        report.findings.push(SecurityFinding {
+            severity: Severity::Error,
+            rule: "forbidden-mvc-layout",
+            file: central_routes,
+            line: 1,
+            message: "central `src/routes.rs` registry is forbidden; `slabs-build` discovers every `slabs/<feature>/<action>.rs` automatically".to_string(),
+        });
+    }
+}
+
+fn detect_cross_slab_import(code: &str) -> Option<String> {
+    // 1. Check `discovered_slabs::<segment>` — only `_`-prefixed top-level helpers (e.g. `_layout`) are allowed
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = code[search_from..].find("discovered_slabs::") {
+        let abs_pos = search_from + rel_pos;
+        let after = &code[abs_pos + "discovered_slabs::".len()..];
+        let trimmed = after.trim_start();
+        if let Some(bad) = first_non_helper_import_segment(trimmed) {
+            return Some(format!("discovered_slabs::{bad}"));
+        }
+        search_from = abs_pos + "discovered_slabs::".len();
+    }
+
+    // 2. Check `super::<segment>` — allow `super::_<helper>` and `super::super::_<helper>`, forbid sibling actions/features
+    let mut pos = 0usize;
+    while let Some(rel_pos) = code[pos..].find("super::") {
+        let abs_pos = pos + rel_pos;
+        let word_boundary = abs_pos == 0
+            || !code.as_bytes()[abs_pos - 1].is_ascii_alphanumeric()
+                && code.as_bytes()[abs_pos - 1] != b'_';
+        pos = abs_pos + "super::".len();
+        if !word_boundary {
+            continue;
+        }
+        let mut rest = code[pos..].trim_start();
+        let mut prefix = "super::".to_string();
+        while let Some(next) = rest.strip_prefix("super::") {
+            prefix.push_str("super::");
+            rest = next.trim_start();
+            pos = code.len().saturating_sub(rest.len());
+        }
+        if let Some(bad) = first_non_helper_import_segment(rest) {
+            return Some(format!("{prefix}{bad}"));
+        }
+    }
+
+    None
+}
+
+fn first_non_helper_import_segment(rest: &str) -> Option<String> {
+    if let Some(braced) = rest.strip_prefix('{') {
+        let inner = braced.split('}').next().unwrap_or(braced);
+        for item in inner.split(',') {
+            let seg = item.trim().split("::").next().unwrap_or("").trim();
+            if !seg.is_empty() && !seg.starts_with('_') && seg != "self" {
+                return Some(seg.to_string());
+            }
+        }
+        return None;
+    }
+
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() || ident.starts_with('_') || ident == "self" {
+        return None;
+    }
+    Some(ident)
+}
+
+fn leading_sql_keyword(sql: &str) -> Option<String> {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest
+                .split_once('\n')
+                .map_or("", |(_, tail)| tail)
+                .trim_start();
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest
+                .split_once("*/")
+                .map_or("", |(_, tail)| tail)
+                .trim_start();
+        } else {
+            break;
+        }
+    }
+    let kw: String = s
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    (!kw.is_empty()).then_some(kw)
+}
+
+fn is_write_sql(sql: &str) -> bool {
+    match leading_sql_keyword(sql).as_deref() {
+        Some("INSERT" | "UPDATE" | "DELETE" | "REPLACE") => true,
+        Some("WITH") => tokenize_sql_words(sql).into_iter().any(|w| {
+            matches!(
+                w.to_ascii_uppercase().as_str(),
+                "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn is_pure_read_sql(sql: &str) -> bool {
+    match leading_sql_keyword(sql).as_deref() {
+        Some("SELECT") => true,
+        Some("WITH") => !is_write_sql(sql),
+        _ => false,
+    }
 }
 
 fn route_has_path_param(route_path: &str) -> bool {
@@ -11289,5 +11764,428 @@ async fn handle(ctx: AppCtx) {}
         assert!(run_manifest(&tmp, false, None, None, true).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scaffold_app_generates_clippy_guardrails_and_strict_lints() {
+        let tmp = temp_test_dir("scaffold_clippy_guardrails");
+        scaffold_app("guardrail_demo", &tmp).unwrap();
+
+        let cargo_toml = fs::read_to_string(tmp.join("Cargo.toml")).unwrap();
+        for expected in [
+            "unsafe_code = \"forbid\"",
+            "unwrap_used = \"deny\"",
+            "expect_used = \"deny\"",
+            "panic = \"deny\"",
+            "indexing_slicing = \"deny\"",
+            "print_stdout = \"deny\"",
+            "allow_attributes_without_reason = \"deny\"",
+            "disallowed_methods = \"deny\"",
+            "disallowed_types = \"deny\"",
+        ] {
+            assert!(
+                cargo_toml.contains(expected),
+                "Cargo.toml missing guardrail `{expected}`"
+            );
+        }
+
+        let clippy_toml = fs::read_to_string(tmp.join("clippy.toml")).unwrap();
+        for expected in [
+            "allow-unwrap-in-tests = true",
+            "allow-expect-in-tests = true",
+            "allow-indexing-slicing-in-tests = true",
+            "std::thread::sleep",
+            "std::fs::read_to_string",
+            "tokio::task::spawn",
+            "sqlx::Pool::connect",
+            "sqlx::Pool::begin",
+            "slabs_db::Db::pool",
+            "sqlx::sqlite::SqlitePoolOptions",
+            "Run: slabs docs read sqlite-wal",
+            "Run: slabs docs read transactions-and-jobs",
+        ] {
+            assert!(
+                clippy_toml.contains(expected),
+                "clippy.toml missing `{expected}`"
+            );
+        }
+
+        let report = scan_security(&tmp, false).unwrap();
+        assert_eq!(
+            report.error_count(),
+            0,
+            "fresh scaffold had security errors: {:?}",
+            report.findings
+        );
+        assert_eq!(
+            report.warning_count(),
+            0,
+            "fresh scaffold had security warnings: {:?}",
+            report.findings
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dune_guardrails_reject_cross_slab_imports_but_allow_underscore_helpers() {
+        let tmp = temp_test_dir("dune_cross_slab_imports");
+        fs::create_dir_all(tmp.join("slabs/cards")).unwrap();
+
+        // Allowed: top-level `_layout` and feature-local `_helpers`
+        let clean = tmp.join("slabs/cards/create_card.rs");
+        fs::write(
+            &clean,
+            r#"
+use crate::discovered_slabs::_layout;
+use super::_helpers;
+use super::super::_layout as root_layout;
+
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/cards", handle).name("cards.create_card").public()
+}
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut clean_report = SecurityReport::default();
+        scan_rust_file(&clean, FileArea::Slabs, None, &mut clean_report).unwrap();
+        assert!(
+            !clean_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "cross-slab-import"),
+            "underscore helpers should be allowed: {:?}",
+            clean_report.findings
+        );
+
+        // Forbidden: cross-feature import, sibling action import, and braced sibling import
+        let bad = tmp.join("slabs/cards/bad_import.rs");
+        fs::write(
+            &bad,
+            r#"
+use crate::discovered_slabs::boards::list_boards;
+use super::create_card;
+use super::{_helpers, list_cards};
+
+pub fn slab() -> SlabDef {
+    SlabDef::get("/api/cards/bad", handle).name("cards.bad").public()
+}
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut bad_report = SecurityReport::default();
+        scan_rust_file(&bad, FileArea::Slabs, None, &mut bad_report).unwrap();
+        let cross_hits: Vec<_> = bad_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "cross-slab-import" && f.severity == Severity::Error)
+            .collect();
+        assert_eq!(
+            cross_hits.len(),
+            3,
+            "expected 3 cross-slab-import errors: {:?}",
+            bad_report.findings
+        );
+        let rendered = format_security_report(&bad_report, true);
+        assert!(rendered.contains("Run: slabs docs read directory-structure"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dune_guardrails_reject_forbidden_mvc_directories_and_routes_file() {
+        let tmp = temp_test_dir("dune_forbidden_mvc");
+        scaffold_app("mvc_check", &tmp).unwrap();
+        fs::create_dir_all(tmp.join("src/services")).unwrap();
+        fs::create_dir_all(tmp.join("models")).unwrap();
+        fs::write(tmp.join("src/routes.rs"), "// central routes\n").unwrap();
+
+        let report = scan_security(&tmp, false).unwrap();
+        let mvc_hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "forbidden-mvc-layout" && f.severity == Severity::Error)
+            .collect();
+        assert_eq!(
+            mvc_hits.len(),
+            3,
+            "expected 3 forbidden-mvc-layout errors: {:?}",
+            report.findings
+        );
+        let rendered = format_security_report(&report, true);
+        assert!(rendered.contains("Run: slabs docs read directory-structure"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dune_guardrails_reject_bare_allow_and_multi_route_slabs() {
+        let tmp = temp_test_dir("dune_allow_and_multi_route");
+        fs::create_dir_all(tmp.join("slabs/items")).unwrap();
+
+        let bad = tmp.join("slabs/items/multi.rs");
+        fs::write(
+            &bad,
+            r#"
+#[allow(dead_code)]
+fn helper() {}
+
+pub fn slab() -> SlabDef {
+    let _other = SlabDef::get("/a", handle).public();
+    SlabDef::post("/b", handle).public()
+}
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    #[allow(dead_code)]
+    fn test_helper() {}
+}
+"#,
+        )
+        .unwrap();
+
+        let mut report = SecurityReport::default();
+        scan_rust_file(&bad, FileArea::Slabs, None, &mut report).unwrap();
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "bare-allow-in-slab")
+                .count(),
+            1,
+            "expected exactly 1 non-test bare-allow-in-slab error: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == "multi-route-slab" && f.severity == Severity::Error),
+            "expected multi-route-slab error: {:?}",
+            report.findings
+        );
+        let rendered = format_security_report(&report, true);
+        assert!(rendered.contains("Run: slabs docs read principles"));
+        assert!(rendered.contains("Run: slabs docs read routing-and-slabs"));
+
+        // `#[expect(..., reason = "...")]` is permitted
+        let expected_ok = tmp.join("slabs/items/single.rs");
+        fs::write(
+            &expected_ok,
+            r#"
+#[expect(dead_code, reason = "explicitly documented expectation")]
+fn helper() {}
+
+pub fn slab() -> SlabDef {
+    SlabDef::get("/a", handle).public()
+}
+async fn handle() {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok() {}
+}
+"#,
+        )
+        .unwrap();
+        let mut ok_report = SecurityReport::default();
+        scan_rust_file(&expected_ok, FileArea::Slabs, None, &mut ok_report).unwrap();
+        assert_eq!(ok_report.error_count(), 0, "{:?}", ok_report.findings);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dune_guardrails_enforce_sqlite_wal_pools_and_transactions() {
+        let tmp = temp_test_dir("dune_sqlite_wal_tx");
+        fs::create_dir_all(tmp.join("slabs/cards")).unwrap();
+
+        // 1. Write on reader pool + read on writer pool
+        let wrong_pools = tmp.join("slabs/cards/wrong_pools.rs");
+        fs::write(
+            &wrong_pools,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/cards/wrong", handle).public()
+}
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("INSERT INTO cards (id) VALUES (?)")
+        .bind("crd_1")
+        .execute(ctx.db.reader())
+        .await;
+    let _ = sqlx::query("SELECT id FROM cards")
+        .fetch_all(ctx.db.writer())
+        .await;
+}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"#,
+        )
+        .unwrap();
+        let mut r1 = SecurityReport::default();
+        scan_rust_file(&wrong_pools, FileArea::Slabs, None, &mut r1).unwrap();
+        assert!(
+            r1.findings
+                .iter()
+                .any(|f| f.rule == "write-on-reader-pool" && f.severity == Severity::Error),
+            "expected write-on-reader-pool error: {:?}",
+            r1.findings
+        );
+        assert!(
+            r1.findings
+                .iter()
+                .any(|f| f.rule == "select-on-writer-pool" && f.severity == Severity::Warning),
+            "expected select-on-writer-pool warning: {:?}",
+            r1.findings
+        );
+
+        // 2. Multi-write without ctx.db.begin()
+        let multi_write = tmp.join("slabs/cards/multi_write.rs");
+        fs::write(
+            &multi_write,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/cards/multi", handle).public()
+}
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("INSERT INTO cards (id) VALUES (?)")
+        .bind("crd_1")
+        .execute(ctx.db.writer())
+        .await;
+    let _ = sqlx::query("UPDATE boards SET card_count = card_count + 1 WHERE id = ?")
+        .bind("brd_1")
+        .execute(ctx.db.writer())
+        .await;
+}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"#,
+        )
+        .unwrap();
+        let mut r2 = SecurityReport::default();
+        scan_rust_file(&multi_write, FileArea::Slabs, None, &mut r2).unwrap();
+        assert!(
+            r2.findings
+                .iter()
+                .any(|f| f.rule == "untransacted-multi-write" && f.severity == Severity::Error),
+            "expected untransacted-multi-write error: {:?}",
+            r2.findings
+        );
+
+        // 3. Write + non-transactional ctx.jobs.enqueue() without ctx.db.begin()
+        let write_plus_job = tmp.join("slabs/cards/write_plus_job.rs");
+        fs::write(
+            &write_plus_job,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/cards/job", handle).public()
+}
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query("INSERT INTO cards (id) VALUES (?)")
+        .bind("crd_1")
+        .execute(ctx.db.writer())
+        .await;
+    let _ = ctx.jobs.enqueue("notify", serde_json::json!({})).await;
+}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"#,
+        )
+        .unwrap();
+        let mut r3 = SecurityReport::default();
+        scan_rust_file(&write_plus_job, FileArea::Slabs, None, &mut r3).unwrap();
+        assert!(
+            r3.findings
+                .iter()
+                .any(|f| f.rule == "untransacted-multi-write" && f.severity == Severity::Error),
+            "expected untransacted-multi-write error for write + enqueue: {:?}",
+            r3.findings
+        );
+
+        // 4. Proper BEGIN IMMEDIATE transaction with enqueue_in_tx passes cleanly
+        let clean_tx = tmp.join("slabs/cards/clean_tx.rs");
+        fs::write(
+            &clean_tx,
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/api/cards/clean", handle).public()
+}
+async fn handle(ctx: AppCtx) {
+    let mut tx = ctx.db.begin().await.unwrap_or_else(|_| unreachable!());
+    let _ = sqlx::query("INSERT INTO cards (id) VALUES (?)")
+        .bind("crd_1")
+        .execute(&mut *tx)
+        .await;
+    let _ = ctx.jobs.enqueue_in_tx(&mut tx, "notify", serde_json::json!({})).await;
+    let _ = tx.commit().await;
+}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"#,
+        )
+        .unwrap();
+        let mut r4 = SecurityReport::default();
+        scan_rust_file(&clean_tx, FileArea::Slabs, None, &mut r4).unwrap();
+        assert_eq!(r4.error_count(), 0, "{:?}", r4.findings);
+        assert_eq!(r4.warning_count(), 0, "{:?}", r4.findings);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn all_rule_guidance_doc_topics_resolve_in_bundled_docs() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let docs_dir = workspace_root.join("crates/slabs/docs");
+
+        let rules = [
+            "sql-injection",
+            "raw-html",
+            "unsafe-code",
+            "hardcoded-secret",
+            "panic-hazard",
+            "missing-test",
+            "master-key-reuse",
+            "ws-missing-origin-check",
+            "unsafe-blob-response",
+            "template-attr-injection",
+            "service-worker-origin",
+            "password-timing-enum",
+            "session-fixation",
+            "possible-idor",
+            "missing-auth-guard",
+            "forbidden-mvc-layout",
+            "cross-slab-import",
+            "multi-route-slab",
+            "bare-allow-in-slab",
+            "write-on-reader-pool",
+            "select-on-writer-pool",
+            "untransacted-multi-write",
+        ];
+
+        for rule in rules {
+            let (fix, topic) = rule_guidance(rule);
+            assert!(!fix.is_empty(), "empty fix for rule `{rule}`");
+            let resolved = find_bundled_doc_file(&docs_dir, Some(topic));
+            assert!(
+                resolved.is_ok(),
+                "rule `{rule}` references unknown bundled doc topic `{topic}`: {resolved:?}"
+            );
+        }
     }
 }
