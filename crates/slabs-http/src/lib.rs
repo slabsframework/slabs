@@ -52,7 +52,9 @@
 use axum::{
     body::Bytes,
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, Request, State,
+        rejection::{FormRejection, JsonRejection, QueryRejection},
+        ConnectInfo, DefaultBodyLimit, Form, FromRequest, FromRequestParts, MatchedPath, Path,
+        Query, Request, State,
     },
     handler::Handler,
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
@@ -64,7 +66,7 @@ use axum::{
 use chrono::{SecondsFormat, Utc};
 use futures_util::{future::BoxFuture, FutureExt as _};
 use hmac::{Hmac, Mac as _};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use slabs_assets::Assets;
@@ -248,6 +250,144 @@ impl FromRequestParts<AppCtx> for ClientIp {
         } else {
             Ok(Self(ip))
         })
+    }
+}
+
+/// JSON body extractor that converts Axum rejections into Slabs' structured [`SlabError`] JSON envelope.
+///
+/// Maps data/deserialization mismatches to HTTP `422` (`validation_error`) and syntax/content-type
+/// failures to HTTP `400` (`bad_request`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlabJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for SlabJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = SlabError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(JsonRejection::JsonDataError(err)) => {
+                Err(SlabError::validation("body", err.body_text()))
+            }
+            Err(err) => Err(SlabError::bad_request(err.body_text())),
+        }
+    }
+}
+
+/// URL-encoded form extractor that converts Axum rejections into Slabs' structured [`SlabError`] envelope.
+///
+/// Maps deserialization failures to HTTP `422` (`validation_error`) and content-type/body failures
+/// to HTTP `400` (`bad_request`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlabForm<T>(pub T);
+
+impl<S, T> FromRequest<S> for SlabForm<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = SlabError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Form::<T>::from_request(req, state).await {
+            Ok(Form(value)) => Ok(Self(value)),
+            Err(
+                err @ (FormRejection::FailedToDeserializeForm(_)
+                | FormRejection::FailedToDeserializeFormBody(_)),
+            ) => Err(SlabError::validation("form", err.body_text())),
+            Err(err) => Err(SlabError::bad_request(err.body_text())),
+        }
+    }
+}
+
+/// Query-string extractor that converts Axum rejections into Slabs' structured [`SlabError::BadRequest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlabQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for SlabQuery<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = SlabError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(err) => Err(map_query_rejection(&err)),
+        }
+    }
+}
+
+fn map_query_rejection(err: &QueryRejection) -> SlabError {
+    SlabError::bad_request(err.body_text())
+}
+
+/// Returns `true` when the client prefers JSON over HTML based on `Accept` and `HX-Request` headers.
+///
+/// HTMX requests (`HX-Request: true`) always return `false` so fragment swaps receive HTML.
+#[must_use]
+pub fn wants_json(headers: &HeaderMap) -> bool {
+    if headers
+        .get("hx-request")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let lower = accept.to_ascii_lowercase();
+    let Some(json_pos) = lower.find("application/json") else {
+        return false;
+    };
+    match lower.find("text/html") {
+        Some(html_pos) => json_pos < html_pos,
+        None => true,
+    }
+}
+
+/// Content-negotiated response returning either server-rendered Maud HTML or JSON from one slab.
+///
+/// Use this to keep write state machines and security guards in one file instead of duplicating
+/// them across separate HTML and JSON endpoints.
+#[derive(Debug)]
+pub enum HtmlOrJson<T> {
+    /// Server-rendered Maud HTML response (`text/html; charset=utf-8`).
+    Html(slabs_html::Markup),
+    /// Serialized JSON response (`application/json`).
+    Json(T),
+}
+
+impl<T> HtmlOrJson<T> {
+    /// Evaluate `json_fn` when [`wants_json`] is `true`, otherwise evaluate `html_fn`.
+    pub fn negotiate(
+        headers: &HeaderMap,
+        html_fn: impl FnOnce() -> slabs_html::Markup,
+        json_fn: impl FnOnce() -> T,
+    ) -> Self {
+        if wants_json(headers) {
+            Self::Json(json_fn())
+        } else {
+            Self::Html(html_fn())
+        }
+    }
+}
+
+impl<T: Serialize> IntoResponse for HtmlOrJson<T> {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Html(markup) => markup.into_response(),
+            Self::Json(value) => Json(value).into_response(),
+        }
     }
 }
 
@@ -3898,5 +4038,148 @@ mod tests {
         let public_slab = SlabDef::get("/public", ok).name("demo.public").public();
         assert!(public_slab.public);
         assert!(public_slab.meta().public);
+    }
+
+    #[tokio::test]
+    async fn structured_extractors_return_slab_error_json_envelopes() {
+        #[derive(Deserialize)]
+        struct ItemInput {
+            name: String,
+            count: u32,
+        }
+
+        async fn json_handler(SlabJson(input): SlabJson<ItemInput>) -> SlabResult<String> {
+            Ok(format!("{}:{}", input.name, input.count))
+        }
+
+        async fn form_handler(SlabForm(input): SlabForm<ItemInput>) -> SlabResult<String> {
+            Ok(format!("{}:{}", input.name, input.count))
+        }
+
+        async fn query_handler(SlabQuery(input): SlabQuery<ItemInput>) -> SlabResult<String> {
+            Ok(format!("{}:{}", input.name, input.count))
+        }
+
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_extractors_{}",
+            slabs_core::id::new("dir")
+        ));
+        let ctx = test_ctx(AppConfig::for_test("extractors", storage_dir.clone())).await;
+        let router = build_router(
+            ctx,
+            vec![
+                SlabDef::post("/t/json", json_handler).public().skip_csrf(),
+                SlabDef::post("/t/form", form_handler).public().skip_csrf(),
+                SlabDef::get("/t/query", query_handler).public(),
+            ],
+            &[],
+        );
+
+        // 1. JSON missing field -> 422 structured JSON validation_error
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/t/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"name":"card"}"#))
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "validation_error");
+
+        // 2. JSON syntax error -> 400 structured JSON bad_request
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/t/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{not json"))
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "bad_request");
+
+        // 3. Form deserialization failure -> 422 structured JSON validation_error
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/t/form")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("name=card&count=not_a_number"))
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "validation_error");
+
+        // 4. Query deserialization failure -> 400 structured JSON bad_request
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/t/query?name=card&count=bad")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "bad_request");
+
+        // 5. Valid JSON succeeds
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/t/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"name":"card","count":3}"#))
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+        assert_eq!(text, "card:3");
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn wants_json_and_html_or_json_negotiate_cleanly() {
+        let mut h = HeaderMap::new();
+        assert!(!wants_json(&h));
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        assert!(wants_json(&h));
+
+        // HTMX requests always get HTML even if Accept lists JSON
+        h.insert("hx-request", HeaderValue::from_static("true"));
+        assert!(!wants_json(&h));
+
+        let mut browser = HeaderMap::new();
+        browser.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html, application/json;q=0.9"),
+        );
+        assert!(!wants_json(&browser));
+
+        let mut api = HeaderMap::new();
+        api.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/html;q=0.5"),
+        );
+        assert!(wants_json(&api));
+
+        let resp = HtmlOrJson::negotiate(
+            &api,
+            || unreachable!("html branch must not run for JSON request"),
+            || json!({ "ok": true }),
+        )
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
     }
 }

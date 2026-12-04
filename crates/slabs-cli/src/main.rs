@@ -192,6 +192,28 @@ enum Commands {
         #[command(subcommand)]
         action: DocsAction,
     },
+    /// List or execute discovered background jobs (`jobs/*.rs`) as one-off CLI tasks
+    Job {
+        #[command(subcommand)]
+        action: JobAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum JobAction {
+    /// List discovered jobs under `jobs/*.rs`
+    List,
+    /// Execute a single discovered job once with full `AppCtx` and exit
+    Run {
+        /// Registered job name (for example `cleanup_sessions`)
+        name: String,
+        /// Optional JSON payload passed to the job handler (defaults to `{}`)
+        #[arg(long, default_value = "{}")]
+        payload: String,
+        /// Cargo package name (inferred from `<app_dir>/Cargo.toml` if omitted)
+        #[arg(long, short)]
+        package: Option<String>,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -742,6 +764,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let target = find_bundled_doc_file(&docs_dir, topic.as_deref())?;
                 let content = fs::read_to_string(&target)?;
                 print!("{content}");
+            }
+        },
+        Commands::Job { action } => match action {
+            JobAction::List => {
+                let jobs = discover_cli_jobs(&cli.app_dir)?;
+                if jobs.is_empty() {
+                    println!("No jobs found under {}/jobs/", cli.app_dir.display());
+                } else {
+                    for job in jobs {
+                        let rel = job
+                            .file
+                            .strip_prefix(&cli.app_dir)
+                            .unwrap_or(&job.file)
+                            .display()
+                            .to_string();
+                        if job.scheduled {
+                            println!("{}\t{rel}\t[scheduled]", job.name);
+                        } else {
+                            println!("{}\t{rel}", job.name);
+                        }
+                    }
+                }
+            }
+            JobAction::Run {
+                name,
+                payload,
+                package,
+            } => {
+                run_job_cli(&cli.app_dir, &name, &payload, package).await?;
             }
         },
     }
@@ -5167,6 +5218,14 @@ fn rule_guidance(rule: &str) -> (&'static str, &'static str) {
             "replace fixed test sleeps with `app.advance_time(duration)` (for sessions/cache/delayed jobs) or `slabs::test::eventually(timeout, || async { ... })` (or add `// slabs:allow-test-sleep: <reason>`)",
             "development",
         ),
+        "duplicate-route" => (
+            "give each discovered slab a unique `(HTTP method, path)` or merge content negotiation (`HtmlOrJson`) into one slab",
+            "routing-and-slabs",
+        ),
+        "broken-htmx-target" => (
+            "point the HTMX attribute to an existing discovered slab route (prefer typed `routes::<feature>::<action>(...)`) or add `// slabs:allow-htmx-target: <reason>`",
+            "html-and-frontend",
+        ),
         _ => (
             "review the rule violation and apply the recommended AppCtx helper",
             "principles",
@@ -5320,8 +5379,15 @@ fn scan_security(
             }
         }
 
+        let mut slab_files: Vec<PathBuf> = Vec::new();
         for (file, area) in scan_targets {
+            if area == FileArea::Slabs {
+                slab_files.push(file.clone());
+            }
             scan_rust_file(&file, area, pkg_name.as_deref(), &mut report)?;
+        }
+        if !slab_files.is_empty() {
+            scan_route_contracts(&crate_dir, &slab_files, &mut report)?;
         }
     }
 
@@ -6038,6 +6104,208 @@ fn scan_junk_drawer_modules(crate_dir: &Path, report: &mut SecurityReport) {
     }
 }
 
+fn normalize_route_for_collision(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    let segments: Vec<&str> = trimmed
+        .trim_matches('/')
+        .split('/')
+        .map(|seg| {
+            if seg.starts_with("{*") && seg.ends_with('}') {
+                "{*}"
+            } else if seg.starts_with('{') && seg.ends_with('}') {
+                "{}"
+            } else {
+                seg
+            }
+        })
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
+fn route_matches_target(route_path: &str, target_path: &str) -> bool {
+    let route_trimmed = route_path.trim().trim_matches('/');
+    let target_trimmed = target_path.trim().trim_matches('/');
+    if route_trimmed.is_empty() && target_trimmed.is_empty() {
+        return true;
+    }
+    let route_segs: Vec<&str> = if route_trimmed.is_empty() {
+        Vec::new()
+    } else {
+        route_trimmed.split('/').collect()
+    };
+    let target_segs: Vec<&str> = if target_trimmed.is_empty() {
+        Vec::new()
+    } else {
+        target_trimmed.split('/').collect()
+    };
+
+    for (idx, r_seg) in route_segs.iter().enumerate() {
+        if r_seg.starts_with("{*") && r_seg.ends_with('}') {
+            return idx < target_segs.len();
+        }
+        let Some(t_seg) = target_segs.get(idx) else {
+            return false;
+        };
+        if r_seg.starts_with('{') && r_seg.ends_with('}') {
+            if t_seg.is_empty() {
+                return false;
+            }
+        } else if r_seg != t_seg {
+            return false;
+        }
+    }
+    route_segs.len() == target_segs.len()
+}
+
+fn is_builtin_or_ignored_htmx_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/health/live" | "/health/ready" | "/manifest.webmanifest" | "/sw.js"
+    ) || path.starts_with("/_slabs/")
+        || path.starts_with("/assets/")
+}
+
+fn extract_static_htmx_targets_from_line(line: &str) -> Vec<(&'static str, &'static str, String)> {
+    const ATTRS: &[(&str, &str)] = &[
+        ("hx-get=\"", "GET"),
+        ("hx-post=\"", "POST"),
+        ("hx-put=\"", "PUT"),
+        ("hx-patch=\"", "PATCH"),
+        ("hx-delete=\"", "DELETE"),
+    ];
+    let mut found = Vec::new();
+    for &(prefix, method) in ATTRS {
+        let mut search_from = 0usize;
+        while let Some(rel) = line[search_from..].find(prefix) {
+            let start = search_from + rel + prefix.len();
+            if let Some(end_rel) = line[start..].find('"') {
+                let raw_val = &line[start..start + end_rel];
+                if raw_val.starts_with('/')
+                    && !raw_val.contains('{')
+                    && !raw_val.contains('}')
+                    && !raw_val.contains('$')
+                    && !raw_val.contains('\\')
+                {
+                    let attr = prefix.trim_end_matches("=\"");
+                    found.push((attr, method, raw_val.to_string()));
+                }
+                search_from = start + end_rel + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn scan_route_contracts(
+    crate_dir: &Path,
+    slab_files: &[PathBuf],
+    report: &mut SecurityReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut seen_routes: BTreeMap<(String, String), (PathBuf, String)> = BTreeMap::new();
+    let mut registered_routes: Vec<(String, String)> = Vec::new();
+
+    let mut file_contents: Vec<(&PathBuf, String)> = Vec::with_capacity(slab_files.len());
+    for file in slab_files {
+        let content = fs::read_to_string(file)?;
+        if is_discovered_slab_file(file) {
+            let calls = extract_call_first_string_arg(
+                &content,
+                &[
+                    "SlabDef::get",
+                    "SlabDef::post",
+                    "SlabDef::put",
+                    "SlabDef::patch",
+                    "SlabDef::delete",
+                ],
+            );
+            for (pat, raw_path) in calls {
+                let method = match pat.as_str() {
+                    "SlabDef::get" => "GET",
+                    "SlabDef::post" => "POST",
+                    "SlabDef::put" => "PUT",
+                    "SlabDef::patch" => "PATCH",
+                    "SlabDef::delete" => "DELETE",
+                    _ => continue,
+                };
+                let normalized = normalize_route_for_collision(&raw_path);
+                let key = (method.to_string(), normalized);
+                if let Some((existing_path, _)) = seen_routes.get(&key) {
+                    let existing_rel = existing_path
+                        .strip_prefix(crate_dir)
+                        .unwrap_or(existing_path)
+                        .display()
+                        .to_string();
+                    let line_num = content
+                        .lines()
+                        .position(|l| l.contains(&pat))
+                        .map_or(1, |i| i + 1);
+                    report.findings.push(SecurityFinding {
+                        severity: Severity::Error,
+                        rule: "duplicate-route",
+                        file: file.clone(),
+                        line: line_num,
+                        message: format!(
+                            "duplicate route `{method} {raw_path}` conflicts with `{existing_rel}` and will panic at router startup"
+                        ),
+                    });
+                } else {
+                    seen_routes.insert(key, (file.clone(), raw_path.clone()));
+                }
+                registered_routes.push((method.to_string(), raw_path));
+            }
+        }
+        file_contents.push((file, content));
+    }
+
+    if registered_routes.is_empty() {
+        return Ok(());
+    }
+
+    for (file, content) in &file_contents {
+        let test_lines = compute_cfg_test_lines(content);
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, &raw_line) in lines.iter().enumerate() {
+            let line_no = idx + 1;
+            if test_lines.get(idx).copied().unwrap_or(false) || raw_line.trim().starts_with("//") {
+                continue;
+            }
+            let allow_marker = "// slabs:allow-htmx-target:";
+            let has_allow = raw_line.contains(allow_marker)
+                || (idx > 0 && lines[idx - 1].contains(allow_marker));
+            if has_allow {
+                continue;
+            }
+            for (attr, method, raw_url) in extract_static_htmx_targets_from_line(raw_line) {
+                let target_path = raw_url.split(['?', '#']).next().unwrap_or(raw_url.as_str());
+                if is_builtin_or_ignored_htmx_path(target_path) {
+                    continue;
+                }
+                let matched = registered_routes
+                    .iter()
+                    .any(|(rm, rp)| rm == method && route_matches_target(rp, target_path));
+                if !matched {
+                    report.findings.push(SecurityFinding {
+                        severity: Severity::Warning,
+                        rule: "broken-htmx-target",
+                        file: (*file).clone(),
+                        line: line_no,
+                        message: format!(
+                            "HTMX target `{attr}=\"{raw_url}\"` does not match any discovered {method} slab route (prefer typed `routes::<feature>::<action>(...)` or add `// slabs:allow-htmx-target: <reason>`)"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn detect_cross_slab_import(code: &str) -> Option<String> {
     // 1. Check `discovered_slabs::<segment>` — only `_`-prefixed top-level helpers (e.g. `_layout`) are allowed
     let mut search_from = 0usize;
@@ -6752,6 +7020,116 @@ async fn run_tailwind(app_dir: &Path, watch: bool) -> Result<(), Box<dyn std::er
         return Err(format!("tailwindcss exited with status {status}").into());
     }
     println!("Compiled Tailwind CSS -> {}", output.display());
+    Ok(())
+}
+
+#[derive(Debug)]
+struct DiscoveredCliJob {
+    name: String,
+    file: PathBuf,
+    scheduled: bool,
+}
+
+fn discover_cli_jobs(app_dir: &Path) -> Result<Vec<DiscoveredCliJob>, Box<dyn std::error::Error>> {
+    let jobs_dir = app_dir.join("jobs");
+    if !jobs_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&jobs_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s != "mod" && !s.starts_with('_'))
+        })
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for file in files {
+        let src = fs::read_to_string(&file)?;
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let registered_name = extract_call_first_string_arg(&src, &["JobDef::new"])
+            .into_iter()
+            .next()
+            .map_or(stem, |(_, name)| name);
+        let non_test = non_test_code_string(&src);
+        let has_schedule = non_test.contains("pub fn schedule(");
+        out.push(DiscoveredCliJob {
+            name: registered_name,
+            file,
+            scheduled: has_schedule,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_job_run_request(
+    app_dir: &Path,
+    name: &str,
+    payload: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("job name must not be empty".into());
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(payload).map_err(|e| format!("invalid --payload JSON: {e}"))?;
+    let canonical_payload = serde_json::to_string(&parsed)?;
+
+    let jobs = discover_cli_jobs(app_dir)?;
+    if !jobs.is_empty() && !jobs.iter().any(|j| j.name == trimmed) {
+        let available = jobs
+            .iter()
+            .map(|j| j.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "unknown job `{trimmed}` under {}/jobs/ (available: {available})",
+            app_dir.display()
+        )
+        .into());
+    }
+    Ok(canonical_payload)
+}
+
+async fn run_job_cli(
+    app_dir: &Path,
+    name: &str,
+    payload: &str,
+    package: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let canonical_payload = validate_job_run_request(app_dir, name, payload)?;
+    let pkg = match package {
+        Some(p) => {
+            validate_app_name(&p)?;
+            p
+        }
+        None => infer_package_name(app_dir)?,
+    };
+
+    let status = Command::new("cargo")
+        .args(["run", "-p", &pkg])
+        .current_dir(app_dir)
+        .env("SLABS_RUN_JOB", name.trim())
+        .env("SLABS_RUN_JOB_PAYLOAD", &canonical_payload)
+        .status()
+        .await?;
+
+    if !status.success() {
+        return Err(format!(
+            "`slabs job run {}` failed with status {status}",
+            name.trim()
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -12359,6 +12737,8 @@ mod tests { #[test] fn ok() {} }
             "junk-drawer-module",
             "oversized-slab",
             "test-sleep",
+            "duplicate-route",
+            "broken-htmx-target",
         ];
 
         for rule in rules {
@@ -12478,6 +12858,114 @@ mod tests {
             "expected exactly 1 unannotated test-sleep warning: {:?}",
             sleep_report.findings
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn route_contracts_catch_duplicate_routes_and_broken_htmx_targets() {
+        let tmp = temp_test_dir("route_contracts");
+        scaffold_app("contracts_demo", &tmp).unwrap();
+        fs::create_dir_all(tmp.join("slabs/cards")).unwrap();
+
+        fs::write(
+            tmp.join("slabs/cards/show_card.rs"),
+            r##"
+pub fn slab() -> SlabDef { SlabDef::get("/cards/{id}", handle).public() }
+async fn handle() {
+    let _html = r#"<div hx-post="/cards/42/archive" hx-delete="/cards/missing/nope"></div>"#;
+}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"##,
+        )
+        .unwrap();
+
+        // Collides with /cards/{id} even with a different param name
+        fs::write(
+            tmp.join("slabs/cards/show_card_dup.rs"),
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/cards/{card_id}", handle).public() }
+async fn handle() {}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"#,
+        )
+        .unwrap();
+
+        // Matches hx-post="/cards/42/archive"
+        fs::write(
+            tmp.join("slabs/cards/archive_card.rs"),
+            r#"
+pub fn slab() -> SlabDef { SlabDef::post("/cards/{card_id}/archive", handle).public() }
+async fn handle() {}
+#[cfg(test)]
+mod tests { #[test] fn ok() {} }
+"#,
+        )
+        .unwrap();
+
+        let report = scan_security(&tmp, false).unwrap();
+        let dup_hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "duplicate-route" && f.severity == Severity::Error)
+            .collect();
+        assert_eq!(
+            dup_hits.len(),
+            1,
+            "expected 1 duplicate-route error: {:?}",
+            report.findings
+        );
+
+        let htmx_hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "broken-htmx-target" && f.severity == Severity::Warning)
+            .collect();
+        assert_eq!(
+            htmx_hits.len(),
+            1,
+            "expected 1 broken-htmx-target warning (only hx-delete missing): {:?}",
+            report.findings
+        );
+        assert!(htmx_hits[0].message.contains("/cards/missing/nope"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_job_discovery_and_run_validation_work() {
+        let tmp = temp_test_dir("cli_job_run");
+        fs::create_dir_all(tmp.join("jobs")).unwrap();
+        fs::write(
+            tmp.join("jobs/cleanup_sessions.rs"),
+            r#"
+pub fn job() -> JobDef {
+    JobDef::new("sessions.cleanup", run)
+}
+pub fn schedule() -> ScheduleDef {
+    ScheduleDef::every(std::time::Duration::from_secs(60), "sessions.cleanup", serde_json::json!({}))
+}
+async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok(()) }
+"#,
+        )
+        .unwrap();
+
+        let jobs = discover_cli_jobs(&tmp).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "sessions.cleanup");
+        assert!(jobs[0].scheduled, "expected schedule() to be detected");
+
+        let ok_payload =
+            validate_job_run_request(&tmp, "sessions.cleanup", r#"{"dry_run":true}"#).unwrap();
+        assert_eq!(ok_payload, r#"{"dry_run":true}"#);
+
+        assert!(validate_job_run_request(&tmp, "sessions.cleanup", "{bad json").is_err());
+        let unknown_err = validate_job_run_request(&tmp, "missing_job", "{}")
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("sessions.cleanup"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

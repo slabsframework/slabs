@@ -67,10 +67,12 @@ pub use slabs_db::{
     AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord, Incidents,
     Pagination, WalCheckpointStats,
 };
-pub use slabs_html::{json_script, redirect_external, Flash, FlashKind, Page, Theme};
+pub use slabs_html::{
+    error_summary, field_error, json_script, redirect_external, Flash, FlashKind, Page, Theme,
+};
 pub use slabs_http::{
-    build_router, client_ip, AppCtx, ClientIp, JobDef, JobRegistry, RateLimiter, ScheduleDef,
-    SlabDef,
+    build_router, client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, JobRegistry,
+    RateLimiter, ScheduleDef, SlabDef, SlabForm, SlabJson, SlabQuery,
 };
 pub use slabs_realtime::{
     format_ws_envelope, validate_ws_origin, PresenceEntry, PresenceGuard, WsPeer, WsStream,
@@ -91,9 +93,13 @@ pub mod prelude {
         Incidents, Pagination, QueryBuilder,
     };
     pub use slabs_html::{
-        self as html, html as maud, htmx, json_script, redirect_external, Flash, FlashKind, Markup,
+        self as html, error_summary, field_error, html as maud, htmx, json_script,
+        redirect_external, Flash, FlashKind, Markup,
     };
-    pub use slabs_http::{client_ip, AppCtx, ClientIp, JobDef, ScheduleDef, SlabDef};
+    pub use slabs_http::{
+        client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ScheduleDef, SlabDef,
+        SlabForm, SlabJson, SlabQuery,
+    };
     pub use slabs_mail::Email;
     pub use slabs_realtime::{
         format_ws_envelope, validate_ws_origin, PresenceEntry, PresenceGuard, WsPeer, WsStream,
@@ -155,15 +161,51 @@ impl SlabsApp {
         self
     }
 
+    /// Execute a single registered background job immediately with `payload` and close the database cleanly.
+    ///
+    /// Useful for one-off maintenance backfills and operational CLI tasks (`slabs job run <name>`).
+    pub async fn run_job_now(self, job_name: &str, payload: serde_json::Value) -> SlabResult<()> {
+        tracing::info!(
+            app = %self.ctx.config.app_name,
+            job = %job_name,
+            "running one-off slabs job"
+        );
+        let result = self
+            .job_registry
+            .run_now(&self.ctx, job_name, payload)
+            .await;
+        self.ctx.db.checkpoint_and_close().await;
+        result
+    }
+
     /// Serve HTTP, background job workers, and recurring schedules with graceful shutdown on `SIGINT` or `SIGTERM`.
+    ///
+    /// When `SLABS_RUN_JOB` is set to a non-empty job name (for example via `slabs job run <name>`),
+    /// runs that single registered job once with `SLABS_RUN_JOB_PAYLOAD` (default `{}`), checkpoints
+    /// the database, and exits without binding an HTTP listener or spawning workers.
     ///
     /// On shutdown signal, this marks the server as draining (causing `GET /health/ready` to
     /// return `503`), stops background workers from claiming new jobs via a `tokio::sync::watch`
-    /// channel, drains in-flight HTTP requests, awaits running workers for up to 15 seconds, and
-    /// checkpoints and closes the `SQLite` pools cleanly before exiting.
+    /// channel, drains in-flight HTTP requests up to `config.shutdown_timeout_secs`, awaits running
+    /// workers, and checkpoints and closes the `SQLite` pools cleanly before exiting.
     pub async fn serve(self) -> SlabResult<()> {
+        if let Ok(job_name) = std::env::var("SLABS_RUN_JOB") {
+            let trimmed = job_name.trim();
+            if !trimmed.is_empty() {
+                let raw_payload =
+                    std::env::var("SLABS_RUN_JOB_PAYLOAD").unwrap_or_else(|_| "{}".to_string());
+                let payload: serde_json::Value =
+                    serde_json::from_str(&raw_payload).map_err(|e| {
+                        SlabError::bad_request(format!("invalid SLABS_RUN_JOB_PAYLOAD JSON: {e}"))
+                    })?;
+                return self.run_job_now(trimmed, payload).await;
+            }
+        }
+
         let addr = self.ctx.config.bind_addr.clone();
+        let shutdown_timeout_secs = self.ctx.config.shutdown_timeout_secs.max(1);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_started = std::sync::Arc::new(tokio::sync::Notify::new());
 
         let mut worker_handles = self
             .job_registry
@@ -196,24 +238,49 @@ impl SlabsApp {
         );
 
         let ctx_for_shutdown = self.ctx.clone();
-        let serve_result = axum::serve(
+        let shutdown_notify_tx = shutdown_started.clone();
+        let serve_fut = axum::serve(
             listener,
             self.router
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal(ctx_for_shutdown, shutdown_tx))
-        .await;
+        .with_graceful_shutdown(shutdown_signal(
+            ctx_for_shutdown,
+            shutdown_tx,
+            shutdown_notify_tx,
+        ));
 
+        let serve_result = tokio::select! {
+            res = serve_fut => res,
+            () = async {
+                shutdown_started.notified().await;
+                tokio::time::sleep(std::time::Duration::from_secs(shutdown_timeout_secs)).await;
+            } => {
+                tracing::warn!(
+                    timeout_secs = shutdown_timeout_secs,
+                    "graceful HTTP shutdown drain timed out; forcing connection close"
+                );
+                Ok(())
+            }
+        };
+
+        let worker_timeout_secs = (shutdown_timeout_secs / 2).clamp(5, 15);
         let drain_workers = async {
             for handle in worker_handles {
                 let _ = handle.await;
             }
         };
-        if tokio::time::timeout(std::time::Duration::from_secs(15), drain_workers)
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(worker_timeout_secs),
+            drain_workers,
+        )
+        .await
+        .is_err()
         {
-            tracing::warn!("timed out waiting 15s for background workers to drain");
+            tracing::warn!(
+                timeout_secs = worker_timeout_secs,
+                "timed out waiting for background workers to drain"
+            );
         }
 
         self.ctx.db.checkpoint_and_close().await;
@@ -222,7 +289,11 @@ impl SlabsApp {
     }
 }
 
-async fn shutdown_signal(ctx: AppCtx, shutdown_tx: tokio::sync::watch::Sender<bool>) {
+async fn shutdown_signal(
+    ctx: AppCtx,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    shutdown_started: std::sync::Arc<tokio::sync::Notify>,
+) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -251,6 +322,7 @@ async fn shutdown_signal(ctx: AppCtx, shutdown_tx: tokio::sync::watch::Sender<bo
     tracing::info!("shutdown signal received, draining requests and stopping job workers...");
     ctx.set_draining();
     let _ = shutdown_tx.send(true);
+    shutdown_started.notify_waiters();
 }
 
 /// Initialize `tracing_subscriber` using `RUST_LOG` (defaulting to `info,tower_http=info,sqlx=warn`).

@@ -404,12 +404,114 @@ pub mod htmx {
             .is_some_and(|v| v == "true")
     }
 
-    /// Return `true` when the `Accept` header contains `application/json`.
+    /// Return `true` when the `Accept` header prefers `application/json` over HTML (and the request is not HTMX).
     pub fn wants_json(headers: &HeaderMap) -> bool {
-        headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("application/json"))
+        if is_htmx(headers) {
+            return false;
+        }
+        let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let lower = accept.to_ascii_lowercase();
+        let Some(json_pos) = lower.find("application/json") else {
+            return false;
+        };
+        match lower.find("text/html") {
+            Some(html_pos) => json_pos < html_pos,
+            None => true,
+        }
+    }
+
+    /// Progressive-enhancement `422 Unprocessable Entity` form validation response.
+    ///
+    /// Returns `partial` for HTMX requests (`HX-Request: true`) and `full_page` for standard
+    /// browser form submissions with JavaScript disabled.
+    #[must_use]
+    pub fn form_error_response(
+        headers: &HeaderMap,
+        partial: Markup,
+        full_page: Markup,
+    ) -> Response {
+        if is_htmx(headers) {
+            (StatusCode::UNPROCESSABLE_ENTITY, partial).into_response()
+        } else {
+            (StatusCode::UNPROCESSABLE_ENTITY, full_page).into_response()
+        }
+    }
+
+    /// Progressive-enhancement `422 Unprocessable Entity` response that retargets HTMX swaps.
+    ///
+    /// For HTMX requests, attaches `HX-Retarget: <target>` and `HX-Reswap: innerHTML` alongside
+    /// `partial`; for standard browser submissions, renders `full_page` with `422`.
+    #[must_use]
+    pub fn form_error_retarget(
+        headers: &HeaderMap,
+        target: &str,
+        partial: Markup,
+        full_page: Markup,
+    ) -> Response {
+        if !is_htmx(headers) {
+            return (StatusCode::UNPROCESSABLE_ENTITY, full_page).into_response();
+        }
+        let mut resp = (StatusCode::UNPROCESSABLE_ENTITY, partial).into_response();
+        if let Ok(val) = HeaderValue::from_str(target) {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static("hx-retarget"), val);
+        }
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("hx-reswap"),
+            HeaderValue::from_static("innerHTML"),
+        );
+        resp
+    }
+}
+
+/// Render an accessible inline validation message for `field` from [`slabs_core::Validate::errors`].
+///
+/// Renders empty [`Markup`] when `field` has no recorded errors.
+#[must_use]
+pub fn field_error(
+    errors: &std::collections::BTreeMap<String, Vec<String>>,
+    field: &str,
+) -> Markup {
+    let Some(messages) = errors.get(field) else {
+        return html! {};
+    };
+    if messages.is_empty() {
+        return html! {};
+    }
+    let joined = messages.join("; ");
+    html! {
+        p class="text-sm text-destructive mt-1" role="alert" data-field-error=(field) {
+            (joined)
+        }
+    }
+}
+
+/// Render a Basecoat destructive alert summarizing all accumulated form validation errors.
+///
+/// Renders empty [`Markup`] when `errors` is empty.
+#[must_use]
+pub fn error_summary(errors: &std::collections::BTreeMap<String, Vec<String>>) -> Markup {
+    if errors.is_empty() {
+        return html! {};
+    }
+    html! {
+        div class="alert" role="alert" data-variant="destructive" data-form-errors="true" {
+            section {
+                ul class="list-disc pl-4 space-y-1 text-sm" {
+                    @for (field, messages) in errors {
+                        @for msg in messages {
+                            li {
+                                strong { (field) }
+                                ": "
+                                (msg)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1040,5 +1142,56 @@ mod tests {
         assert!(rendered.contains("\\u003c/script\\u003e\\u003cimg src=x\\u003e\\u0026"));
         assert!(rendered.contains("\\u2028"));
         assert!(rendered.contains("\\u2029"));
+    }
+
+    #[test]
+    fn field_error_error_summary_and_progressive_form_error_responses_work() {
+        let mut errors = std::collections::BTreeMap::new();
+        assert_eq!(field_error(&errors, "email").into_string(), "");
+        assert_eq!(error_summary(&errors).into_string(), "");
+
+        errors.insert(
+            "email".to_string(),
+            vec!["must be a valid email address".to_string()],
+        );
+        let inline = field_error(&errors, "email").into_string();
+        assert!(inline.contains("role=\"alert\""));
+        assert!(inline.contains("must be a valid email address"));
+
+        let summary = error_summary(&errors).into_string();
+        assert!(summary.contains("data-variant=\"destructive\""));
+        assert!(summary.contains("<strong>email</strong>: must be a valid email address"));
+
+        let plain_headers = HeaderMap::new();
+        let plain_resp = htmx::form_error_response(
+            &plain_headers,
+            html! { p { "partial" } },
+            html! { main { "full" } },
+        );
+        assert_eq!(plain_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let mut hx_headers = HeaderMap::new();
+        hx_headers.insert("hx-request", HeaderValue::from_static("true"));
+        let hx_resp = htmx::form_error_retarget(
+            &hx_headers,
+            "#form-errors",
+            html! { p { "partial" } },
+            html! { main { "full" } },
+        );
+        assert_eq!(hx_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            hx_resp
+                .headers()
+                .get("hx-retarget")
+                .and_then(|v| v.to_str().ok()),
+            Some("#form-errors")
+        );
+        assert_eq!(
+            hx_resp
+                .headers()
+                .get("hx-reswap")
+                .and_then(|v| v.to_str().ok()),
+            Some("innerHTML")
+        );
     }
 }

@@ -740,6 +740,8 @@ pub struct AppConfig {
     pub incident_webhook_secret: Option<String>,
     /// Days of inactivity before active runtime incidents are auto-resolved (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables auto-closing).
     pub incident_stale_days: u64,
+    /// Graceful shutdown connection drain timeout in seconds before forcing exit (`SLABS_SHUTDOWN_TIMEOUT_SECS`, default `30`).
+    pub shutdown_timeout_secs: u64,
     /// Unrecognized `SLABS_*` environment variable names detected when loading [`AppConfig::from_env`].
     #[serde(default, skip_serializing)]
     pub unknown_env_vars: Vec<String>,
@@ -785,6 +787,7 @@ impl fmt::Debug for AppConfig {
             .field("incident_webhook_url", &redacted_incident_webhook_url)
             .field("incident_webhook_secret", &redacted_incident_webhook_secret)
             .field("incident_stale_days", &self.incident_stale_days)
+            .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
             .field("unknown_env_vars", &self.unknown_env_vars)
             .finish()
     }
@@ -819,12 +822,15 @@ impl AppConfig {
         "SLABS_PREVIOUS_SECRET_KEYS",
         "SLABS_RESEND_API_KEY",
         "SLABS_RESEND_URL",
+        "SLABS_RUN_JOB",
+        "SLABS_RUN_JOB_PAYLOAD",
         "SLABS_S3_ACCESS_KEY_ID",
         "SLABS_S3_BUCKET",
         "SLABS_S3_ENDPOINT",
         "SLABS_S3_REGION",
         "SLABS_S3_SECRET_ACCESS_KEY",
         "SLABS_SECRET_KEY",
+        "SLABS_SHUTDOWN_TIMEOUT_SECS",
         "SLABS_SLOW_JOB_MS",
         "SLABS_SLOW_REQUEST_MS",
         "SLABS_SMTP_URL",
@@ -1016,6 +1022,10 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            shutdown_timeout_secs: std::env::var("SLABS_SHUTDOWN_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
             unknown_env_vars,
         }
     }
@@ -1059,6 +1069,7 @@ impl AppConfig {
             incident_webhook_url: None,
             incident_webhook_secret: None,
             incident_stale_days: 30,
+            shutdown_timeout_secs: 30,
             unknown_env_vars: Vec::new(),
         }
     }
@@ -1151,6 +1162,13 @@ impl AppConfig {
     #[must_use]
     pub fn with_incident_stale_days(mut self, incident_stale_days: u64) -> Self {
         self.incident_stale_days = incident_stale_days;
+        self
+    }
+
+    /// Override the graceful shutdown connection drain timeout in seconds (`SLABS_SHUTDOWN_TIMEOUT_SECS`).
+    #[must_use]
+    pub fn with_shutdown_timeout_secs(mut self, shutdown_timeout_secs: u64) -> Self {
+        self.shutdown_timeout_secs = shutdown_timeout_secs;
         self
     }
 
