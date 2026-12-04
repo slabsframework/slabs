@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.12.0`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.13.0`.
 
 ## CLI global options
 

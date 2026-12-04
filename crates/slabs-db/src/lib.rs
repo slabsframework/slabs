@@ -582,6 +582,10 @@ impl Incidents {
         &self,
         input: IncidentInput,
     ) -> SlabResult<(IncidentRecord, IncidentOutcome)> {
+        let redacted_error_message = slabs_core::redact::redact_text(&input.error_message);
+        let redacted_detail = input.detail.as_deref().map(slabs_core::redact::redact_text);
+        let redacted_context = slabs_core::redact::redact_json(&input.context_json);
+
         let fingerprint = if let Some(custom) = input
             .custom_fingerprint
             .as_deref()
@@ -595,7 +599,7 @@ impl Incidents {
                 &input.kind,
                 &input.source_file,
                 input.route_pattern.as_deref().unwrap_or(""),
-                &input.error_message,
+                &redacted_error_message,
                 &nonce,
             ])
         } else {
@@ -603,24 +607,23 @@ impl Incidents {
                 &input.kind,
                 &input.source_file,
                 input.route_pattern.as_deref().unwrap_or(""),
-                &input.error_message,
+                &redacted_error_message,
             ])
         };
         let error_message =
-            truncate_utf8(&input.error_message, MAX_INCIDENT_ERROR_BYTES).to_owned();
-        let detail = input
-            .detail
+            truncate_utf8(&redacted_error_message, MAX_INCIDENT_ERROR_BYTES).to_owned();
+        let detail = redacted_detail
             .as_deref()
             .map(|d| truncate_utf8(d, MAX_INCIDENT_DETAIL_BYTES).to_owned());
-        let context_json = serde_json::to_string(&input.context_json).map_err(|e| {
+        let context_json = serde_json::to_string(&redacted_context).map_err(|e| {
             SlabError::internal(format!("failed to serialize incident context: {e}"))
         })?;
         let now = format_utc_micros(chrono::Utc::now());
         let occurrence_snapshot = serde_json::json!({
             "seen_at": now,
             "git_sha": input.git_sha,
-            "request_id": input.context_json.get("request_id"),
-            "latency_ms": input.context_json.get("latency_ms"),
+            "request_id": redacted_context.get("request_id"),
+            "latency_ms": redacted_context.get("latency_ms"),
         });
 
         let mut tx = self.db.begin().await?;
@@ -2727,5 +2730,63 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn incidents_redact_secrets_before_fingerprinting_and_storage() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let incidents = Incidents::new(db);
+
+        let (first, opened_first) = incidents
+            .record(IncidentInput {
+                kind: "http_5xx".to_owned(),
+                source_file: "slabs/auth/callback.rs".to_owned(),
+                route_pattern: Some("/auth/callback".to_owned()),
+                status_code: Some(500),
+                error_message: "upstream rejected Bearer secret_token_111111 at /cb?code=aaa111"
+                    .to_owned(),
+                detail: Some("slb_0123456789abcdef012345".to_owned()),
+                context_json: serde_json::json!({
+                    "status_code": 500,
+                    "author_id": "usr_alice",
+                    "password": "hunter2",
+                    "authorization": "Bearer secret_token_111111"
+                }),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(opened_first);
+        assert!(first.error_message.contains("Bearer [FILTERED]"));
+        assert!(first.error_message.contains("?code=[FILTERED]"));
+        assert!(!first.error_message.contains("secret_token_111111"));
+        assert_eq!(first.detail.as_deref(), Some("slb_[FILTERED]"));
+        let ctx_val: serde_json::Value = serde_json::from_str(&first.context_json).unwrap();
+        assert_eq!(ctx_val["status_code"], 500);
+        assert_eq!(ctx_val["author_id"], "usr_alice");
+        assert_eq!(ctx_val["password"], "[FILTERED]");
+        assert_eq!(ctx_val["authorization"], "[FILTERED]");
+
+        // A second 500 carrying a different leaked token collapses into the same incident fingerprint
+        let (second, opened_second) = incidents
+            .record(IncidentInput {
+                kind: "http_5xx".to_owned(),
+                source_file: "slabs/auth/callback.rs".to_owned(),
+                route_pattern: Some("/auth/callback".to_owned()),
+                status_code: Some(500),
+                error_message: "upstream rejected Bearer secret_token_222222 at /cb?code=bbb222"
+                    .to_owned(),
+                detail: None,
+                context_json: serde_json::json!({ "status_code": 500 }),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(!opened_second);
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.occurrences, 2);
     }
 }

@@ -258,6 +258,7 @@ For deterministic time and side-effect testing without fixed sleeps:
 - `app.advance_time(Duration::from_secs(...))` advances the injectable `ctx.clock` shared by `Auth`, `Cache`, and `Jobs` (expiring sessions/cache keys and unlocking delayed jobs immediately).
 - `slabs::test::eventually(timeout, || async { ... })` polls an asynchronous condition every 10ms until it becomes true or times out.
 - `app.enqueued_jobs().await`, `app.audit_entries(limit).await`, and `app.sent_emails().await` inspect transactional side effects directly.
+- `slabs::test::redact_dynamic(&body)` scrubs prefixed ULIDs (`usr_<ULID>`), RFC 3339 timestamps (`<TIMESTAMP>`), and `/assets/<HASH>/` prefixes for deterministic snapshot assertions (test-only; runtime logs and incidents keep real IDs/timestamps and use `slabs::redact` to scrub credentials automatically across all environments).
 
 ## Keep development builds fast and release binaries lean
 

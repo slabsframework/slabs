@@ -60,8 +60,8 @@ pub use slabs_test as test;
 pub use slabs_webhooks as webhooks;
 
 pub use slabs_core::{
-    fingerprint, id, position, slug, AppConfig, AppEnv, AppManifest, Clock, JobMeta, RouteMeta,
-    SlabError, SlabResult, Validate,
+    fingerprint, id, position, redact, slug, AppConfig, AppEnv, AppManifest, Clock, JobMeta,
+    RouteMeta, SlabError, SlabResult, Validate,
 };
 pub use slabs_db::{
     AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord, Incidents,
@@ -86,7 +86,8 @@ pub use slabs_realtime::{
 pub mod prelude {
     pub use slabs_auth::{Principal, Session, SESSION_COOKIE_NAME};
     pub use slabs_core::{
-        fingerprint, id, position, slug, AppConfig, AppEnv, Clock, SlabError, SlabResult, Validate,
+        fingerprint, id, position, redact, slug, AppConfig, AppEnv, Clock, SlabError, SlabResult,
+        Validate,
     };
     pub use slabs_db::{
         AuditEntry, AuditLog, CursorPage, IncidentInput, IncidentOutcome, IncidentRecord,

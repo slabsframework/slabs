@@ -371,7 +371,8 @@ impl Jobs {
     pub async fn mark_failed(&self, job: &JobRecord, err_msg: &str) -> SlabResult<()> {
         let now = self.clock.now();
         let now_str = format_utc(now);
-        let truncated = truncate_error(err_msg);
+        let redacted = slabs_core::redact::redact_text(err_msg);
+        let truncated = truncate_error(&redacted);
 
         if job.attempts >= job.max_attempts {
             sqlx::query(

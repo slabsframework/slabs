@@ -1434,6 +1434,330 @@ pub fn fingerprint(parts: &[&str]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Segment-aware secret redaction for URIs, JSON payloads, and log/error strings across all environments.
+///
+/// Scrubs credentials and tokens (`password`, `secret`, `token`, `api_key`, `authorization`,
+/// `cookie`, `Bearer ...`, `slb_...`, sensitive query parameters) while avoiding false positives
+/// on non-secret debugging fields such as `status_code`, `error_code`, `author_id`, `cache_key`,
+/// `country_code`, and `token_count`.
+pub mod redact {
+    use serde_json::{Map, Value};
+    use std::borrow::Cow;
+
+    /// Placeholder inserted in place of redacted secret values.
+    pub const FILTERED: &str = "[FILTERED]";
+
+    const EXACT_SENSITIVE_KEYS: &[&str] = &[
+        "auth", "code", "cvc", "cvv", "jwt", "key", "otp", "pass", "pin", "pwd", "sig", "ssn",
+    ];
+
+    const SAFE_TOKEN_KEYS: &[&str] = &[
+        "token_count",
+        "tokens_count",
+        "tokens_used",
+        "max_tokens",
+        "input_tokens",
+        "output_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+    ];
+
+    const SENSITIVE_SEGMENTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "authorization",
+        "cookie",
+        "cookies",
+        "credential",
+        "credentials",
+        "signature",
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "signingkey",
+        "clientsecret",
+    ];
+
+    const SENSITIVE_KEY_PAIRS: &[(&str, &str)] = &[
+        ("api", "key"),
+        ("access", "key"),
+        ("private", "key"),
+        ("signing", "key"),
+        ("secret", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
+        ("client", "secret"),
+        ("session", "id"),
+        ("session", "token"),
+        ("session", "cookie"),
+        ("session", "key"),
+        ("slabs", "session"),
+        ("set", "cookie"),
+        ("reset", "code"),
+        ("verify", "code"),
+        ("verification", "code"),
+        ("magic", "code"),
+        ("auth", "code"),
+        ("otp", "code"),
+    ];
+
+    /// Returns `true` when `key` identifies a credential or secret parameter.
+    ///
+    /// Uses segment-aware matching so debugging fields such as `status_code`, `error_code`,
+    /// `author_id`, `cache_key`, `country_code`, and `token_count` return `false`.
+    #[must_use]
+    pub fn is_sensitive_key(key: &str) -> bool {
+        let lower = key.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        let normalized = lower.replace('-', "_");
+        if SAFE_TOKEN_KEYS.contains(&normalized.as_str()) {
+            return false;
+        }
+        if EXACT_SENSITIVE_KEYS.contains(&normalized.as_str()) {
+            return true;
+        }
+
+        let segments: Vec<&str> = lower
+            .split(['_', '-', '.', '[', ']'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return false;
+        }
+        if segments.len() == 1 && EXACT_SENSITIVE_KEYS.contains(&segments[0]) {
+            return true;
+        }
+
+        for &seg in &segments {
+            if SENSITIVE_SEGMENTS.contains(&seg) {
+                return true;
+            }
+            if seg == "token" {
+                return true;
+            }
+        }
+
+        for pair in segments.windows(2) {
+            if SENSITIVE_KEY_PAIRS.contains(&(pair[0], pair[1])) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Redacts sensitive query parameter values in a URI string while preserving the path and
+    /// non-sensitive query parameters.
+    ///
+    /// Zero-allocation fast path when `uri` has no query string or contains no sensitive keys.
+    #[must_use]
+    pub fn redact_uri_str(uri: &str) -> Cow<'_, str> {
+        let Some((path, rest)) = uri.split_once('?') else {
+            return Cow::Borrowed(uri);
+        };
+        let (query, fragment) = match rest.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (rest, None),
+        };
+        if query.is_empty() {
+            return Cow::Borrowed(uri);
+        }
+
+        let has_sensitive = query.split('&').any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            is_sensitive_key(key)
+        });
+        if !has_sensitive {
+            return Cow::Borrowed(uri);
+        }
+
+        let mut out = String::with_capacity(uri.len());
+        out.push_str(path);
+        out.push('?');
+        for (idx, pair) in query.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            match pair.split_once('=') {
+                Some((k, _)) if is_sensitive_key(k) => {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(FILTERED);
+                }
+                _ => out.push_str(pair),
+            }
+        }
+        if let Some(f) = fragment {
+            out.push('#');
+            out.push_str(f);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Recursively redacts sensitive keys and inline credentials inside a JSON value.
+    #[must_use]
+    pub fn redact_json(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if is_sensitive_key(k) {
+                        out.insert(k.clone(), Value::String(FILTERED.to_owned()));
+                    } else {
+                        out.insert(k.clone(), redact_json(v));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
+            Value::String(s) => Value::String(redact_text(s)),
+            other => other.clone(),
+        }
+    }
+
+    /// Redacts inline credentials (`Bearer ...`, `Basic ...`, `slb_...`, `sk_live_...`, `sk_test_...`,
+    /// `ghp_...`, `github_pat_...`) and sensitive URL query parameters inside free-form text.
+    #[must_use]
+    pub fn redact_text(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+
+        while i < len {
+            // 1. `Bearer <token>` or `Basic <token>` (case-insensitive)
+            if let Some((prefix_len, next_i)) = match_auth_scheme(input, i) {
+                out.push_str(&input[i..i + prefix_len]);
+                out.push_str(FILTERED);
+                i = next_i;
+                continue;
+            }
+
+            // 2. High-entropy secret prefixes (`slb_`, `sk_live_`, `sk_test_`, `ghp_`, `github_pat_`)
+            if let Some((prefix_len, next_i)) = match_prefixed_secret(input, i) {
+                out.push_str(&input[i..i + prefix_len]);
+                out.push_str(FILTERED);
+                i = next_i;
+                continue;
+            }
+
+            // 3. Inline URL with query string (http://, https://, or /path?...)
+            if let Some((redacted, next_i)) = match_url_with_query(input, i) {
+                out.push_str(&redacted);
+                i = next_i;
+                continue;
+            }
+
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        out
+    }
+
+    fn is_word_boundary_before(bytes: &[u8], i: usize) -> bool {
+        i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'
+    }
+
+    fn is_token_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~')
+    }
+
+    fn match_auth_scheme(input: &str, i: usize) -> Option<(usize, usize)> {
+        let bytes = input.as_bytes();
+        if !is_word_boundary_before(bytes, i) {
+            return None;
+        }
+        let scheme_len = if bytes
+            .get(i..i + 7)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer "))
+        {
+            7
+        } else if bytes
+            .get(i..i + 6)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"basic "))
+        {
+            6
+        } else {
+            return None;
+        };
+        let mut j = i + scheme_len;
+        while j < bytes.len() && bytes[j] == b' ' {
+            j += 1;
+        }
+        let tok_start = j;
+        while j < bytes.len() && is_token_char(bytes[j]) {
+            j += 1;
+        }
+        if j - tok_start >= 6 {
+            Some((tok_start - i, j))
+        } else {
+            None
+        }
+    }
+
+    fn match_prefixed_secret(input: &str, i: usize) -> Option<(usize, usize)> {
+        const PREFIXES: &[&str] = &["slb_", "sk_live_", "sk_test_", "ghp_", "github_pat_"];
+        let bytes = input.as_bytes();
+        if !is_word_boundary_before(bytes, i) {
+            return None;
+        }
+        let rest = &input[i..];
+        for &prefix in PREFIXES {
+            if rest.starts_with(prefix) {
+                let tok_start = i + prefix.len();
+                let mut j = tok_start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+                {
+                    j += 1;
+                }
+                if j - tok_start >= 12 {
+                    return Some((prefix.len(), j));
+                }
+            }
+        }
+        None
+    }
+
+    fn match_url_with_query(input: &str, i: usize) -> Option<(String, usize)> {
+        let bytes = input.as_bytes();
+        let rest = &input[i..];
+        let is_http = rest.starts_with("http://") || rest.starts_with("https://");
+        let is_path = bytes[i] == b'/'
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'"' | b'\'' | b'`' | b'('));
+        if !is_http && !is_path {
+            return None;
+        }
+        let mut j = i;
+        while j < bytes.len()
+            && !bytes[j].is_ascii_whitespace()
+            && !matches!(bytes[j], b'"' | b'\'' | b'`' | b')' | b'>' | b']' | b',')
+        {
+            j += 1;
+        }
+        let candidate = &input[i..j];
+        if !candidate.contains('?') {
+            return None;
+        }
+        match redact_uri_str(candidate) {
+            Cow::Owned(redacted) => Some((redacted, j)),
+            Cow::Borrowed(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1933,5 +2257,112 @@ mod tests {
 
         clock.reset();
         assert!((cloned.now() - Utc::now()).num_seconds().abs() <= 2);
+    }
+
+    #[test]
+    fn redact_scrubs_credentials_without_false_positives_on_debug_fields() {
+        // Safe fields must NEVER be redacted
+        for safe in [
+            "status_code",
+            "error_code",
+            "country_code",
+            "postal_code",
+            "author",
+            "author_id",
+            "cache_key",
+            "primary_key",
+            "idempotency_key",
+            "token_count",
+            "max_tokens",
+            "bypass",
+            "signal",
+        ] {
+            assert!(
+                !redact::is_sensitive_key(safe),
+                "safe field `{safe}` was falsely marked sensitive"
+            );
+        }
+
+        // Sensitive keys MUST be redacted
+        for secret in [
+            "password",
+            "user_password",
+            "token",
+            "access_token",
+            "refresh_token",
+            "csrf_token",
+            "secret",
+            "client_secret",
+            "api_key",
+            "x-api-key",
+            "authorization",
+            "cookie",
+            "set-cookie",
+            "slabs_session",
+            "session_id",
+            "code",
+            "reset_code",
+            "sig",
+            "signature",
+        ] {
+            assert!(
+                redact::is_sensitive_key(secret),
+                "secret field `{secret}` should be marked sensitive"
+            );
+        }
+
+        // Zero-alloc fast path on clean URIs
+        assert!(matches!(
+            redact::redact_uri_str("/cards/crd_123"),
+            std::borrow::Cow::Borrowed("/cards/crd_123")
+        ));
+        assert!(matches!(
+            redact::redact_uri_str("/cards?status_code=200&author_id=usr_1"),
+            std::borrow::Cow::Borrowed("/cards?status_code=200&author_id=usr_1")
+        ));
+
+        // Redacts sensitive query params while preserving safe ones
+        assert_eq!(
+            redact::redact_uri_str("/auth/magic?token=abc123&next=/home&code=999999#top"),
+            "/auth/magic?token=[FILTERED]&next=/home&code=[FILTERED]#top"
+        );
+
+        // Redacts inline credentials in free-form error messages
+        let text = "upstream failed with Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and slb_0123456789abcdef012345 at https://api.example.com/cb?code=secret123&status_code=500";
+        let scrubbed = redact::redact_text(text);
+        assert!(scrubbed.contains("Bearer [FILTERED]"), "{scrubbed}");
+        assert!(scrubbed.contains("slb_[FILTERED]"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("?code=[FILTERED]&status_code=500"),
+            "{scrubbed}"
+        );
+        assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!scrubbed.contains("0123456789abcdef"));
+        assert!(!scrubbed.contains("secret123"));
+
+        // Redacts JSON recursively without touching status_code or author_id
+        let input = serde_json::json!({
+            "status_code": 500,
+            "author_id": "usr_alice",
+            "password": "hunter2",
+            "headers": {
+                "authorization": "Bearer abcdef123456",
+                "x-request-id": "req_1"
+            },
+            "message": "failed calling /oauth?token=topsecret"
+        });
+        let out = redact::redact_json(&input);
+        assert_eq!(out["status_code"], 500);
+        assert_eq!(out["author_id"], "usr_alice");
+        assert_eq!(out["password"], "[FILTERED]");
+        assert_eq!(out["headers"]["authorization"], "[FILTERED]");
+        assert_eq!(out["headers"]["x-request-id"], "req_1");
+        assert_eq!(out["message"], "failed calling /oauth?token=[FILTERED]");
+
+        // Multi-byte UTF-8 text never panics on slice boundaries
+        assert_eq!(
+            redact::redact_text("café résumé 日本語 Bearer tok123456"),
+            "café résumé 日本語 Bearer [FILTERED]"
+        );
     }
 }

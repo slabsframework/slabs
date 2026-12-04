@@ -385,6 +385,183 @@ where
     }
 }
 
+/// Scrub dynamic non-secret values from test output for deterministic assertions and snapshots.
+///
+/// Replaces Slabs prefixed ULIDs (`<prefix>_<26 Crockford Base32 chars>` -> `<prefix>_<ULID>`),
+/// RFC 3339 timestamps (`<TIMESTAMP>`), and content-hashed asset prefixes (`/assets/<HASH>/`).
+/// Test-only: production logs and incidents keep real IDs and timestamps and use `slabs::redact`
+/// for credential scrubbing instead.
+#[must_use]
+pub fn redact_dynamic(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // 1. Content-hashed asset prefix: /assets/<8..64 lowercase hex>/
+        if let Some(next_i) = match_hashed_asset_prefix(input, i) {
+            out.push_str("/assets/<HASH>/");
+            i = next_i;
+            continue;
+        }
+
+        // 2. RFC 3339 UTC/offset timestamp: YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)
+        if let Some(next_i) = match_rfc3339_timestamp(bytes, i) {
+            out.push_str("<TIMESTAMP>");
+            i = next_i;
+            continue;
+        }
+
+        // 3. Slabs prefixed ULID: <lowercase_prefix>_<26 Crockford Base32 chars starting with 0..=7>
+        if let Some((prefix_end, next_i)) = match_prefixed_ulid(bytes, i) {
+            out.push_str(&input[i..prefix_end]);
+            out.push_str("<ULID>");
+            i = next_i;
+            continue;
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn match_hashed_asset_prefix(input: &str, i: usize) -> Option<usize> {
+    const PREFIX: &str = "/assets/";
+    if !input[i..].starts_with(PREFIX) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let hash_start = i + PREFIX.len();
+    let mut j = hash_start;
+    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    let hash_len = j - hash_start;
+    if (8..=64).contains(&hash_len) && j < bytes.len() && bytes[j] == b'/' {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+fn match_rfc3339_timestamp(bytes: &[u8], i: usize) -> Option<usize> {
+    // Minimum length: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+    if i + 20 > bytes.len() {
+        return None;
+    }
+    if i > 0 && bytes[i - 1].is_ascii_digit() {
+        return None;
+    }
+    let is_digits =
+        |start: usize, count: usize| bytes[start..start + count].iter().all(u8::is_ascii_digit);
+    if !is_digits(i, 4)
+        || bytes[i + 4] != b'-'
+        || !is_digits(i + 5, 2)
+        || bytes[i + 7] != b'-'
+        || !is_digits(i + 8, 2)
+        || !matches!(bytes[i + 10], b'T' | b't')
+        || !is_digits(i + 11, 2)
+        || bytes[i + 13] != b':'
+        || !is_digits(i + 14, 2)
+        || bytes[i + 16] != b':'
+        || !is_digits(i + 17, 2)
+    {
+        return None;
+    }
+    let mut j = i + 19;
+    if j < bytes.len() && bytes[j] == b'.' {
+        let frac_start = j + 1;
+        let mut k = frac_start;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k == frac_start {
+            return None;
+        }
+        j = k;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[j], b'Z' | b'z') {
+        Some(j + 1)
+    } else if matches!(bytes[j], b'+' | b'-')
+        && j + 6 <= bytes.len()
+        && is_digits(j + 1, 2)
+        && bytes[j + 3] == b':'
+        && is_digits(j + 4, 2)
+    {
+        Some(j + 6)
+    } else {
+        None
+    }
+}
+
+fn is_crockford_ulid_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'A'..=b'H'
+            | b'J'..=b'K'
+            | b'M'..=b'N'
+            | b'P'..=b'T'
+            | b'V'..=b'Z'
+            | b'a'..=b'h'
+            | b'j'..=b'k'
+            | b'm'..=b'n'
+            | b'p'..=b't'
+            | b'v'..=b'z'
+    )
+}
+
+fn match_prefixed_ulid(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    if !bytes[i].is_ascii_lowercase() {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len()
+        && j - i < 16
+        && (bytes[j].is_ascii_lowercase() || bytes[j].is_ascii_digit())
+    {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'_' {
+        return None;
+    }
+    let ulid_start = j + 1;
+    let ulid_end = ulid_start + 26;
+    if ulid_end > bytes.len() {
+        return None;
+    }
+    // Valid ULID timestamps always begin with '0'..='7'
+    if !(b'0'..=b'7').contains(&bytes[ulid_start]) {
+        return None;
+    }
+    if !bytes[ulid_start..ulid_end]
+        .iter()
+        .copied()
+        .all(is_crockford_ulid_char)
+    {
+        return None;
+    }
+    if ulid_end < bytes.len()
+        && (bytes[ulid_end].is_ascii_alphanumeric() || bytes[ulid_end] == b'_')
+    {
+        return None;
+    }
+    Some((ulid_start, ulid_end))
+}
+
 impl Drop for TestApp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.temp_dir);
@@ -705,5 +882,18 @@ mod tests {
             async move { ready.load(std::sync::atomic::Ordering::SeqCst) }
         })
         .await;
+    }
+
+    #[test]
+    fn redact_dynamic_normalizes_ulids_timestamps_and_asset_hashes() {
+        let id = slabs_core::id::new("usr");
+        let sample = format!(
+            r#"<link href="/assets/deadbeef01234567/styles/app.css"><div data-user="{id}" data-at="2026-12-04T22:15:30.123456Z">HELLO_WORLD_KEEP_ME</div>"#
+        );
+        let redacted = redact_dynamic(&sample);
+        assert_eq!(
+            redacted,
+            r#"<link href="/assets/<HASH>/styles/app.css"><div data-user="usr_<ULID>" data-at="<TIMESTAMP>">HELLO_WORLD_KEEP_ME</div>"#
+        );
     }
 }

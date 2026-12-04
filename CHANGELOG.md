@@ -4,6 +4,17 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-04
+
+### Added
+
+- **Compile-time typed reverse route URLs (`slabs-build`):** `slabs::discover_slabs!()` now generates `pub mod routes` (`crate::routes::<feature>::<action>(...)`) from static `SlabDef::<method>("<path>", ...)` declarations with automatic RFC 3986 path-segment percent-encoding, zero proc macros, and zero central registry files.
+- **Static route-contract checks (`slabs-cli`):** `slabs check` and `slabs doctor` now detect duplicate `(HTTP method, path)` registrations before router startup (`duplicate-route` error) and flag static `hx-get`/`hx-post`/`hx-put`/`hx-patch`/`hx-delete` attributes targeting non-existent routes (`broken-htmx-target` warning).
+- **Structured HTTP extractors and content negotiation (`slabs-http`, `slabs-framework`):** Added `SlabJson<T>`, `SlabForm<T>`, and `SlabQuery<T>` converting Axum deserialization/syntax rejections into Slabs' structured `SlabError` JSON envelope (`422` / `400`), plus `wants_json(&headers)` and `HtmlOrJson::negotiate(&headers, html_fn, json_fn)`.
+- **One-off CLI job runner (`slabs-cli`, `slabs-framework`):** Added `slabs job list`, `slabs job run <name> [--payload <json>]`, `SlabsApp::run_job_now`, and `SLABS_RUN_JOB` / `SLABS_RUN_JOB_PAYLOAD` handling inside `SlabsApp::serve` so any discovered `jobs/*.rs` file can run once with full `AppCtx` and exit cleanly without modifying `src/main.rs`.
+- **Graceful shutdown drain cap & progressive form helpers (`slabs-core`, `slabs-html`, `slabs-framework`):** Added `SLABS_SHUTDOWN_TIMEOUT_SECS` (`AppConfig::with_shutdown_timeout_secs`, default `30s`) to bound HTTP/worker drain before SQLite `TRUNCATE` checkpointing, plus `field_error`, `error_summary`, `htmx::form_error_response`, and `htmx::form_error_retarget`.
+- **All-env secret redaction & test dynamic scrubber (`slabs-core`, `slabs-http`, `slabs-db`, `slabs-jobs`, `slabs-test`):** Added segment-aware `slabs::redact::{is_sensitive_key, redact_uri_str, redact_json, redact_text}` (zero-alloc fast path on clean URIs, never over-redacting `status_code`, `author_id`, `cache_key`, or `token_count`), wired automatically into `TraceLayer` request spans, `Incidents::record` (before fingerprinting), and `Jobs::mark_failed`. Added test-only `slabs_test::redact_dynamic` to normalize prefixed ULIDs, RFC 3339 timestamps, and `/assets/<hash>/` paths in deterministic assertions.
+
 ## [0.12.0] - 2026-12-04
 
 ### Added

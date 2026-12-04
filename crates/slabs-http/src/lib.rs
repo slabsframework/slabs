@@ -1548,8 +1548,35 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         app = app.layer(cors);
     }
 
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|request: &Request| {
+        let request_id = request
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if request.uri().query().is_none() {
+            tracing::debug_span!(
+                "http_request",
+                method = %request.method(),
+                uri = %request.uri().path(),
+                version = ?request.version(),
+                request_id = %request_id,
+            )
+        } else {
+            let raw_uri = request.uri().to_string();
+            let safe_uri = slabs_core::redact::redact_uri_str(&raw_uri);
+            tracing::debug_span!(
+                "http_request",
+                method = %request.method(),
+                uri = %safe_uri,
+                version = ?request.version(),
+                request_id = %request_id,
+            )
+        }
+    });
+
     app.layer(PropagateRequestIdLayer::new(x_request_id.clone()))
-        .layer(TraceLayer::new_for_http())
+        .layer(trace_layer)
         .layer(SetRequestIdLayer::new(x_request_id, MakeUlidRequestId))
         .layer(middleware::from_fn(sanitize_request_id_middleware))
 }
