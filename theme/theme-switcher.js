@@ -2,8 +2,8 @@
 // Version Picker, Phoenix-style bottom prev/next cards, and page footer.
 (function () {
   var DEFAULT_VERSIONS = {
-    latest: "v0.10.0",
-    versions: ["main", "v0.10.0", "v0.9.0", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
+    latest: "v0.11.0",
+    versions: ["main", "v0.11.0", "v0.10.0", "v0.9.0", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
   };
   var HOMEPAGE_URL = "https://sogamoso.github.io/slabs-website/";
   var DOCS_REPO_URL = "https://github.com/sogamoso/slabs-docs";

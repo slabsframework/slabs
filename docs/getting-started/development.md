@@ -27,18 +27,23 @@ slabs check --verbose
 
 ### What the `[security]` static scanner checks
 
-Every `slabs check` and `slabs doctor` run inspects your crate and discovered slab files for security and reliability issues:
+Every `slabs check` and `slabs doctor` run inspects your crate and discovered slab files for security, architectural, and reliability issues, printing an exact `file:line`, a concrete `fix:`, and a `Run: slabs docs read <topic>` pointer for every finding:
 
-- String interpolation or `format!(` inside `sqlx::query*` calls.
-- Unannotated `PreEscaped(` HTML escapes without an explicit safety justification.
-- `unsafe` blocks or missing `unsafe_code = "forbid"` in `Cargo.toml`.
-- Hardcoded secrets or default keys in source files.
-- `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` (outside `#[cfg(test)]`).
+- String interpolation or `format!(` inside `sqlx::query*` calls (`sql-injection`).
+- Unannotated `PreEscaped(` HTML escapes without `// slabs:allow-raw-html: <reason>` (`raw-html`).
+- `unsafe` blocks or missing `unsafe_code = "forbid"` in `Cargo.toml` (`unsafe-code`).
+- Hardcoded secrets or default keys in source files (`hardcoded-secret`).
+- `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` outside `#[cfg(test)]` (`panic-hazard`).
+- Bare `#[allow(...)]` attributes outside `#[cfg(test)]` in `slabs/` and `jobs/` (`bare-allow-in-slab`; fix the warning or use `#[expect(..., reason = "...")]`).
+- Forbidden MVC directories (`models/`, `controllers/`, `repositories/`, `services/`) or central `src/routes.rs` files (`forbidden-mvc-layout`).
+- Cross-feature or sibling-action imports inside discovered slabs (`cross-slab-import`; `_`-prefixed helpers such as `discovered_slabs::_layout` and `super::_helpers` remain allowed).
+- Multiple `SlabDef` routes registered inside one slab file (`multi-route-slab`).
+- SQL writes executed on `ctx.db.reader()` (`write-on-reader-pool`), pure reads executed on `ctx.db.writer()` / `ctx.db.pool()` (`select-on-writer-pool` warning), and multi-write handlers or SQL writes paired with non-transactional `ctx.jobs.enqueue` / `ctx.webhooks.dispatch` / `ctx.audit.record` outside `ctx.db.begin()` (`untransacted-multi-write`).
 - Slab files under `slabs/` that neither call an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) nor explicitly opt out with `.public()` (`missing-auth-guard` hard error; `// slabs:allow-public: <reason>` also opts out).
-- Slab files under `slabs/` that have no co-located `#[cfg(test)]` module.
+- Slab files under `slabs/` that have no co-located `#[cfg(test)]` module (`missing-test` warning in full `slabs check`, hard error in `--slab` / `--changed`).
 - `possible-idor` warnings on authenticated non-admin slabs (`require_session` or `require_auth`, without `require_admin`) whose route contains a `{param}` path parameter and queries a domain table without visible ownership or tenant scoping (such as `user_id`, `account_id`, `owner_id`, or `memberships`). Verify access control, or add `// slabs:allow-unscoped: <reason>` to opt out for intentionally public or workspace-wide lookups.
 
-To keep output concise for agents and humans, `slabs check` collapses warning rules with more than 3 findings into one summary line by default while printing all errors in full. Pass `--verbose` (`-v`) to list every warning individually.
+To keep output concise for agents and humans, `slabs check` collapses warning rules with more than 3 findings into one summary line (with its `fix:` and `doc:` hint) by default while printing all errors in full. Pass `--verbose` (`-v`) to list every warning individually.
 
 ### What the `[sql]` offline schema validator checks
 
@@ -130,7 +135,7 @@ Before deploying or opening a pull request, run `slabs doctor`:
 slabs doctor
 ```
 
-`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `dockerfile-hardening`, `SLABS_ENV`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, and prints a summary of the `[security]` static scan.
+`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `dockerfile-hardening`, `SLABS_ENV`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, whether `clippy.toml` and strict `[lints.clippy]` guardrails are configured, and prints a summary of the `[security]` static scan.
 
 ## Format both `src/` and auto-discovered `slabs/` and `jobs/`
 
@@ -153,14 +158,14 @@ mise exec -- cargo fmt --all -- --check
 mise exec -- rustfmt --edition 2021 --check slabs/*/*.rs jobs/*.rs
 ```
 
-## Configure the two-tier Clippy policy
+## Configure the two-tier Clippy policy and `clippy.toml`
 
-Slabs separates lint strictness between framework crates and application crates:
+Slabs separates lint strictness between framework crates and application crates while enforcing crash-free, non-blocking runtime defaults mechanically in both:
 
 | Scope | Configured lints |
 | --- | --- |
-| Framework crates (`crates/*`) | `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, and `clippy::pedantic`. |
-| Application crates (`slabs new app`) | `unsafe_code = "forbid"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, and `await_holding_refcell_ref = "deny"`. |
+| Framework crates (`crates/*`) | `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, `clippy::pedantic`, `allow_attributes_without_reason = "warn"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, and `await_holding_refcell_ref = "deny"`. |
+| Application crates (`slabs new app`) | `unsafe_code = "forbid"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `indexing_slicing = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `allow_attributes_without_reason = "deny"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`, `disallowed_methods = "deny"`, and `disallowed_types = "deny"`, paired with `clippy.toml`. |
 
 Generated applications put these lints directly in `Cargo.toml`:
 
@@ -169,12 +174,23 @@ Generated applications put these lints directly in `Cargo.toml`:
 unsafe_code = "forbid"
 
 [lints.clippy]
-dbg_macro = "warn"
-todo = "warn"
-unimplemented = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+allow_attributes_without_reason = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
 ```
+
+`slabs new app` also writes a root `clippy.toml` that exempts co-located `#[cfg(test)]` modules (`allow-unwrap-in-tests`, `allow-expect-in-tests`, `allow-panic-in-tests`, `allow-indexing-slicing-in-tests`, `allow-dbg-in-tests`, `allow-print-in-tests`) and blocks `std::thread::sleep`, blocking `std::fs::*` calls, detached `tokio::task::spawn`, raw `sqlx::Pool::{connect, connect_with, begin}`, `sqlx::sqlite::SqlitePoolOptions`, and legacy `slabs_db::Db::pool` in production handler code. Each `disallowed-methods` / `disallowed-types` entry prints a prescriptive `reason` naming the right `AppCtx` API and `Run: slabs docs read <topic>` guide.
 
 ## Enforce permissive licenses and advisories with `deny.toml`
 

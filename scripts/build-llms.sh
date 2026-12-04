@@ -24,7 +24,7 @@ LLMS_FULL="$BOOK_DIR/llms-full.txt"
 cat <<EOF > "$LLMS_TXT"
 # Slabs Documentation
 
-> MIT-licensed, batteries-included Rust web framework (v0.10.0) built for parallel AI agents and humans.
+> MIT-licensed, batteries-included Rust web framework (v0.11.0) built for parallel AI agents and humans.
 
 - Homepage: https://sogamoso.github.io/slabs-website/
 - Docs: $BASE_URL/
@@ -95,7 +95,7 @@ emit_section "Reference" \
 echo "Generated $LLMS_TXT, $LLMS_FULL, and raw Markdown copies in $BOOK_DIR/raw/"
 
 if [ "${SLABS_SKIP_PDF:-0}" != "1" ] && [ -f "scripts/build-pdf.sh" ]; then
-    PDF_LABEL="${SLABS_PDF_VERSION:-v0.10.0}"
+    PDF_LABEL="${SLABS_PDF_VERSION:-v0.11.0}"
     sh scripts/build-pdf.sh "$BOOK_DIR" "$PDF_LABEL"
 fi
 
