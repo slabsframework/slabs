@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.10.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.11.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
 
 ## Rustdoc API reference
 
@@ -26,10 +26,10 @@ cargo doc --open
 | `slabs-mail` | [docs.rs](https://docs.rs/slabs-mail/latest/slabs_mail/) | Transactional mailer (`Mailer`, `Email`, `SentEmail`) with Resend HTTP API, SMTP (`lettre`), and SQLite `OutboxOnly` transports. |
 | `slabs-storage` | [docs.rs](https://docs.rs/slabs-storage/latest/slabs_storage/) | Local disk storage (`StorageBackend::Local`), path-style AWS SigV4 S3 backend (`StorageBackend::S3`) backed by `slabs_blobs`, streaming blob I/O (`put_stream`, `put_scoped_stream`, `get_stream`, `get_scoped_stream`), hardened `BlobMeta::into_safe_response` and `BlobMeta::into_safe_stream_response`, and optional image resizing (`features = ["images"]`, `Storage::put_resized_image`). |
 | `slabs-cache` | [docs.rs](https://docs.rs/slabs-cache/latest/slabs_cache/) | SQLite TTL key-value cache (`Cache`) supporting string and JSON entries (`set`, `get`, `set_json`, `get_json`, `delete`, `purge_expired`). |
-| `slabs-realtime` | [docs.rs](https://docs.rs/slabs-realtime/latest/slabs_realtime/) | In-process `tokio::sync::broadcast` topic hub (`Realtime`) with `sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, online presence (`track_presence`, `list_presence`, `PresenceGuard`, `PresenceEntry`), and `validate_ws_origin`. |
+| `slabs-realtime` | [docs.rs](https://docs.rs/slabs-realtime/latest/slabs_realtime/) | In-process `tokio::sync::broadcast` topic hub (`Realtime`) with `sse_stream`, managed zero-spawn WebSocket streams (`ws_stream`, `WsStream`, `WsPeer`, `format_ws_envelope`), `subscribe`, `publish_html`, `publish_json`, `publish_text`, online presence (`track_presence`, `list_presence`, `PresenceGuard`, `PresenceEntry`), and `validate_ws_origin`. |
 | `slabs-webhooks` | [docs.rs](https://docs.rs/slabs-webhooks/latest/slabs_webhooks/) | Outbound HMAC-SHA256 signed webhooks (`Webhooks`) with `register`, `dispatch_in_tx`, `deliver_http` (with SSRF-safe DNS resolver blocking non-global IPv4/IPv6 addresses at connect time), and inbound verification (`verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`, `purge_expired_idempotency_keys`). |
 | `slabs-test` | [docs.rs](https://docs.rs/slabs-test/latest/slabs_test/) | Isolated parallel test runner (`TestApp::boot`) with in-memory SQLite, temporary storage directory, `post_form` / `post_form_with_cookie`, `acting_as` / `acting_as_bearer`, chainable `TestResponse::assert_*` helpers, `drain_jobs`, `run_job_now`, and `sent_emails`. |
-| `slabs-cli` | [crates.io](https://crates.io/crates/slabs-cli) | Command-line tool (`slabs`) for app/slab/bug-report/job/timestamped-migration creation, `slabs docs`, `slabs doctor`, `slabs deploy init --target <kamal\|fly\|vps>`, `slabs incidents`, `slabs check` (with `missing-auth-guard`, `possible-idor`, automatic offline `[sql]` schema and `?`/`.bind(...)` count checks, `--explain`, and `--strict-explain`), `slabs manifest --diff --fail-on-auth-downgrade`, `slabs dev --ephemeral`, `slabs fmt`, Tailwind builds, SQLite database tasks, and route listing. |
+| `slabs-cli` | [crates.io](https://crates.io/crates/slabs-cli) | Command-line tool (`slabs`) for app/slab/bug-report/job/timestamped-migration creation (including strict `[lints.clippy]` and `clippy.toml` guardrails), `slabs docs`, `slabs doctor`, `slabs deploy init --target <kamal\|fly\|vps>`, `slabs incidents`, `slabs check` (with architectural isolation checks, SQLite pool/transaction checks, `missing-auth-guard`, `possible-idor`, automatic offline `[sql]` schema and `?`/`.bind(...)` count checks, `--explain`, `--strict-explain`, and prescriptive `Run: slabs docs read <topic>` diagnostics), `slabs manifest --diff --fail-on-auth-downgrade`, `slabs dev --ephemeral`, `slabs fmt`, Tailwind builds, SQLite database tasks, and route listing. |
 
 ## `AppCtx` fields
 
@@ -44,7 +44,7 @@ Every HTTP slab handler receives `State(ctx): State<AppCtx>`, and every backgrou
 | `ctx.mail` | `slabs_mail::Mailer` | Email delivery via Resend, SMTP, or SQLite outbox (`send`, `list_sent`). |
 | `ctx.storage` | `slabs_storage::Storage` | Blob storage on local disk or S3-compatible store (`put`, `put_scoped`, `put_stream`, `put_scoped_stream`, `get`, `get_scoped`, `get_stream`, `get_scoped_stream`, `delete`, plus `put_resized_image` when `features = ["images"]` is enabled). |
 | `ctx.cache` | `slabs_cache::Cache` | SQLite TTL cache (`set`, `get`, `set_json`, `get_json`, `delete`, `purge_expired`). |
-| `ctx.realtime` | `slabs_realtime::Realtime` | In-process broadcast and presence hub (`sse_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, `track_presence`, `list_presence`). |
+| `ctx.realtime` | `slabs_realtime::Realtime` | In-process broadcast and presence hub (`sse_stream`, `ws_stream`, `subscribe`, `publish_html`, `publish_json`, `publish_text`, `track_presence`, `list_presence`). |
 | `ctx.webhooks` | `slabs_webhooks::Webhooks` | Outbound signed webhooks with DNS-level SSRF blocking and inbound verification (`register`, `dispatch_in_tx`, `deliver_http`, `mark_delivered`, `verify_incoming_hmac_sha256`, `verify_timestamp_window`, `claim_idempotency_in_tx`). |
 | `ctx.assets` | `slabs_assets::Assets` | Content-hashed static assets (`url`, `get`, `stylesheet_urls`, `behavior_urls`). |
 | `ctx.rate_limit` | `slabs_http::RateLimiter` | Bounded fixed-window in-memory rate limiter (`check(key, max_requests, window_secs) -> SlabResult<u64>` and `check_pair(ip_key, ip_limit, account_key, account_limit, window_secs) -> SlabResult<()>`). |
@@ -63,7 +63,7 @@ Import `use slabs::prelude::*;` at the top of slab and job files to bring these 
 - HTML and HTMX (`slabs_html`): `html` (the `slabs_html` module, including `html::document`, `html::flash_banner`, and `html::render_markdown`), `maud` (the `maud::html!` macro), `htmx`, `json_script`, `redirect_external`, `Flash`, `FlashKind`, `Markup`
 - HTTP and jobs (`slabs_http`): `client_ip`, `AppCtx`, `ClientIp`, `JobDef`, `ScheduleDef`, `SlabDef`
 - Mail and storage (`slabs_mail`, `slabs_storage`): `Email`, `BlobMeta`
-- Realtime (`slabs_realtime`): `validate_ws_origin`, `PresenceEntry`, `PresenceGuard`
+- Realtime (`slabs_realtime`): `format_ws_envelope`, `validate_ws_origin`, `PresenceEntry`, `PresenceGuard`, `WsPeer`, `WsStream`
 
 `PreEscaped` is omitted from `slabs::prelude::*` on purpose so accidental raw HTML injection is harder to write. Import `slabs::html::PreEscaped` explicitly only when inserting trusted or sanitized markup.
 
@@ -92,7 +92,7 @@ Enable image decoding and thumbnail resizing by turning on the `images` feature 
 
 ```toml
 [dependencies]
-slabs = { package = "slabs-framework", version = "0.10", features = ["images"] }
+slabs = { package = "slabs-framework", version = "0.11", features = ["images"] }
 ```
 
 With `images` enabled, `ctx.storage.put_resized_image(filename, data, max_width, max_height)` decodes uploaded bytes on a blocking worker thread, scales the image to fit within `max_width` by `max_height` while keeping aspect ratio, re-encodes as PNG, normalizes the filename extension to `.png`, and saves it through `Storage::put`.

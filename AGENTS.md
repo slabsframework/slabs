@@ -58,8 +58,8 @@ Five procedural skills live in `skills/` for multi-step Slabs workflows (`slabs 
 1. **Test every slab in isolation.** Add a co-located `#[cfg(test)] mod tests` at the bottom of each slab using `crate::test_app().await` (gated with `#[cfg(test)]` in `src/lib.rs`). Each test boots an isolated in-memory SQLite database and temp blob directory and runs in parallel via `cargo nextest run`.
 2. **Always run `slabs fmt` instead of `cargo fmt` alone.** Because `slabs/` and `jobs/` are loaded via `include!(concat!(env!("OUT_DIR"), "/discovered_slabs.rs"))`, `cargo fmt` does not traverse them. Run `slabs fmt` (or `slabs fmt --check`) in Slabs applications to format both the crate and every discovered slab and job file.
 3. **Two-tier Clippy and idiomatic Rust policy:**
-   - **Core crates (`crates/*`):** Inherit `[workspace.lints]` with `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, and `clippy::pedantic`. Every public item must have concise Rustdocs, every public type must implement `Debug`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` must pass.
-   - **Apps (`slabs new app` and `slabs-reference-apps`):** Use gentle guardrails (`unsafe_code = "forbid"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`).
+   - **Core crates (`crates/*`):** Inherit `[workspace.lints]` with `unsafe_code = "forbid"`, `missing_docs = "warn"`, `missing_debug_implementations = "warn"`, `unreachable_pub = "warn"`, `rust_2018_idioms = "warn"`, `allow_attributes_without_reason = "warn"`, `dbg_macro = "warn"`, `todo = "warn"`, `unimplemented = "warn"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`, and `clippy::pedantic`. Every public item must have concise Rustdocs, every public type must implement `Debug`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` must pass.
+   - **Apps (`slabs new app` and `slabs-reference-apps`):** Enforce `unsafe_code = "forbid"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `indexing_slicing = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `allow_attributes_without_reason = "deny"`, `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`, `disallowed_methods = "deny"`, and `disallowed_types = "deny"` paired with `clippy.toml` (exempting `#[cfg(test)]` modules while blocking blocking I/O, detached `tokio::spawn`, and raw SQLx pool bypasses).
 
 ## Commands
 
@@ -103,15 +103,18 @@ mise exec -- cargo run -p slabs-cli -- incidents perf --url http://127.0.0.1:300
 
 ## Release protocol (every release)
 
-Every framework release must be verified and dogfooded across all three repositories before calling it done:
+Every framework release must be verified and dogfooded across all four repositories before calling it done:
 
 1. **`sogamoso/slabs` (framework & crates.io):**
    - Bump `[workspace.package].version` and internal `slabs-*` versions in `Cargo.toml`.
-   - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo nextest run --workspace`, and `cargo test --workspace --doc`.
+   - Sync updated Markdown guides into `crates/slabs/docs/` and update `crates/slabs/docs/INDEX.md`.
+   - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo nextest run --workspace`, `cargo test --workspace --doc`, and `cargo publish --workspace --dry-run`.
    - Commit, tag `vX.Y.Z`, push `main` and the tag, and publish the GitHub Release (which triggers CI and the idempotent topological publish to crates.io).
 2. **`sogamoso/slabs-docs` (documentation site):**
-   - Update affected docs pages, rebuild with `mise exec -- mdbook build && sh scripts/build-llms.sh book`, verify 0 broken internal links, commit, and push to deploy GitHub Pages.
+   - Update affected docs pages, `versions.json`, `scripts/build-llms.sh`, `theme/theme-switcher.js`, and `README.md`, rebuild locally to verify 0 errors, commit, tag `vX.Y.Z`, and push the tag before `main` to deploy GitHub Pages.
 3. **`sogamoso/slabs-reference-apps` (mandatory dogfooding):**
-   - Upgrade `campfire`, `fizzy`, and `writebook` to the new release (crates.io `version = "X.Y.Z"` once live, or `tag = "vX.Y.Z"` until crates.io finishes publishing).
-   - Adopt new framework capabilities and guardrails in the reference apps (for example, regenerating `schema.sql`, using new APIs, removing obsolete workarounds).
-   - Run the new `slabs check --no-docs --strict-explain` inside each standalone app directory (`campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.
+   - Upgrade `campfire`, `fizzy`, and `writebook` to the published crates.io release.
+   - Adopt new framework capabilities and guardrails in the reference apps (for example, `clippy.toml`, `Realtime::ws_stream`, `html::Page`, `slabs/_layout.rs`).
+   - Run `slabs doctor` and `slabs check --no-docs --strict-explain` inside each standalone app directory (`campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.
+4. **`sogamoso/slabs-website` (homepage parity):**
+   - Update the homepage code tabs, capability cards, and reference app slab/job counts in `index.html` to reflect the new release, commit, and push to deploy GitHub Pages.

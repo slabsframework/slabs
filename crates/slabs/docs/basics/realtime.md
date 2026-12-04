@@ -7,6 +7,7 @@ Extend your Slabs app so changes made in one browser tab appear immediately in e
 `AppCtx.realtime` is an in-process broadcast hub backed by `tokio::sync::broadcast`. Each named topic (such as `"board:brd_123"` or `"room:rm_456"`) holds a 256-message ring buffer.
 
 - `ctx.realtime.sse_stream(topic)` returns an Axum `Sse` response with a 15-second `"ping"` keep-alive comment. Slow receivers skip lagged events instead of disconnecting.
+- `ctx.realtime.ws_stream(ws, topic)` drives a managed bidirectional `WebSocket` in one structured async loop with automatic size limits (`MAX_WS_MESSAGE_BYTES` / `MAX_WS_FRAME_BYTES`), 25-second ping keep-alives, optional presence tracking, and zero manual `tokio::spawn` tasks.
 - `ctx.realtime.publish_html(topic, event, html)` pushes an HTML fragment to every subscriber on `topic`.
 - `ctx.realtime.track_presence(topic, user_id, meta)` registers an online participant and returns a `PresenceGuard` that removes the entry automatically when the connection drops.
 - `html::document(...)` loads `/_slabs/vendor/htmx.min.js`, `/_slabs/vendor/htmx-ext-sse.js`, and `/_slabs/vendor/idiomorph-ext.min.js`, and attaches `hx-ext="morph"` on `<body>`.
@@ -169,18 +170,45 @@ let online: Vec<PresenceEntry> = ctx
     .list_presence(&format!("room:{room_id}"));
 ```
 
-If a slab upgrades a connection to a WebSocket, validate the browser `Origin` header before accepting the upgrade to block Cross-Site WebSocket Hijacking (CSWSH):
+If a slab upgrades a connection to a WebSocket, validate the browser `Origin` header first with `validate_ws_origin` to block Cross-Site WebSocket Hijacking (CSWSH), then hand the `WebSocketUpgrade` to `ctx.realtime.ws_stream(ws, topic)`:
 
 ```rust
-use axum::http::HeaderMap;
+use axum::{
+    extract::{ws::WebSocketUpgrade, Path, State},
+    http::HeaderMap,
+    response::Response,
+};
+use axum_extra::extract::CookieJar;
+use serde_json::json;
 use slabs::prelude::*;
 
-if !validate_ws_origin(&headers, &ctx.config.cors_origins) {
-    return Err(SlabError::forbidden("cross-origin websocket blocked"));
+async fn handle(
+    State(ctx): State<AppCtx>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Path(room_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> SlabResult<Response> {
+    if !validate_ws_origin(&headers, &ctx.config.cors_origins) {
+        return Err(SlabError::forbidden("cross-origin websocket blocked"));
+    }
+
+    let session = ctx.auth.require_session(&jar).await?;
+    let topic = format!("room:{room_id}");
+
+    Ok(ctx
+        .realtime
+        .ws_stream(ws, &topic)
+        .presence(&session.user_id, json!({ "user_id": session.user_id }))
+        .on_text(move |peer, text| async move {
+            if text.trim() == "typing" {
+                peer.publish_json("presence.typing", &json!({ "user_id": session.user_id }));
+            }
+        }))
 }
 ```
 
-`validate_ws_origin` requires a valid `Origin` header matching either the request `Host` or an explicit origin configured in `SLABS_CORS_ORIGINS`.
+`validate_ws_origin` requires a valid `Origin` header matching either the request `Host` or an explicit origin configured in `SLABS_CORS_ORIGINS`. `ctx.realtime.ws_stream` applies `MAX_WS_MESSAGE_BYTES` and `MAX_WS_FRAME_BYTES`, sends a WebSocket ping every 25 seconds, skips lagged broadcasts without disconnecting slow clients, formats published topic events as `{"event", "data"}` JSON envelopes (`format_ws_envelope`), and releases the optional `PresenceGuard` when the socket closes. Pass `.into_response()` without `.on_text(...)` / `.on_message(...)` for a broadcast-only WebSocket, or call `peer.send_text(...)` / `peer.send_json(...)` inside your callback to reply directly to that single client.
 
 ## Step 6. Test realtime broadcasts and presence in isolation
 

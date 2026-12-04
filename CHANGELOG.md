@@ -4,6 +4,20 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-04
+
+### Added
+
+- **Managed zero-spawn WebSocket streams (`slabs-realtime`, `slabs-framework`):** Added `Realtime::ws_stream(ws, topic)`, `WsStream`, `WsPeer`, and `format_ws_envelope`. Drives bidirectional WebSocket upgrades in a single `tokio::select!` loop with automatic `MAX_WS_MESSAGE_BYTES` / `MAX_WS_FRAME_BYTES` limits, 25-second ping keep-alives, lag resilience, optional `PresenceGuard` lifecycle tracking (`.presence(...)`), and direct client replies (`peer.send_text`, `peer.send_json`, `peer.close`) with zero manual `tokio::spawn` tasks.
+- **Mechanical Dune-style guardrails in `slabs new app` (`slabs-cli`):** Generated applications now ship strict `[lints.clippy]` rules (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `dbg_macro`, `print_stdout`, `print_stderr`, `allow_attributes_without_reason`, `await_holding_lock`, `await_holding_refcell_ref`, `disallowed_methods`, `disallowed_types`) and a root `clippy.toml` exempting `#[cfg(test)]` modules while banning `std::thread::sleep`, blocking `std::fs::*`, detached `tokio::task::spawn`, raw `sqlx::Pool::{connect, connect_with, begin}`, `sqlx::sqlite::SqlitePoolOptions`, and legacy `slabs_db::Db::pool` with agent-prescriptive `reason` prompts pointing to `AppCtx` APIs and `slabs docs read <topic>`.
+- **Architectural & SQLite WAL checks in `slabs check` (`slabs-cli`):** Added seven deterministic checks (`forbidden-mvc-layout`, `cross-slab-import`, `multi-route-slab`, `bare-allow-in-slab`, `write-on-reader-pool`, `select-on-writer-pool`, and `untransacted-multi-write`) plus a `clippy guardrails` check in `slabs doctor`.
+- **Uniform agent-prescriptive diagnostics (`slabs-cli`):** Every `[security]`, `[sql]`, and `[explain]` finding now prints an actionable `fix:` line and a verified `doc: Run: slabs docs read <topic>` command.
+
+### Changed
+
+- **Workspace lint hardening (`Cargo.toml`, `slabs-build`):** Enabled `allow_attributes_without_reason`, `dbg_macro`, `todo`, `unimplemented`, `await_holding_lock = "deny"`, and `await_holding_refcell_ref = "deny"` across all 16 workspace crates, and updated `slabs-build` to emit an explicit `reason` on `collect_schedules()`.
+- **Long app name formatting (`slabs-cli`):** `slabs new app` now wraps `TestApp::boot(...)` across lines when the app name pushes the line past 100 characters so newly generated apps pass `cargo fmt --check` immediately.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added
