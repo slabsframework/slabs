@@ -10,22 +10,31 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
 ## Release checklist
 
 1. Update `[workspace.package].version` and every internal `slabs-*` version under `[workspace.dependencies]` in `Cargo.toml`.
-2. Move release notes into a versioned heading in `CHANGELOG.md`.
-3. Run the full verification and dry-run script:
+2. Update `sogamoso/slabs-docs` for the new version, sync the Markdown guides into `crates/slabs/docs/`, and regenerate `crates/slabs/docs/INDEX.md`.
+3. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
+4. Run the full verification and dry-run script:
 
    ```bash
    mise exec -- sh scripts/publish.sh --dry-run
    ```
 
-4. Commit the version bump and tag the release:
+5. Commit the version bump and tag the release:
 
    ```bash
-   git commit -am "chore(release): v0.1.0"
-   git tag -a v0.1.0 -m "v0.1.0"
-   git push origin main v0.1.0
+   git commit -am "chore(release): v0.10.0"
+   git tag -a v0.10.0 -m "v0.10.0"
+   git push origin main v0.10.0
    ```
 
 Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies formatting, Clippy, Rustdoc, doctests, and `cargo nextest`, then runs `cargo publish --workspace` in dependency order.
+
+## Post-release companion updates
+
+Once the new version is live on crates.io, update all three companion repositories:
+
+1. **`sogamoso/slabs-docs`:** Cut and push the matching `vX.Y.Z` tag (before pushing `main` so GitHub Pages builds from the new tag) and update `versions.json`.
+2. **`sogamoso/slabs-reference-apps`:** Upgrade `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
+3. **`sogamoso/slabs-website`:** Update the homepage code tabs in `index.html` to reflect the latest APIs and idioms, update the capability cards if new features landed, and refresh the slab/job counts for `campfire`, `fizzy`, and `writebook`.
 
 To publish locally instead of via GitHub Actions:
 
