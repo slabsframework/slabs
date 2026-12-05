@@ -7,8 +7,8 @@
 //!   `Jobs::enqueue_with_options_in_tx` (`lib.rs:193-237`) inside `Db::begin()`
 //! - `ClaimNext` -> `Jobs::claim_next` (`lib.rs:254-284`)
 //! - `ReclaimStaleJobs` -> `Jobs::reclaim_stale_jobs` (`lib.rs:291-331`)
-//! - `WorkerMarkDone` -> `Jobs::mark_done` (`lib.rs:334-346`, worker call at `lib.rs:561`)
-//! - `WorkerMarkDead` -> `Jobs::mark_dead` (`lib.rs:349-364`, worker call at `lib.rs:620`)
+//! - `WorkerMarkDone` -> `Jobs::mark_done_attempt` (fenced by `AND attempts = ?`)
+//! - `WorkerMarkDead` -> `Jobs::mark_dead_attempt` (fenced by `AND attempts = ?`)
 //! - `WorkerMarkFailed` -> `Jobs::mark_failed` (`lib.rs:372-414`, worker calls at `lib.rs:636, 694, 743`)
 //! - `WorkerCrash` -> mid-handler process crash / `SIGKILL` (drops worker memory without DB update)
 
@@ -421,11 +421,9 @@ impl Model for SlabsJobsModel {
             }
 
             QueueAction::WorkerMarkDone { worker_idx } => {
-                // `mark_done` (`lib.rs:334-346`, called from `lib.rs:561`):
+                // `mark_done_attempt`:
                 // UPDATE slabs_jobs SET status = 'done', locked_until = NULL, updated_at = ?
-                // WHERE id = ? AND status = 'running'
-                //
-                // NOTE: Faithfully omits `AND attempts = ?` to match `lib.rs:339` verbatim.
+                // WHERE id = ? AND status = 'running' AND attempts = ?
                 let WorkerState::Working {
                     job_idx, attempt, ..
                 } = next.workers[worker_idx]
@@ -436,7 +434,7 @@ impl Model for SlabsJobsModel {
 
                 let mut became_done = false;
                 if let SlotState::Committed(row) = &mut next.slots[job_idx] {
-                    if row.status == DbStatus::Running {
+                    if row.status == DbStatus::Running && row.attempts == attempt {
                         if row.attempts != attempt {
                             next.flags.set(GhostFlags::STALE_DONE_OR_DEAD_CLOBBER);
                         }
@@ -457,11 +455,9 @@ impl Model for SlabsJobsModel {
             }
 
             QueueAction::WorkerMarkDead { worker_idx } => {
-                // `mark_dead` (`lib.rs:349-364`, called from `lib.rs:620`):
+                // `mark_dead_attempt`:
                 // UPDATE slabs_jobs SET status = 'dead', locked_until = NULL, last_error = ?, updated_at = ?
-                // WHERE id = ? AND status = 'running'
-                //
-                // NOTE: Faithfully omits `AND attempts = ?` to match `lib.rs:356` verbatim.
+                // WHERE id = ? AND status = 'running' AND attempts = ?
                 let WorkerState::Working {
                     job_idx, attempt, ..
                 } = next.workers[worker_idx]
@@ -472,7 +468,7 @@ impl Model for SlabsJobsModel {
 
                 let mut became_dead = false;
                 if let SlotState::Committed(row) = &mut next.slots[job_idx] {
-                    if row.status == DbStatus::Running {
+                    if row.status == DbStatus::Running && row.attempts == attempt {
                         if row.attempts != attempt {
                             next.flags.set(GhostFlags::STALE_DONE_OR_DEAD_CLOBBER);
                         }
@@ -719,7 +715,7 @@ fn safety_invariants_hold_under_all_interleavings() {
         max_time: 5,
         allow_delayed_enqueue: true,
         fair_progress_only: false,
-        check_done_dead_attempt_fencing: false,
+        check_done_dead_attempt_fencing: true,
     };
 
     let checker = model.checker().threads(num_cpus_hint()).spawn_bfs().join();
@@ -752,7 +748,7 @@ fn liveness_every_committed_job_eventually_reaches_terminal_state() {
         max_time: 6,
         allow_delayed_enqueue: true,
         fair_progress_only: true,
-        check_done_dead_attempt_fencing: false,
+        check_done_dead_attempt_fencing: true,
     };
 
     let checker = model.checker().threads(num_cpus_hint()).spawn_bfs().join();
@@ -763,18 +759,10 @@ fn liveness_every_committed_job_eventually_reaches_terminal_state() {
     );
 }
 
-/// REAL BUG WITNESS (Stateright):
-/// `Jobs::mark_done` (`crates/slabs-jobs/src/lib.rs:339`) and
-/// `Jobs::mark_dead` (`crates/slabs-jobs/src/lib.rs:356`) filter only by
-/// `WHERE id = ? AND status = 'running'` — unlike `Jobs::mark_failed` (`lib.rs:382, 402`),
-/// which also fences by `AND attempts = ?`.
-///
-/// Run with:
-/// `mise exec -- cargo test -p slabs-jobs --test formal_job_model -- --ignored`
-/// to observe the exact Stateright counterexample trace where a stalled worker from attempt 1
-/// clobbers attempt 2's active lease.
+/// Promoted regression invariant (Stateright):
+/// `Jobs::mark_done_attempt` and `Jobs::mark_dead_attempt` fence by `AND attempts = ?`,
+/// preventing a stalled worker from attempt 1 from clobbering attempt 2's active lease.
 #[test]
-#[ignore = "REAL BUG in slabs-jobs: mark_done (lib.rs:339) and mark_dead (lib.rs:356) omit AND attempts = ? fencing"]
 fn stale_worker_cannot_clobber_active_lease_on_done_or_dead() {
     let model = SlabsJobsModel {
         num_jobs: 1,
@@ -849,21 +837,19 @@ async fn real_sqlite_conformance_matches_model_transitions() {
     assert!(current.locked_until.is_some());
 
     // 6. Active attempt 2 completes; job stays permanently `done`.
-    jobs.mark_done(&attempt2.id).await.unwrap();
+    assert!(jobs.mark_done_attempt(&attempt2).await.unwrap());
     let done = jobs.list_recent(1).await.unwrap().pop().unwrap();
     assert_eq!(done.status, "done");
     assert!(done.locked_until.is_none());
     assert!(jobs.claim_next().await.unwrap().is_none());
 }
 
-/// REAL SQLITE REPRODUCER for the Stateright counterexample in
-/// [`stale_worker_cannot_clobber_active_lease_on_done_or_dead`]:
-/// Demonstrates on live SQLite that a stale worker from attempt 1 calling `mark_dead`
-/// kills attempt 2's active lease, leaving the job permanently `dead` even when attempt 2
-/// subsequently calls `mark_done`.
+/// Live SQLite regression test for the Stateright lease-fencing property:
+/// verifies that a stale worker from attempt 1 calling `mark_dead_attempt` or
+/// `mark_done_attempt` cannot clobber attempt 2's active lease, while attempt 2
+/// can still complete normally.
 #[tokio::test]
-#[ignore = "REAL BUG REPRO: stale worker 1 mark_dead clobbers active worker 2 lease in live SQLite"]
-async fn real_sqlite_repro_stale_worker_clobbers_active_lease_on_mark_dead() {
+async fn real_sqlite_stale_worker_cannot_clobber_active_lease_on_done_or_dead() {
     let t0 = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap();
     let clock = Clock::fixed(t0);
 
@@ -889,19 +875,24 @@ async fn real_sqlite_repro_stale_worker_clobbers_active_lease_on_mark_dead() {
     assert_eq!(worker2_job.id, job_id);
     assert_eq!(worker2_job.attempts, 2);
 
-    // Stale Worker 1 finishes with a permanent error and calls `mark_dead(&worker1_job.id, ...)`.
-    jobs.mark_dead(&worker1_job.id, "stale worker 1 validation error")
+    // Stale Worker 1 attempts both `mark_dead_attempt` and `mark_done_attempt` — both must be fenced.
+    assert!(!jobs
+        .mark_dead_attempt(&worker1_job, "stale worker 1 validation error")
         .await
-        .unwrap();
+        .unwrap());
+    assert!(!jobs.mark_done_attempt(&worker1_job).await.unwrap());
 
-    // EXPECTED (if fenced by `attempts`): Worker 2's active lease on attempt 2 must still be `running`.
-    // ACTUAL (bug in lib.rs:356): status was overwritten to `dead` and `locked_until` cleared.
+    // Worker 2's active lease on attempt 2 must still be `running` with `locked_until` intact.
     let row = jobs.list_recent(1).await.unwrap().pop().unwrap();
-    assert_eq!(
-        row.status, "running",
-        "stale worker 1 clobbered worker 2's active lease (attempts={}): got status={}",
-        row.attempts, row.status
-    );
+    assert_eq!(row.status, "running");
+    assert_eq!(row.attempts, 2);
+    assert!(row.locked_until.is_some());
+
+    // Worker 2 finishes attempt 2 cleanly.
+    assert!(jobs.mark_done_attempt(&worker2_job).await.unwrap());
+    let done = jobs.list_recent(1).await.unwrap().pop().unwrap();
+    assert_eq!(done.status, "done");
+    assert!(done.locked_until.is_none());
 }
 
 fn num_cpus_hint() -> usize {

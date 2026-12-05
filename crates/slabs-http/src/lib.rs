@@ -1246,7 +1246,7 @@ impl JobRegistry {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("invalid job payload: {e}");
-                let _ = ctx.jobs.mark_dead(&job.id, &msg).await;
+                let _ = ctx.jobs.mark_dead_attempt(job, &msg).await;
                 record_poison_pill_job_incident(ctx, job, &msg).await;
                 return Err(SlabError::bad_request(msg));
             }
@@ -1271,7 +1271,7 @@ impl JobRegistry {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("invalid job payload: {e}");
-                let _ = ctx.jobs.mark_dead(&record.id, &msg).await;
+                let _ = ctx.jobs.mark_dead_attempt(&record, &msg).await;
                 record_poison_pill_job_incident(ctx, &record, &msg).await;
                 return Err(SlabError::bad_request(msg));
             }
@@ -1279,7 +1279,7 @@ impl JobRegistry {
 
         match (def.handler)(ctx.clone(), payload).await {
             Ok(()) => {
-                ctx.jobs.mark_done(&record.id).await?;
+                let _ = ctx.jobs.mark_done_attempt(&record).await?;
             }
             Err(err) => {
                 tracing::warn!(job_id = %record.id, job_name = %record.job_name, error = %err, "job execution failed");

@@ -16,8 +16,7 @@ Run exhaustive BFS model checking (`stateright`) plus live SQLite conformance ch
     - `Jobs::enqueue_in_tx` (`lib.rs:178-186`) and `Jobs::enqueue_with_options_in_tx` (`lib.rs:193-237`)
     - `Jobs::claim_next` (`lib.rs:254-284`)
     - `Jobs::reclaim_stale_jobs` (`lib.rs:291-331`)
-    - `Jobs::mark_done` (`lib.rs:334-346`)
-    - `Jobs::mark_dead` (`lib.rs:349-364`)
+    - `Jobs::mark_done_attempt` / `Jobs::mark_dead_attempt` (attempt-fenced worker transitions)
     - `Jobs::mark_failed` (`lib.rs:372-414`)
     - `Jobs::spawn_workers_with_telemetry` worker state transitions (`lib.rs:531-786`)
   - `crates/slabs-db/src/lib.rs`:
@@ -29,16 +28,10 @@ Run exhaustive BFS model checking (`stateright`) plus live SQLite conformance ch
 mise exec -- cargo test -p slabs-jobs --test formal_job_model
 ```
 
-To inspect state counts (~106,010 safety states + 55 liveness states, ~0.1s total):
+To inspect state counts (~100k+ safety states + liveness states, ~0.1s total):
 
 ```bash
 mise exec -- cargo test -p slabs-jobs --test formal_job_model -- --nocapture
-```
-
-To reproduce the open real bug witness (`mark_done` / `mark_dead` missing `AND attempts = ?` fencing):
-
-```bash
-mise exec -- cargo test -p slabs-jobs --test formal_job_model -- --ignored --nocapture
 ```
 
 ## Verified Properties & Production Harm Prevented
@@ -55,18 +48,13 @@ mise exec -- cargo test -p slabs-jobs --test formal_job_model -- --ignored --noc
 | `claim_respects_run_at` | `claim_next` never claims a job with `run_at > now`. | Delayed jobs or backoff retries firing immediately and hammering failing downstreams. |
 | `reclaim_respects_lease_expiry` | `reclaim_stale_jobs` never reclaims a job while `locked_until >= now` (strict `<` boundary). | Reclaiming a live worker's job at the exact lease boundary and creating dual active leases. |
 | `mark_failed_fenced_by_attempt` | A stale worker calling `mark_failed` (`WHERE id = ? AND status = 'running' AND attempts = ?`) cannot mutate a newer attempt. | A slow/stalled worker from attempt 1 resetting or dead-lettering attempt 2's live run. |
+| `no_stale_worker_clobbers_active_lease` | A stale worker calling `mark_done_attempt` or `mark_dead_attempt` (`AND attempts = ?`) cannot overwrite a newer worker's active lease. | Stalled worker from attempt 1 marking attempt 2's live job `done` or `dead` after lease reclamation. |
 
 ### Liveness & Reachability (`Property::eventually` & `Property::sometimes`)
 
 - `every_committed_job_reaches_terminal_state` (`eventually`, under weak fairness): Every committed job eventually reaches `done` or `dead` even across crashes, lease expiries, and retries — catches stuck-job deadlocks and missing `attempts >= max_attempts` dead-letter transitions.
 - Reachability witnesses (`sometimes`): Confirms the model exercises normal completion, retried completion (`attempts >= 2`), dead-lettering, mid-job crash recovery, and rolled-back enqueue transactions (prevents vacuous safety proofs).
-
-### Open Real Finding (Currently `#[ignore]` Until Fixed)
-
-- `no_stale_worker_clobbers_active_lease` (`stale_worker_cannot_clobber_active_lease_on_done_or_dead`) and live SQLite reproducer (`real_sqlite_repro_stale_worker_clobbers_active_lease_on_mark_dead`):
-  - **Root cause:** Unlike `Jobs::mark_failed` (`lib.rs:382, 402`), `Jobs::mark_done` (`lib.rs:339`) and `Jobs::mark_dead` (`lib.rs:356`) filter only by `WHERE id = ? AND status = 'running'` and omit `AND attempts = ?`.
-  - **Harm:** If Worker 0 stalls past its 330s lease, `reclaim_stale_jobs` returns the job to `pending`, Worker 1 claims attempt 2, and stale Worker 0 then calls `mark_dead(&job.id, ...)` or `mark_done(&job.id)`, it overwrites Worker 1's active attempt 2.
-  - **Promotion rule:** Once `mark_done` / `mark_dead` (or attempt-fenced equivalents used by workers) enforce `AND attempts = ?`, update `WorkerMarkDone` / `WorkerMarkDead` in `formal_job_model.rs`, set `check_done_dead_attempt_fencing: true` in `safety_invariants_hold_under_all_interleavings`, and remove `#[ignore]` from both witness tests.
+- Live SQLite conformance & regression tests: `real_sqlite_conformance_matches_model_transitions` and `real_sqlite_stale_worker_cannot_clobber_active_lease_on_done_or_dead` replay the Stateright transitions against live in-memory SQLite + `Clock::fixed`.
 
 ## Bounds & Explicit Assumptions
 

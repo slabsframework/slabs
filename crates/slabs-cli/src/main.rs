@@ -61,6 +61,11 @@
 //!   `slabs-framework` version.
 //! - `slabs docs read [topic]`: print `INDEX.md` (when `topic` is omitted) or the matching bundled
 //!   Markdown guide to stdout.
+//! - `slabs verify init [--force]`: scaffold a Bombadil LTL browser UI specification in
+//!   `tests/bombadil/app.ts` and the `verify-ui` agent skill.
+//! - `slabs verify ui [--spec <path>] [--time-limit <dur>] [--url <origin>] [--trace <path>] [--package <name>] [--headed]`:
+//!   boot an isolated ephemeral instance of the app (unless `--url` is passed) and run autonomous
+//!   browser UI property-based testing with the standalone `bombadil` binary (zero Node.js).
 //!
 //! # Why `slabs fmt` exists
 //!
@@ -196,6 +201,42 @@ enum Commands {
     Job {
         #[command(subcommand)]
         action: JobAction,
+    },
+    /// Autonomous UI property-based verification with Bombadil (zero Node.js)
+    Verify {
+        #[command(subcommand)]
+        action: VerifyAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum VerifyAction {
+    /// Scaffold a Bombadil LTL UI specification in `tests/bombadil/app.ts` and the `verify-ui` skill
+    Init {
+        /// Overwrite `tests/bombadil/app.ts` if it already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run Bombadil browser property-based testing against an ephemeral (or running) Slabs app
+    Ui {
+        /// Path to a Bombadil TypeScript spec (defaults to `tests/bombadil/app.ts` or first `tests/bombadil/*.ts`)
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Exploration duration passed to `bombadil browser test --time-limit` (for example `25s`, `1m`)
+        #[arg(long, default_value = "25s")]
+        time_limit: String,
+        /// Target an already-running server URL instead of booting an ephemeral sandbox
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional path to save the Bombadil `.trace` file (preserved automatically on failure)
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Cargo package name (inferred from `<app_dir>/Cargo.toml` if omitted)
+        #[arg(long, short)]
+        package: Option<String>,
+        /// Show the browser window instead of running headless
+        #[arg(long)]
+        headed: bool,
     },
 }
 
@@ -805,6 +846,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 package,
             } => {
                 run_job_cli(&cli.app_dir, &name, &payload, package).await?;
+            }
+        },
+        Commands::Verify { action } => match action {
+            VerifyAction::Init { force } => {
+                let spec_path = scaffold_bombadil_spec(&cli.app_dir, force)?;
+                println!("Created {}", spec_path.display());
+                println!("Next: run `slabs verify ui` to explore your app with Bombadil.");
+            }
+            VerifyAction::Ui {
+                spec,
+                time_limit,
+                url,
+                trace,
+                package,
+                headed,
+            } => {
+                run_verify_ui(
+                    &cli.app_dir,
+                    spec.as_deref(),
+                    &time_limit,
+                    url.as_deref(),
+                    trace.as_deref(),
+                    package,
+                    headed,
+                )
+                .await?;
             }
         },
     }
@@ -1860,6 +1927,7 @@ fn scaffold_app_with_css(
     fs::create_dir_all(dir.join(".agents/skills/review-slab"))?;
     fs::create_dir_all(dir.join(".agents/skills/deploy-app"))?;
     fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
+    fs::create_dir_all(dir.join(".agents/skills/verify-ui"))?;
     fs::create_dir_all(dir.join(".claude"))?;
 
     let dep_ver = env!("CARGO_PKG_VERSION");
@@ -2508,7 +2576,7 @@ jobs:
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
 - Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
-- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`), with `.claude/skills` linked to `.agents/skills` for Claude Code.
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code.
 - Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs` before finishing changes.
 "
     );
@@ -2558,6 +2626,7 @@ fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         ("review-slab", SKILL_REVIEW_SLAB),
         ("deploy-app", SKILL_DEPLOY_APP),
         ("fix-incident", SKILL_FIX_INCIDENT),
+        ("verify-ui", SKILL_VERIFY_UI),
     ];
 
     for (skill_name, contents) in skills {
@@ -7600,6 +7669,297 @@ async fn run_dev_ephemeral(
     Ok(())
 }
 
+fn find_bombadil_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Ok(raw) = std::env::var("BOMBADIL_BIN") {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Some(found) = find_in_path("bombadil") {
+        return Ok(found);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/bombadil");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(concat!(
+        "bombadil binary not found (checked BOMBADIL_BIN, PATH, and ~/.local/bin/bombadil).\n",
+        "Install the standalone binary (zero Node.js required):\n",
+        "  macOS arm64:  mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/bombadil https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-aarch64-darwin && chmod +x ~/.local/bin/bombadil\n",
+        "  Linux x86_64: mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/bombadil https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux && chmod +x ~/.local/bin/bombadil"
+    )
+    .into())
+}
+
+fn find_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{binary_name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_bombadil_spec(
+    app_dir: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = explicit {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            app_dir.join(path)
+        };
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "Bombadil specification not found at {}",
+            candidate.display()
+        )
+        .into());
+    }
+
+    let bombadil_dir = app_dir.join("tests/bombadil");
+    let default_spec = bombadil_dir.join("app.ts");
+    if default_spec.is_file() {
+        return Ok(default_spec);
+    }
+
+    if bombadil_dir.is_dir() {
+        let mut candidates: Vec<PathBuf> = fs::read_dir(&bombadil_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ts"))
+            .collect();
+        candidates.sort();
+        if let Some(first) = candidates.into_iter().next() {
+            return Ok(first);
+        }
+    }
+
+    Err(format!(
+        "No Bombadil specification found under {}.\nRun `slabs verify init` to scaffold tests/bombadil/app.ts.",
+        bombadil_dir.display()
+    )
+    .into())
+}
+
+fn scaffold_bombadil_spec(
+    app_dir: &Path,
+    force: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let bombadil_dir = app_dir.join("tests/bombadil");
+    fs::create_dir_all(&bombadil_dir)?;
+    let spec_path = bombadil_dir.join("app.ts");
+    if spec_path.exists() && !force {
+        return Err(format!(
+            "{} already exists (pass --force to overwrite)",
+            spec_path.display()
+        )
+        .into());
+    }
+    fs::write(&spec_path, STARTER_BOMBADIL_SPEC)?;
+
+    let skill_dir = app_dir.join(".agents/skills/verify-ui");
+    let skill_path = skill_dir.join("SKILL.md");
+    if !skill_path.exists() {
+        fs::create_dir_all(&skill_dir)?;
+        fs::write(&skill_path, SKILL_VERIFY_UI)?;
+    }
+
+    Ok(spec_path)
+}
+
+async fn wait_for_health_ready(
+    origin: &str,
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let health_url = format!("{}/health/ready", origin.trim_end_matches('/'));
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!(
+                "ephemeral Slabs app exited with {status} before {health_url} became ready"
+            )
+            .into());
+        }
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for {health_url} after {}s",
+                timeout.as_secs()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn run_verify_ui(
+    app_dir: &Path,
+    spec_override: Option<&Path>,
+    time_limit: &str,
+    url_override: Option<&str>,
+    trace_override: Option<&Path>,
+    package: Option<String>,
+    headed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bombadil_bin = find_bombadil_binary()?;
+    let spec_path = resolve_bombadil_spec(app_dir, spec_override)?;
+
+    let mut sandbox_guard: Option<SandboxDirGuard> = None;
+    let mut app_child: Option<tokio::process::Child> = None;
+
+    let origin = if let Some(raw_url) = url_override {
+        normalize_base_url(raw_url)?
+    } else {
+        let pkg = match package {
+            Some(p) => {
+                validate_app_name(&p)?;
+                p
+            }
+            None => infer_package_name(app_dir)?,
+        };
+        let sandbox_dir = new_ephemeral_sandbox_dir();
+        let sandbox = prepare_ephemeral_sandbox(app_dir, &sandbox_dir).await?;
+        sandbox_guard = Some(SandboxDirGuard(sandbox_dir));
+
+        let bind_addr = pick_ephemeral_bind_addr(None)?;
+        let secret_key = ephemeral_secret_key();
+        let db_url = format!("sqlite://{}?mode=rwc", sandbox.db_path.display());
+
+        if app_dir.join("assets/input.css").is_file()
+            && !app_dir.join("assets/styles/app.css").is_file()
+        {
+            let _ = run_tailwind(app_dir, false).await;
+        }
+
+        let origin = format!("http://{bind_addr}");
+        println!("[slabs verify ui] starting ephemeral `{pkg}` on {origin}...");
+
+        let manifest_path = app_dir.join("Cargo.toml");
+        let mut app_cmd = Command::new("cargo");
+        app_cmd.args(["run", "-p", &pkg]);
+        if manifest_path.is_file() {
+            app_cmd.arg("--manifest-path").arg(&manifest_path);
+        }
+        app_cmd
+            .current_dir(app_dir)
+            .env("SLABS_ENV", "development")
+            .env("SLABS_BIND", &bind_addr)
+            .env("DATABASE_URL", &db_url)
+            .env("SLABS_STORAGE_DIR", &sandbox.storage_dir)
+            .env("SLABS_SECRET_KEY", &secret_key)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+
+        let mut child = app_cmd.spawn()?;
+        if let Err(err) = wait_for_health_ready(&origin, &mut child, Duration::from_secs(90)).await
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+        app_child = Some(child);
+        origin
+    };
+
+    let (trace_path, user_requested_trace) = match trace_override {
+        Some(path) => (path.to_path_buf(), true),
+        None => (
+            std::env::temp_dir().join(format!(
+                "slabs-bombadil-{}.trace",
+                slabs_core::id::new("trc")
+            )),
+            false,
+        ),
+    };
+
+    println!(
+        "[slabs verify ui] running {} against {origin} (time-limit={time_limit}, spec={})",
+        bombadil_bin.display(),
+        spec_path.display()
+    );
+
+    let mut cmd = Command::new(&bombadil_bin);
+    cmd.arg("browser").arg("test");
+    if !headed {
+        cmd.arg("--headless");
+    }
+    cmd.arg("--exit-on-violation")
+        .arg("--time-limit")
+        .arg(time_limit)
+        .arg("--output-path")
+        .arg(&trace_path)
+        .arg("--output-path-overwrite")
+        .arg(&origin)
+        .arg(&spec_path);
+
+    let status = cmd.status().await?;
+
+    if let Some(mut child) = app_child {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    drop(sandbox_guard);
+
+    if trace_path.is_file() {
+        if let Ok(out) = Command::new(&bombadil_bin)
+            .arg("trace")
+            .arg(&trace_path)
+            .output()
+            .await
+        {
+            let state_count = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.starts_with('#'))
+                .count();
+            println!("[slabs verify ui] explored {state_count} browser states (exit={status})");
+        }
+    }
+
+    if !status.success() {
+        return Err(format!(
+            "Bombadil found UI property violations (exit={status}). Trace preserved at: {}\nInspect with:\n  {} trace {}\n  {} browser inspect {}",
+            trace_path.display(),
+            bombadil_bin.display(),
+            trace_path.display(),
+            bombadil_bin.display(),
+            trace_path.display()
+        )
+        .into());
+    }
+
+    if !user_requested_trace {
+        let _ = fs::remove_file(&trace_path);
+    }
+    println!("[slabs verify ui] PASS — zero property violations.");
+    Ok(())
+}
+
 fn ensure_tailwind_paths(app_dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let input = app_dir.join("assets/input.css");
     let output = app_dir.join("assets/styles/app.css");
@@ -10003,6 +10363,163 @@ slabs check --slab <feature>/<action> --explain
    ```
 ";
 
+const STARTER_BOMBADIL_SPEC: &str = r#"// Bombadil UI property-based testing specification for this Slabs app.
+//
+// Zero Node.js runtime required: run with `slabs verify ui`.
+
+import { always } from "@antithesishq/bombadil";
+import { extract } from "@antithesishq/bombadil/browser";
+
+export {
+  back,
+  clicks,
+  forward,
+  inputs,
+  reload,
+  scroll,
+  waitOnce,
+} from "@antithesishq/bombadil/browser/defaults/actions";
+
+export {
+  noConsoleErrors,
+  noHttpErrorCodes,
+  noUncaughtExceptions,
+  noUnhandledPromiseRejections,
+} from "@antithesishq/bombadil/browser/defaults/properties";
+
+const SERVER_ERROR_PATTERNS = [
+  "internal server error",
+  "500 internal",
+  "panicked at",
+  "rust_backtrace",
+  "application error",
+  "service unavailable",
+];
+
+const pageSnapshot = extract((state) => {
+  const doc = state.document;
+  const win = state.window;
+  const html = doc.documentElement;
+  const body = doc.body;
+  const visibleText = body ? body.innerText || "" : "";
+  const main = doc.querySelector("main");
+  const mainRect = main ? main.getBoundingClientRect() : null;
+  const mainText = main ? (main as HTMLElement).innerText || "" : "";
+
+  return {
+    pathname: win.location.pathname || "/",
+    title: doc.title || "",
+    visibleText,
+    scrollWidth: html ? html.scrollWidth : 0,
+    innerWidth: win.innerWidth || 0,
+    hasMain: Boolean(main),
+    mainVisible: Boolean(mainRect && mainRect.width > 0 && mainRect.height > 0),
+    mainTextLength: mainText.trim().length,
+  };
+});
+
+export const noServerErrorPages = always(() => {
+  const s = pageSnapshot.current;
+  const lowerBody = s.visibleText.toLowerCase();
+  const lowerTitle = s.title.toLowerCase();
+  return !SERVER_ERROR_PATTERNS.some(
+    (pat) => lowerBody.includes(pat) || lowerTitle.includes(pat),
+  );
+});
+
+export const nonEmptyDocumentTitle = always(() => {
+  return pageSnapshot.current.title.trim().length > 0;
+});
+
+export const mainContentVisible = always(() => {
+  const s = pageSnapshot.current;
+  if (!s.hasMain) return true;
+  return s.mainVisible && s.mainTextLength > 0;
+});
+
+export const noHorizontalOverflow = always(() => {
+  const s = pageSnapshot.current;
+  if (s.innerWidth <= 0) return true;
+  return s.scrollWidth <= s.innerWidth + 2;
+});
+
+export const noRawJsonLeakedIntoDom = always(() => {
+  const text = pageSnapshot.current.visibleText;
+  return !/\{"[a-z_]+":/.test(text);
+});
+"#;
+
+const SKILL_VERIFY_UI: &str = r"---
+name: verify-ui
+description: Autonomous browser UI property-based testing with Bombadil against an ephemeral Slabs app. Use after UI, HTMX, SSE, layout, or client-behavior changes.
+---
+
+# Verify UI with Bombadil
+
+Run autonomous browser exploration with [Bombadil](https://github.com/antithesishq/bombadil) against an isolated ephemeral instance of your Slabs app. No Node.js runtime is required; Bombadil ships as a standalone Rust binary.
+
+## 1. Scaffold a specification (once per app)
+
+If your app does not yet have a spec under `tests/bombadil/`, scaffold one:
+
+```bash
+slabs verify init
+```
+
+This creates `tests/bombadil/app.ts` with universal Slabs UI invariants:
+
+- Zero uncaught browser exceptions, unhandled promise rejections, `console.error` logs, or HTTP 4xx/5xx asset errors.
+- Zero server panic or 500 error pages.
+- Visible `<main>` content and non-empty document title on every page.
+- Zero horizontal layout overflow.
+- Zero raw JSON payloads leaked into visible DOM text.
+
+Edit `tests/bombadil/app.ts` to add app-specific invariants (for example: unauthenticated routes must never render admin controls, theme toggles must stay consistent with `html.dark` / `data-theme`, and live SSE containers must format events rather than dumping JSON).
+
+## 2. Run autonomous UI verification
+
+```bash
+slabs verify ui
+```
+
+`slabs verify ui` automatically:
+
+1. Boots an isolated ephemeral instance of your app (temporary SQLite database, migrations, optional `seeds.sql`, and free loopback port).
+2. Waits for `GET /health/ready` to return HTTP 200.
+3. Runs headless Bombadil against `tests/bombadil/*.ts` for `--time-limit` (default `25s`).
+4. Cleans up the ephemeral process and temporary directory on exit.
+
+Useful flags:
+
+```bash
+# Longer exploration window
+slabs verify ui --time-limit 45s
+
+# Target a specific specification file
+slabs verify ui --spec tests/bombadil/beacon.ts
+
+# Test an already-running local dev server instead of booting an ephemeral sandbox
+slabs verify ui --url http://127.0.0.1:3000
+
+# Save the trace file even on success
+slabs verify ui --trace /tmp/ui.trace
+```
+
+## 3. Triage a violation
+
+When Bombadil finds a violation, `slabs verify ui` exits non-zero and preserves the `.trace` file:
+
+```bash
+bombadil trace <trace_path>
+bombadil browser inspect <trace_path>
+```
+
+1. Read the sequence of clicks, scrolls, and navigations leading to the violated property.
+2. Add a co-located regression test in the owning `slabs/<feature>/<action>.rs` file.
+3. Fix the root cause and re-run both `slabs check --no-docs` and `slabs verify ui`.
+4. Never weaken a property to silence a real UI failure.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10711,6 +11228,7 @@ ENV SLABS_ENV=development
             "review-slab",
             "deploy-app",
             "fix-incident",
+            "verify-ui",
         ];
         for skill in skill_names {
             let agents_path = app_dir.join(".agents/skills").join(skill).join("SKILL.md");
@@ -10761,6 +11279,7 @@ ENV SLABS_ENV=development
             ("review-slab", SKILL_REVIEW_SLAB),
             ("deploy-app", SKILL_DEPLOY_APP),
             ("fix-incident", SKILL_FIX_INCIDENT),
+            ("verify-ui", SKILL_VERIFY_UI),
         ];
         for (name, constant) in bundled {
             let path = skills_dir.join(name).join("SKILL.md");
@@ -13231,6 +13750,42 @@ async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok((
         assert!(
             !gitignore.contains("assets/styles/app.css"),
             "plain CSS mode must not gitignore authored assets/styles/app.css"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_init_and_spec_resolution_work_for_app_and_custom_specs() {
+        let tmp = temp_test_dir("verify_bombadil");
+
+        // Missing spec produces actionable guidance pointing to `slabs verify init`.
+        let missing_err = resolve_bombadil_spec(&tmp, None).unwrap_err().to_string();
+        assert!(missing_err.contains("slabs verify init"));
+
+        // Custom spec under tests/bombadil/beacon.ts is auto-discovered when app.ts is absent.
+        fs::create_dir_all(tmp.join("tests/bombadil")).unwrap();
+        let beacon_spec = tmp.join("tests/bombadil/beacon.ts");
+        fs::write(&beacon_spec, "// custom spec\n").unwrap();
+        assert_eq!(resolve_bombadil_spec(&tmp, None).unwrap(), beacon_spec);
+
+        // `slabs verify init` creates tests/bombadil/app.ts + .agents/skills/verify-ui/SKILL.md.
+        let created = scaffold_bombadil_spec(&tmp, false).unwrap();
+        assert_eq!(created, tmp.join("tests/bombadil/app.ts"));
+        let contents = fs::read_to_string(&created).unwrap();
+        assert!(contents.contains("@antithesishq/bombadil"));
+        assert!(contents.contains("noServerErrorPages"));
+        assert!(tmp.join(".agents/skills/verify-ui/SKILL.md").is_file());
+
+        // Refuses overwrite without --force, overwrites with --force.
+        assert!(scaffold_bombadil_spec(&tmp, false).is_err());
+        assert!(scaffold_bombadil_spec(&tmp, true).is_ok());
+
+        // Prefers app.ts by default, and respects explicit --spec override.
+        assert_eq!(resolve_bombadil_spec(&tmp, None).unwrap(), created);
+        assert_eq!(
+            resolve_bombadil_spec(&tmp, Some(Path::new("tests/bombadil/beacon.ts"))).unwrap(),
+            beacon_spec
         );
 
         let _ = fs::remove_dir_all(&tmp);

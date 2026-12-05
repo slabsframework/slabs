@@ -331,6 +331,9 @@ impl Jobs {
     }
 
     /// Mark `job_id` as `done` in `slabs_jobs` and clear its lease.
+    ///
+    /// Prefer [`Jobs::mark_done_attempt`] inside concurrent workers so a stalled attempt cannot
+    /// overwrite a newer worker's active lease after reclamation.
     pub async fn mark_done(&self, job_id: &str) -> SlabResult<()> {
         let now_str = format_utc(self.clock.now());
         sqlx::query(
@@ -345,7 +348,27 @@ impl Jobs {
         Ok(())
     }
 
+    /// Mark `job` as `done` only if it is still `running` on `job.attempts`, returning `true` if
+    /// the row was updated or `false` if its lease was already reclaimed by another attempt.
+    pub async fn mark_done_attempt(&self, job: &JobRecord) -> SlabResult<bool> {
+        let now_str = format_utc(self.clock.now());
+        let res = sqlx::query(
+            "UPDATE slabs_jobs
+             SET status = 'done', locked_until = NULL, updated_at = ?
+             WHERE id = ? AND status = 'running' AND attempts = ?",
+        )
+        .bind(&now_str)
+        .bind(&job.id)
+        .bind(job.attempts)
+        .execute(self.db.pool())
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Permanently mark `job_id` as `dead`, redacting secrets and truncating `error` to 4096 bytes.
+    ///
+    /// Prefer [`Jobs::mark_dead_attempt`] inside concurrent workers so a stalled attempt cannot
+    /// dead-letter a newer worker's active lease after reclamation.
     pub async fn mark_dead(&self, job_id: &str, error: &str) -> SlabResult<()> {
         let now_str = format_utc(self.clock.now());
         let redacted = slabs_core::redact::redact_text(error);
@@ -361,6 +384,27 @@ impl Jobs {
         .execute(self.db.pool())
         .await?;
         Ok(())
+    }
+
+    /// Permanently mark `job` as `dead` only if it is still `running` on `job.attempts`,
+    /// redacting secrets and truncating `error` to 4096 bytes. Returns `true` if the row was
+    /// updated or `false` if its lease was already reclaimed by another attempt.
+    pub async fn mark_dead_attempt(&self, job: &JobRecord, error: &str) -> SlabResult<bool> {
+        let now_str = format_utc(self.clock.now());
+        let redacted = slabs_core::redact::redact_text(error);
+        let truncated = truncate_error(&redacted);
+        let res = sqlx::query(
+            "UPDATE slabs_jobs
+             SET status = 'dead', locked_until = NULL, last_error = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND attempts = ?",
+        )
+        .bind(truncated)
+        .bind(&now_str)
+        .bind(&job.id)
+        .bind(job.attempts)
+        .execute(self.db.pool())
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Record a failed execution attempt for `job` and reschedule or dead-letter it.
@@ -557,48 +601,57 @@ impl Jobs {
                             let source_file = format!("jobs/{}.rs", job.job_name);
 
                             match outcome {
-                                Ok(Ok(Ok(()))) => {
-                                    if let Err(err) = jobs.mark_done(&job.id).await {
+                                Ok(Ok(Ok(()))) => match jobs.mark_done_attempt(&job).await {
+                                    Ok(false) => {
+                                        tracing::warn!(
+                                            job_id = %job.id,
+                                            attempt = job.attempts,
+                                            "skipped marking stale job attempt done after lease reclamation"
+                                        );
+                                    }
+                                    Err(err) => {
                                         tracing::error!(
                                             job_id = %job.id,
                                             error = %err,
                                             "failed to mark job done"
                                         );
                                     }
-                                    if latency_ms >= slow_job_ms {
-                                        if let Some(ref inc) = incidents {
-                                            let input = IncidentInput {
-                                                kind: "slow_job".into(),
-                                                source_file,
-                                                route_pattern: Some(job.job_name.clone()),
-                                                status_code: None,
-                                                error_message: format!(
-                                                    "slow job `{}` exceeded {slow_job_ms}ms threshold",
-                                                    job.job_name
-                                                ),
-                                                detail: Some(format!(
-                                                    "job {} ({}) finished in {latency_ms}ms (threshold {slow_job_ms}ms)",
-                                                    job.id, job.job_name
-                                                )),
-                                                context_json: json!({
-                                                    "job_id": job.id,
-                                                    "job_type": job.job_name,
-                                                    "latency_ms": latency_ms,
-                                                    "threshold_ms": slow_job_ms,
-                                                }),
-                                                git_sha: git_sha.clone(),
-                                                custom_fingerprint: None,
-                                            };
-                                            if let Err(inc_err) = inc.record(input).await {
-                                                tracing::error!(
-                                                    job_id = %job.id,
-                                                    error = %inc_err,
-                                                    "failed to record slow_job incident"
-                                                );
+                                    Ok(true) => {
+                                        if latency_ms >= slow_job_ms {
+                                            if let Some(ref inc) = incidents {
+                                                let input = IncidentInput {
+                                                    kind: "slow_job".into(),
+                                                    source_file,
+                                                    route_pattern: Some(job.job_name.clone()),
+                                                    status_code: None,
+                                                    error_message: format!(
+                                                        "slow job `{}` exceeded {slow_job_ms}ms threshold",
+                                                        job.job_name
+                                                    ),
+                                                    detail: Some(format!(
+                                                        "job {} ({}) finished in {latency_ms}ms (threshold {slow_job_ms}ms)",
+                                                        job.id, job.job_name
+                                                    )),
+                                                    context_json: json!({
+                                                        "job_id": job.id,
+                                                        "job_type": job.job_name,
+                                                        "latency_ms": latency_ms,
+                                                        "threshold_ms": slow_job_ms,
+                                                    }),
+                                                    git_sha: git_sha.clone(),
+                                                    custom_fingerprint: None,
+                                                };
+                                                if let Err(inc_err) = inc.record(input).await {
+                                                    tracing::error!(
+                                                        job_id = %job.id,
+                                                        error = %inc_err,
+                                                        "failed to record slow_job incident"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
-                                }
+                                },
                                 Ok(Ok(Err(err))) => {
                                     let err_str = err.to_string();
                                     let is_permanent = matches!(
@@ -607,7 +660,7 @@ impl Jobs {
                                             | SlabError::Validation { .. }
                                             | SlabError::ValidationErrors(_)
                                     );
-                                    let became_dead =
+                                    let mut became_dead =
                                         is_permanent || job.attempts >= job.max_attempts;
                                     if is_permanent {
                                         tracing::warn!(
@@ -616,14 +669,23 @@ impl Jobs {
                                             error = %err,
                                             "job failed permanently; dead-lettering"
                                         );
-                                        if let Err(mark_err) =
-                                            jobs.mark_dead(&job.id, &err_str).await
-                                        {
-                                            tracing::error!(
-                                                job_id = %job.id,
-                                                error = %mark_err,
-                                                "failed to mark job dead"
-                                            );
+                                        match jobs.mark_dead_attempt(&job, &err_str).await {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                became_dead = false;
+                                                tracing::warn!(
+                                                    job_id = %job.id,
+                                                    attempt = job.attempts,
+                                                    "skipped dead-lettering stale job attempt after lease reclamation"
+                                                );
+                                            }
+                                            Err(mark_err) => {
+                                                tracing::error!(
+                                                    job_id = %job.id,
+                                                    error = %mark_err,
+                                                    "failed to mark job dead"
+                                                );
+                                            }
                                         }
                                     } else {
                                         tracing::warn!(
