@@ -2219,7 +2219,7 @@ mod tests {{
 "##;
 
     let dockerfile = format!(
-        r#"FROM lukemathwalker/cargo-chef:latest-rust-1-slim AS chef
+        r#"FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS chef
 WORKDIR /app
 
 FROM chef AS planner
@@ -2464,23 +2464,28 @@ fn scaffold_deploy(
     force: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_app_name(app_name)?;
+    let db_name = infer_package_name(app_dir).unwrap_or_else(|_| app_name.to_string());
     let mut created = Vec::new();
     match target {
         DeployTarget::Kamal => {
             let path = app_dir.join("config/deploy.yml");
-            write_deploy_file(&path, &render_kamal_config(app_name), force)?;
+            write_deploy_file(&path, &render_kamal_config(app_name, &db_name), force)?;
             created.push(path);
         }
         DeployTarget::Fly => {
             let path = app_dir.join("fly.toml");
-            write_deploy_file(&path, &render_fly_config(app_name), force)?;
+            write_deploy_file(&path, &render_fly_config(app_name, &db_name), force)?;
             created.push(path);
         }
         DeployTarget::Vps => {
             let caddy_path = app_dir.join("deploy/Caddyfile");
             let service_path = app_dir.join(format!("deploy/{app_name}.service"));
             write_deploy_file(&caddy_path, &render_vps_caddyfile(app_name), force)?;
-            write_deploy_file(&service_path, &render_vps_systemd_unit(app_name), force)?;
+            write_deploy_file(
+                &service_path,
+                &render_vps_systemd_unit(app_name, &db_name),
+                force,
+            )?;
             created.push(caddy_path);
             created.push(service_path);
         }
@@ -2507,7 +2512,7 @@ fn write_deploy_file(
     Ok(())
 }
 
-fn render_kamal_config(app: &str) -> String {
+fn render_kamal_config(app: &str, db_name: &str) -> String {
     format!(
         r#"# Kamal 2 deployment configuration for `{app}` (SQLite).
 #
@@ -2556,7 +2561,7 @@ env:
     SLABS_COOKIE_SECURE: "true"
     SLABS_TRUST_PROXY: "true"
     SLABS_BIND: 0.0.0.0:3000
-    DATABASE_URL: sqlite:///data/{app}.db?mode=rwc
+    DATABASE_URL: sqlite:///data/{db_name}.db?mode=rwc
     SLABS_STORAGE_DIR: /data/storage
     SLABS_LOG_FORMAT: json
   secret:
@@ -2569,7 +2574,7 @@ env:
     )
 }
 
-fn render_fly_config(app: &str) -> String {
+fn render_fly_config(app: &str, db_name: &str) -> String {
     let volume_source = format!("{}_data", app.replace('-', "_"));
     format!(
         r#"# Fly.io deployment configuration for `{app}` (SQLite).
@@ -2599,7 +2604,7 @@ kill_timeout = "20s"
   SLABS_COOKIE_SECURE = "true"
   SLABS_TRUST_PROXY = "true"
   SLABS_BIND = "0.0.0.0:3000"
-  DATABASE_URL = "sqlite:///data/{app}.db?mode=rwc"
+  DATABASE_URL = "sqlite:///data/{db_name}.db?mode=rwc"
   SLABS_STORAGE_DIR = "/data/storage"
   SLABS_LOG_FORMAT = "json"
 
@@ -2643,14 +2648,14 @@ fn render_vps_caddyfile(app: &str) -> String {
     )
 }
 
-fn render_vps_systemd_unit(app: &str) -> String {
+fn render_vps_systemd_unit(app: &str, bin_name: &str) -> String {
     format!(
         r"# Hardened systemd unit for `{app}` (SQLite).
 # Copy to `/etc/systemd/system/{app}.service`, then run:
 #   systemctl daemon-reload && systemctl enable --now {app}
 #
 # On SIGTERM (`TimeoutStopSec=20s`), Slabs drains active requests and runs
-# `PRAGMA wal_checkpoint(TRUNCATE)` on `/data/{app}.db` before exiting.
+# `PRAGMA wal_checkpoint(TRUNCATE)` on `/data/{bin_name}.db` before exiting.
 #
 # Atomic deploy / fast rollback:
 #   ln -sfn /opt/{app}/releases/<git-sha> /opt/{app}/current
@@ -2667,7 +2672,7 @@ User=slabs
 Group=slabs
 WorkingDirectory=/opt/{app}/current
 EnvironmentFile=/etc/{app}/env
-ExecStart=/opt/{app}/current/{app}
+ExecStart=/opt/{app}/current/{bin_name}
 KillSignal=SIGTERM
 TimeoutStopSec=20s
 Restart=on-failure
@@ -10365,6 +10370,25 @@ ENV SLABS_ENV=development
         assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, false).is_err());
         assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Vps, true).is_ok());
 
+        // When a Cargo.toml package name differs from the custom `--app` name (e.g. crate `beacon`
+        // deployed to Fly app `slabs-beacon`), DATABASE_URL and binary paths must match the crate
+        // name used by Dockerfile and litestream.yml.
+        let custom = temp_test_dir("deploy_init_custom_app");
+        fs::write(
+            custom.join("Cargo.toml"),
+            "[package]\nname = \"beacon\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        scaffold_deploy(&custom, "slabs-beacon", DeployTarget::Fly, false).unwrap();
+        let custom_fly = fs::read_to_string(custom.join("fly.toml")).unwrap();
+        assert!(custom_fly.contains("app = \"slabs-beacon\""));
+        assert!(custom_fly.contains("DATABASE_URL = \"sqlite:///data/beacon.db?mode=rwc\""));
+        scaffold_deploy(&custom, "slabs-beacon", DeployTarget::Kamal, false).unwrap();
+        let custom_kamal = fs::read_to_string(custom.join("config/deploy.yml")).unwrap();
+        assert!(custom_kamal.contains("service: slabs-beacon"));
+        assert!(custom_kamal.contains("DATABASE_URL: sqlite:///data/beacon.db?mode=rwc"));
+        let _ = fs::remove_dir_all(&custom);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -10479,7 +10503,7 @@ ENV SLABS_ENV=development
         assert!(gitignore.contains("assets/styles/app.css"));
 
         let dockerfile = fs::read_to_string(app_dir.join("Dockerfile")).unwrap();
-        assert!(dockerfile.contains("lukemathwalker/cargo-chef:latest-rust-1-slim"));
+        assert!(dockerfile.contains("lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm"));
         assert!(dockerfile.contains("cargo build --release --locked"));
         assert!(dockerfile.contains("LITESTREAM_VERSION=v0.3.13"));
         assert!(dockerfile.contains("ARG TAILWIND_VERSION=v4.1.4"));

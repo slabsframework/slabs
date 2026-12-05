@@ -288,7 +288,10 @@ impl Realtime {
     /// Signal all active [`Realtime::sse_stream`] and [`Realtime::ws_stream`] connections to close
     /// cleanly. Called automatically by `SlabsApp::serve` during graceful shutdown.
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        // Use `send_replace` rather than `send` so the stored shutdown flag flips to `true` even
+        // when zero subscribers are currently connected; late-arriving SSE/WS streams then close
+        // immediately on subscribe instead of hanging.
+        let _ = self.shutdown_tx.send_replace(true);
     }
 
     /// Return a shutdown watch receiver that flips to `true` when [`Realtime::shutdown`] is called.
@@ -1215,5 +1218,27 @@ mod tests {
         assert_eq!(rt.list_presence("room:42"), Vec::new());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_subscribe_persists_flag_and_closes_sse_immediately() {
+        use axum::response::IntoResponse as _;
+
+        let rt = Realtime::new();
+        // No receivers exist yet; `shutdown()` must still flip the stored watch value to `true`.
+        rt.shutdown();
+        assert!(*rt.shutdown_receiver().borrow());
+
+        let resp = rt.sse_stream("status:global").into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(resp.into_body(), 1024),
+        )
+        .await
+        .expect("SSE stream must terminate immediately after prior shutdown()")
+        .expect("body read failed");
+        assert!(bytes.is_empty());
+        assert_eq!(rt.active_topic_count(), 0);
     }
 }
