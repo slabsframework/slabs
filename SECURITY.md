@@ -4,7 +4,7 @@
 
 Slabs is in `0.14.x` development. Security fixes apply to the `main` branch and ship in the next release.
 
-## Default security controls (v0.14.0)
+## Default security controls (v0.14.1)
 
 Slabs enforces fail-closed security defaults across its core crates and CLI:
 

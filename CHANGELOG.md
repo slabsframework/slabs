@@ -4,6 +4,15 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-04
+
+### Fixed
+
+- **Realtime graceful shutdown flag persistence (`slabs-realtime`):** `Realtime::shutdown()` now uses `watch::Sender::send_replace(true)` instead of `send(true)` so the stored shutdown state flips to `true` even when zero SSE/WebSocket subscribers are currently connected, preventing late-arriving streams from hanging during shutdown or in unit tests.
+- **Deployment template database path alignment (`slabs-cli`):** `slabs deploy init` (`fly`, `kamal`, and `vps`) now resolves the Cargo package name from `Cargo.toml` for `DATABASE_URL` (`/data/<crate>.db`) and systemd `ExecStart`, keeping generated deployment configs aligned with `Dockerfile` and `litestream.yml` even when `--app <custom-name>` differs from the crate name.
+- **Pinned Debian Bookworm builder image (`slabs-cli`):** `slabs new app` now pins the `cargo-chef` builder stage in `Dockerfile` to `lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm` so builder glibc always matches the `debian:bookworm-slim` runtime image.
+- **Bundled docs parity (`slabs-framework`):** Aligned code snippets across `architecture/anatomy-of-a-slab.md`, `basics/database-and-sql.md`, and `tutorials/sign-up-and-settings.md` with `v0.14` APIs.
+
 ## [0.14.0] - 2026-12-04
 
 ### Added
