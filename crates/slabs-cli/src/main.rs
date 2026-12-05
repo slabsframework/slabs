@@ -7890,6 +7890,14 @@ async fn prepare_ephemeral_sandbox(
     })
 }
 
+fn resolve_cargo_manifest_path(app_dir: &Path) -> Option<PathBuf> {
+    let manifest_path = app_dir.join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return None;
+    }
+    Some(fs::canonicalize(&manifest_path).unwrap_or(manifest_path))
+}
+
 async fn run_dev_ephemeral(
     app_dir: &Path,
     package: Option<String>,
@@ -7923,13 +7931,13 @@ async fn run_dev_ephemeral(
     println!("SLABS_EPHEMERAL_DB={}", sandbox.db_path.display());
     println!("SLABS_EPHEMERAL_SEEDED={}", sandbox.seeded);
 
-    let manifest_path = app_dir.join("Cargo.toml");
     let mut app_cmd = Command::new("cargo");
     app_cmd.args(["run", "-p", &pkg]);
-    if manifest_path.is_file() {
+    if let Some(manifest_path) = resolve_cargo_manifest_path(app_dir) {
         app_cmd.arg("--manifest-path").arg(&manifest_path);
     }
     app_cmd
+        .current_dir(app_dir)
         .env("SLABS_ENV", "development")
         .env("SLABS_BIND", &bind_addr)
         .env("DATABASE_URL", &db_url)
@@ -8210,10 +8218,9 @@ async fn run_verify_ui(
         let origin = format!("http://{bind_addr}");
         println!("[slabs verify ui] starting ephemeral `{pkg}` on {origin}...");
 
-        let manifest_path = app_dir.join("Cargo.toml");
         let mut app_cmd = Command::new("cargo");
         app_cmd.args(["run", "-p", &pkg]);
-        if manifest_path.is_file() {
+        if let Some(manifest_path) = resolve_cargo_manifest_path(app_dir) {
             app_cmd.arg("--manifest-path").arg(&manifest_path);
         }
         app_cmd
@@ -10745,8 +10752,33 @@ export {
   noConsoleErrors,
   noHttpErrorCodes,
   noUncaughtExceptions,
-  noUnhandledPromiseRejections,
 } from "@antithesishq/bombadil/browser/defaults/properties";
+
+// Enforce zero unhandled promise rejections from application or library code,
+// excluding Chromium's stackless `:0:0` engine-internal cross-document
+// `@view-transition` abort in headless browsers.
+const appUnhandledPromiseRejections = extract((state) =>
+  state.errors.uncaughtExceptions
+    .filter((e) => {
+      if (!(e.text || "").startsWith("Uncaught (in promise)")) return false;
+      const detail = String(
+        e.remote_object?.description ?? e.remote_object?.value ?? e.text ?? "",
+      );
+      const isBrowserViewTransitionAbort =
+        e.line === 0 &&
+        e.column === 0 &&
+        (!e.stacktrace || e.stacktrace.length === 0) &&
+        detail.includes("ViewTransition opt-in disabled");
+      return !isBrowserViewTransitionAbort;
+    })
+    .map((e) =>
+      `${e.text ?? ""} ${e.remote_object?.description ?? e.remote_object?.value ?? ""}`.trim(),
+    ),
+);
+
+export const noUnhandledPromiseRejections = always(
+  () => appUnhandledPromiseRejections.current.length === 0,
+);
 
 const SERVER_ERROR_PATTERNS = [
   "internal server error",
@@ -11676,7 +11708,12 @@ ENV SLABS_ENV=development
         let spec = fs::read_to_string(app_dir.join("tests/bombadil/app.ts")).unwrap();
         assert!(spec.contains("export const noServerErrorPages"));
         assert!(spec.contains("export const validThemeState"));
+        assert!(spec.contains("ViewTransition opt-in disabled"));
         assert!(spec.contains("App-specific invariants"));
+
+        let resolved_manifest = resolve_cargo_manifest_path(&app_dir).unwrap();
+        assert!(resolved_manifest.is_absolute());
+        assert!(resolved_manifest.ends_with("Cargo.toml"));
 
         let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(ci.contains("Build Tailwind CSS v4"));
