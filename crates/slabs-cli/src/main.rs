@@ -247,6 +247,14 @@ impl HttpMethod {
     }
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CssMode {
+    /// Standalone Tailwind CSS v4 + Basecoat UI (default)
+    Tailwind,
+    /// Plain native CSS in `assets/styles/app.css` with `html::Page::bare` (zero Tailwind/Basecoat)
+    Plain,
+}
+
 #[derive(Subcommand, Debug)]
 enum NewKind {
     /// Create a starter Slabs application with Clippy defaults, `Dockerfile`, skills, and CI
@@ -256,6 +264,9 @@ enum NewKind {
         /// Optional target directory (defaults to `./<name>`)
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Frontend CSS setup (`tailwind` or `plain`)
+        #[arg(long, value_enum, default_value_t = CssMode::Tailwind)]
+        css: CssMode,
     },
     /// Create `slabs/<feature>/<name>.rs` without editing shared files
     Slab {
@@ -447,10 +458,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::New { kind } => match kind {
-            NewKind::App { name, dir } => {
+            NewKind::App { name, dir, css } => {
                 validate_app_name(&name)?;
                 let target_dir = dir.unwrap_or_else(|| PathBuf::from(&name));
-                scaffold_app(&name, &target_dir)?;
+                scaffold_app_with_css(&name, &target_dir, css)?;
                 println!("Created Slabs app `{name}` in {}", target_dir.display());
             }
             NewKind::Slab {
@@ -1822,7 +1833,16 @@ disallowed-methods = [
 ]
 "#;
 
+#[cfg(test)]
 fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    scaffold_app_with_css(name, dir, CssMode::Tailwind)
+}
+
+fn scaffold_app_with_css(
+    name: &str,
+    dir: &Path,
+    css_mode: CssMode,
+) -> Result<(), Box<dyn std::error::Error>> {
     validate_app_name(name)?;
     if dir.exists() && fs::read_dir(dir)?.next().is_some() {
         return Err(format!("target directory is not empty: {}", dir.display()).into());
@@ -1950,8 +1970,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
 "#
     );
 
-    let show_home_rs = format!(
-        r#"use axum::extract::State;
+    let show_home_rs = match css_mode {
+        CssMode::Tailwind => format!(
+            r#"use axum::extract::State;
 use slabs::prelude::*;
 
 pub fn slab() -> SlabDef {{
@@ -1992,7 +2013,55 @@ mod tests {{
     }}
 }}
 "#
-    );
+        ),
+        CssMode::Plain => format!(
+            r#"use axum::extract::State;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {{
+    SlabDef::get("/", handle)
+        .name("pages.show_home")
+        .summary("Render the {name} home page")
+        .public()
+}}
+
+async fn handle(State(ctx): State<AppCtx>) -> Markup {{
+    html::Page::bare(
+        "{name}",
+        maud! {{
+            main class="shell" {{
+                h1 {{ "{name}" }}
+                p class="lead" {{
+                    "Built with Slabs Transaction Scripts, raw SQL, and plain native CSS — zero Tailwind or unused vendor assets."
+                }}
+            }}
+        }},
+    )
+    .theme(ctx.config.default_theme)
+    .with_htmx(true)
+    .with_manifest(true)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render()
+}}
+
+#[cfg(test)]
+mod tests {{
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn home_page_renders() {{
+        let app = crate::test_app().await;
+        let res = app.get("/").await;
+        assert_eq!(res.status, StatusCode::OK);
+        let body = res.text();
+        assert!(body.contains("{name}"));
+        assert!(!body.contains("basecoat.min.css"));
+    }}
+}}
+"#
+        ),
+    };
 
     let pwa_manifest_rs = format!(
         r##"use axum::{{
@@ -2218,6 +2287,40 @@ mod tests {{
 </svg>
 "##;
 
+    let (tailwind_arg_and_install, tailwind_build_step) = match css_mode {
+        CssMode::Tailwind => (
+            r#"ARG TAILWIND_VERSION=v4.1.4
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config libssl-dev curl ca-certificates tar gzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && ARCH="${TARGETARCH:-amd64}" \
+    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${ARCH}.tar.gz" \
+      | tar -xz -C /usr/local/bin litestream \
+    && chmod +x /usr/local/bin/litestream \
+    && case "${ARCH}" in \
+         amd64) TW_ARCH="x64" ;; \
+         arm64) TW_ARCH="arm64" ;; \
+         *) TW_ARCH="${ARCH}" ;; \
+       esac \
+    && curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-${TW_ARCH}" \
+      -o /usr/local/bin/tailwindcss \
+    && chmod +x /usr/local/bin/tailwindcss"#,
+            r"RUN mkdir -p /app/assets/styles \
+    && /usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify
+",
+        ),
+        CssMode::Plain => (
+            r#"RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config libssl-dev curl ca-certificates tar gzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && ARCH="${TARGETARCH:-amd64}" \
+    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${ARCH}.tar.gz" \
+      | tar -xz -C /usr/local/bin litestream \
+    && chmod +x /usr/local/bin/litestream"#,
+            "",
+        ),
+    };
+
     let dockerfile = format!(
         r#"FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS chef
 WORKDIR /app
@@ -2229,28 +2332,11 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 ARG TARGETARCH
 ARG LITESTREAM_VERSION=v0.3.13
-ARG TAILWIND_VERSION=v4.1.4
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      pkg-config libssl-dev curl ca-certificates tar gzip \
-    && rm -rf /var/lib/apt/lists/* \
-    && ARCH="${{TARGETARCH:-amd64}}" \
-    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${{LITESTREAM_VERSION}}/litestream-${{LITESTREAM_VERSION}}-linux-${{ARCH}}.tar.gz" \
-      | tar -xz -C /usr/local/bin litestream \
-    && chmod +x /usr/local/bin/litestream \
-    && case "${{ARCH}}" in \
-         amd64) TW_ARCH="x64" ;; \
-         arm64) TW_ARCH="arm64" ;; \
-         *) TW_ARCH="${{ARCH}}" ;; \
-       esac \
-    && curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${{TAILWIND_VERSION}}/tailwindcss-linux-${{TW_ARCH}}" \
-      -o /usr/local/bin/tailwindcss \
-    && chmod +x /usr/local/bin/tailwindcss
+{tailwind_arg_and_install}
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
-RUN mkdir -p /app/assets/styles \
-    && /usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify
-RUN cargo build --release --locked \
+{tailwind_build_step}RUN cargo build --release --locked \
     && strip /app/target/release/{name}
 
 FROM debian:bookworm-slim AS runtime
@@ -2316,8 +2402,12 @@ exec /usr/local/bin/{name}
 "#
     );
 
-    let gitignore =
-        "/target\n.env\n.env.*\n*.db\n*.db-wal\n*.db-shm\nstorage/\nassets/styles/app.css\n";
+    let gitignore = match css_mode {
+        CssMode::Tailwind => {
+            "/target\n.env\n.env.*\n*.db\n*.db-wal\n*.db-shm\nstorage/\nassets/styles/app.css\n"
+        }
+        CssMode::Plain => "/target\n.env\n.env.*\n*.db\n*.db-wal\n*.db-shm\nstorage/\n",
+    };
     let dockerignore = ".git\ntarget\n.env\n.env.*\n*.db\n*.db-wal\n*.db-shm\nstorage/\n";
 
     let litestream_yml = format!(
@@ -2337,6 +2427,50 @@ exec /usr/local/bin/{name}
     let init_sql = "-- Add your domain tables here. Slabs manages sessions, jobs, mail, cache, blobs, webhooks, idempotency keys, and audit logs automatically.\n";
     let starter_schema_sql = "-- Auto-generated by slabs-db (SQLite). Single-file schema truth for humans and agents.\n\n-- Managed framework system tables (created automatically by slabs-db):\n-- slabs_access_tokens, slabs_audit_log, slabs_blobs, slabs_cache, slabs_idempotency_keys, slabs_incidents, slabs_jobs, slabs_magic_links, slabs_mail_outbox, slabs_sessions, slabs_webhook_deliveries, slabs_webhooks\n";
     let input_css = "@import \"tailwindcss\";\n@source \"../slabs\";\n";
+    let plain_app_css = r":root {
+  --bg: #ffffff;
+  --fg: #111827;
+  --muted: #6b7280;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-theme='system'] {
+    --bg: #0b0f17;
+    --fg: #f3f4f6;
+    --muted: #9ca3af;
+  }
+}
+
+html.dark {
+  --bg: #0b0f17;
+  --fg: #f3f4f6;
+  --muted: #9ca3af;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.shell {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: 4rem 1.5rem;
+}
+
+.lead {
+  color: var(--muted);
+}
+";
 
     let ci_yml = r"name: CI
 
@@ -2393,7 +2527,14 @@ jobs:
     fs::write(dir.join("migrations/0001_init.sql"), init_sql)?;
     fs::write(dir.join("schema.sql"), starter_schema_sql)?;
     fs::write(dir.join("seeds.sql"), seeds_sql)?;
-    fs::write(dir.join("assets/input.css"), input_css)?;
+    match css_mode {
+        CssMode::Tailwind => {
+            fs::write(dir.join("assets/input.css"), input_css)?;
+        }
+        CssMode::Plain => {
+            fs::write(dir.join("assets/styles/app.css"), plain_app_css)?;
+        }
+    }
     fs::write(dir.join("assets/icon.svg"), icon_svg)?;
     fs::write(dir.join("Dockerfile"), dockerfile)?;
     let entrypoint_path = dir.join("docker-entrypoint.sh");
@@ -7211,29 +7352,36 @@ async fn run_dev(
         None => infer_package_name(app_dir)?,
     };
 
-    // 1. Ensure fresh CSS before booting app
-    let _ = run_tailwind(app_dir, false).await;
-    let (input, output) = ensure_tailwind_paths(app_dir)?;
+    // 1. Only run Tailwind when the app uses `assets/input.css`; otherwise serve plain CSS directly
+    let tw_child = if app_dir.join("assets/input.css").is_file() {
+        let _ = run_tailwind(app_dir, false).await;
+        let (input, output) = ensure_tailwind_paths(app_dir)?;
+        let child = Command::new("tailwindcss")
+            .arg("-i")
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .arg("--watch")
+            .kill_on_drop(true)
+            .spawn()
+            .ok();
 
-    // 2. Spawn Tailwind CSS v4 --watch
-    let mut tw_child = Command::new("tailwindcss")
-        .arg("-i")
-        .arg(&input)
-        .arg("-o")
-        .arg(&output)
-        .arg("--watch")
-        .kill_on_drop(true)
-        .spawn()
-        .ok();
-
-    if tw_child.is_some() {
-        println!(
-            "[slabs dev] tailwind --watch running on {}",
-            input.display()
-        );
+        if child.is_some() {
+            println!(
+                "[slabs dev] tailwind --watch running on {}",
+                input.display()
+            );
+        } else {
+            eprintln!("[slabs dev] warning: `tailwindcss` binary not found; skipping CSS watch");
+        }
+        child
     } else {
-        eprintln!("[slabs dev] warning: `tailwindcss` binary not found; skipping CSS watch");
-    }
+        println!(
+            "[slabs dev] plain CSS mode (no assets/input.css); serving assets/styles/*.css directly"
+        );
+        None
+    };
+    let mut tw_child = tw_child;
 
     // 3. Prefer `cargo watch` if installed, otherwise `cargo run`
     let has_cargo_watch = Command::new("cargo")
@@ -13051,6 +13199,39 @@ async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok((
             .unwrap_err()
             .to_string();
         assert!(unknown_err.contains("sessions.cleanup"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scaffold_app_plain_css_mode_omits_tailwind_and_uses_page_bare() {
+        let tmp = temp_test_dir("plain_css_app");
+        scaffold_app_with_css("plain_demo", &tmp, CssMode::Plain).unwrap();
+
+        assert!(
+            !tmp.join("assets/input.css").exists(),
+            "plain CSS mode must not create assets/input.css"
+        );
+        let css = fs::read_to_string(tmp.join("assets/styles/app.css")).unwrap();
+        assert!(css.contains("prefers-color-scheme: dark"));
+
+        let home = fs::read_to_string(tmp.join("slabs/pages/show_home.rs")).unwrap();
+        assert!(home.contains("html::Page::bare("));
+        assert!(home.contains(".with_htmx(true)"));
+
+        let dockerfile = fs::read_to_string(tmp.join("Dockerfile")).unwrap();
+        assert!(
+            !dockerfile.contains("tailwindcss"),
+            "plain CSS Dockerfile must not download or run tailwindcss"
+        );
+        assert!(dockerfile.contains("SLABS_ENV=production"));
+        assert!(dockerfile.contains("--locked"));
+
+        let gitignore = fs::read_to_string(tmp.join(".gitignore")).unwrap();
+        assert!(
+            !gitignore.contains("assets/styles/app.css"),
+            "plain CSS mode must not gitignore authored assets/styles/app.css"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

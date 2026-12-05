@@ -589,17 +589,29 @@ pub fn flash_banner(flash: Option<&Flash>) -> Markup {
     }
 }
 
+const VENDOR_BASECOAT: u8 = 1 << 0;
+const VENDOR_HTMX: u8 = 1 << 1;
+const VENDOR_SSE: u8 = 1 << 2;
+const VENDOR_IDIOMORPH: u8 = 1 << 3;
+const VENDOR_ALPINE: u8 = 1 << 4;
+const VENDOR_SERVICE_WORKER: u8 = 1 << 5;
+const VENDOR_MANIFEST: u8 = 1 << 6;
+const VENDOR_ALL: u8 = VENDOR_BASECOAT
+    | VENDOR_HTMX
+    | VENDOR_SSE
+    | VENDOR_IDIOMORPH
+    | VENDOR_ALPINE
+    | VENDOR_SERVICE_WORKER
+    | VENDOR_MANIFEST;
+
 /// Typed builder for CSP-friendly HTML5 pages rendered with compile-time [`Markup`].
 ///
 /// Emits zero inline `<style>` or inline `<script>` elements. Defaults to [`Theme::System`]
 /// (follows OS `prefers-color-scheme` automatically with no UI toggle; override at the app level
 /// with `SLABS_THEME=light` or `.theme(Theme::Light)` to emit pure single-theme HTML with zero
-/// dark theme classes or attributes). Loads PWA manifest metadata, Basecoat UI
-/// (`/_slabs/vendor/basecoat.min.css`, which includes `@view-transition { navigation: auto; }`
-/// and system dark-mode tokens, plus `/_slabs/vendor/basecoat.min.js`), HTMX 2 with `422` swap
-/// handling, SSE, and Idiomorph (`hx-ext="morph"` on `<body>`), Alpine.js 3
-/// (`/_slabs/vendor/alpine.min.js`), and external service-worker registration
-/// (`/_slabs/vendor/sw-register.js`).
+/// dark theme classes or attributes). [`Page::new`] loads batteries-included vendored primitives
+/// (Basecoat UI, HTMX 2, SSE, Idiomorph, Alpine.js 3, PWA manifest, and service worker); use
+/// [`Page::bare`] or individual `.with_*` toggles to opt out of unused CSS/JS.
 ///
 /// # Example
 ///
@@ -625,11 +637,13 @@ pub struct Page<'a> {
     body_class: String,
     stylesheets: &'a [String],
     scripts: &'a [String],
+    vendor_flags: u8,
 }
 
 impl<'a> Page<'a> {
     /// Create a new HTML5 page defaulting to [`Theme::System`] (automatic light and dark themes
-    /// matching OS preferences, with zero JS and no UI toggle).
+    /// matching OS preferences, with zero JS and no UI toggle) and batteries-included vendored
+    /// assets (Basecoat, HTMX, SSE, Idiomorph, Alpine, PWA manifest, and service worker).
     #[must_use]
     pub fn new(title: impl Into<String>, body: Markup) -> Self {
         Self {
@@ -642,7 +656,86 @@ impl<'a> Page<'a> {
             body_class: "min-h-screen bg-background text-foreground antialiased".to_string(),
             stylesheets: &[],
             scripts: &[],
+            vendor_flags: VENDOR_ALL,
         }
+    }
+
+    /// Create a minimal HTML5 page with **zero** vendored CSS or JavaScript and an empty `<body>`
+    /// class list.
+    ///
+    /// Preserves `<!DOCTYPE html>`, `lang`, [`Theme`], `color-scheme`, `theme-color`, `description`,
+    /// app `stylesheets`, and app `scripts`. Opt back into individual vendored primitives with
+    /// [`Page::with_htmx`], [`Page::with_sse`], [`Page::with_idiomorph`], [`Page::with_alpine`],
+    /// [`Page::with_basecoat`], [`Page::with_manifest`], and [`Page::with_service_worker`].
+    #[must_use]
+    pub fn bare(title: impl Into<String>, body: Markup) -> Self {
+        Self {
+            title: title.into(),
+            body,
+            lang: "en".to_string(),
+            theme: Theme::System,
+            theme_color: None,
+            description: None,
+            body_class: String::new(),
+            stylesheets: &[],
+            scripts: &[],
+            vendor_flags: 0,
+        }
+    }
+
+    const fn set_vendor_flag(mut self, flag: u8, enabled: bool) -> Self {
+        if enabled {
+            self.vendor_flags |= flag;
+        } else {
+            self.vendor_flags &= !flag;
+        }
+        self
+    }
+
+    const fn has_vendor_flag(&self, flag: u8) -> bool {
+        (self.vendor_flags & flag) != 0
+    }
+
+    /// Toggle vendored Basecoat CSS and JS (`/_slabs/vendor/basecoat.min.{css,js}`).
+    #[must_use]
+    pub const fn with_basecoat(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_BASECOAT, enabled)
+    }
+
+    /// Toggle vendored HTMX 2 (`/_slabs/vendor/htmx.min.js`) and its `<meta name="htmx-config">`.
+    #[must_use]
+    pub const fn with_htmx(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_HTMX, enabled)
+    }
+
+    /// Toggle the vendored HTMX SSE extension (`/_slabs/vendor/htmx-ext-sse.js`).
+    #[must_use]
+    pub const fn with_sse(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_SSE, enabled)
+    }
+
+    /// Toggle vendored Idiomorph (`/_slabs/vendor/idiomorph-ext.min.js` and `hx-ext="morph"`).
+    #[must_use]
+    pub const fn with_idiomorph(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_IDIOMORPH, enabled)
+    }
+
+    /// Toggle vendored Alpine.js 3 (`/_slabs/vendor/alpine.min.js`).
+    #[must_use]
+    pub const fn with_alpine(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_ALPINE, enabled)
+    }
+
+    /// Toggle automatic service-worker registration (`/_slabs/vendor/sw-register.js`).
+    #[must_use]
+    pub const fn with_service_worker(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_SERVICE_WORKER, enabled)
+    }
+
+    /// Toggle the `<link rel="manifest" href="/manifest.webmanifest">` tag.
+    #[must_use]
+    pub const fn with_manifest(self, enabled: bool) -> Self {
+        self.set_vendor_flag(VENDOR_MANIFEST, enabled)
     }
 
     /// Set the `<html lang="...">` attribute (defaults to `"en"`).
@@ -717,6 +810,16 @@ impl<'a> Page<'a> {
             Theme::Dark => "dark",
         };
 
+        let include_basecoat = self.has_vendor_flag(VENDOR_BASECOAT);
+        let include_htmx = self.has_vendor_flag(VENDOR_HTMX);
+        let include_sse = self.has_vendor_flag(VENDOR_SSE);
+        let include_idiomorph = self.has_vendor_flag(VENDOR_IDIOMORPH);
+        let include_alpine = self.has_vendor_flag(VENDOR_ALPINE);
+        let include_sw = self.has_vendor_flag(VENDOR_SERVICE_WORKER);
+        let include_manifest = self.has_vendor_flag(VENDOR_MANIFEST);
+        let body_class_attr = (!self.body_class.is_empty()).then_some(self.body_class.as_str());
+        let hx_ext_attr = include_idiomorph.then_some("morph");
+
         html! {
             (DOCTYPE)
             html lang=(self.lang) class=[html_class] data-theme=[data_theme] {
@@ -724,11 +827,15 @@ impl<'a> Page<'a> {
                     meta charset="utf-8";
                     meta name="viewport" content="width=device-width, initial-scale=1";
                     meta name="color-scheme" content=(color_scheme);
-                    meta name="htmx-config" content=(HTMX_CONFIG);
+                    @if include_htmx {
+                        meta name="htmx-config" content=(HTMX_CONFIG);
+                    }
                     @if let Some(ref desc) = self.description {
                         meta name="description" content=(desc);
                     }
-                    link rel="manifest" href="/manifest.webmanifest";
+                    @if include_manifest {
+                        link rel="manifest" href="/manifest.webmanifest";
+                    }
                     @if let Some(ref color) = self.theme_color {
                         meta name="theme-color" content=(color);
                     } @else {
@@ -745,24 +852,40 @@ impl<'a> Page<'a> {
                             }
                         }
                     }
-                    meta name="apple-mobile-web-app-capable" content="yes";
+                    @if include_manifest {
+                        meta name="apple-mobile-web-app-capable" content="yes";
+                    }
                     title { (self.title) }
-                    link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
+                    @if include_basecoat {
+                        link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
+                    }
                     @for href in self.stylesheets {
                         link rel="stylesheet" href=(href);
                     }
-                    script src="/_slabs/vendor/htmx.min.js" defer {}
-                    script src="/_slabs/vendor/htmx-ext-sse.js" defer {}
-                    script src="/_slabs/vendor/idiomorph-ext.min.js" defer {}
-                    script src="/_slabs/vendor/basecoat.min.js" defer {}
-                    script src="/_slabs/vendor/alpine.min.js" defer {}
+                    @if include_htmx {
+                        script src="/_slabs/vendor/htmx.min.js" defer {}
+                    }
+                    @if include_sse {
+                        script src="/_slabs/vendor/htmx-ext-sse.js" defer {}
+                    }
+                    @if include_idiomorph {
+                        script src="/_slabs/vendor/idiomorph-ext.min.js" defer {}
+                    }
+                    @if include_basecoat {
+                        script src="/_slabs/vendor/basecoat.min.js" defer {}
+                    }
+                    @if include_alpine {
+                        script src="/_slabs/vendor/alpine.min.js" defer {}
+                    }
                     @for src in self.scripts {
                         script type="module" src=(src) defer {}
                     }
                 }
-                body class=(self.body_class) hx-ext="morph" {
+                body class=[body_class_attr] hx-ext=[hx_ext_attr] {
                     (PreEscaped(self.body.into_string()))
-                    script src="/_slabs/vendor/sw-register.js" defer {}
+                    @if include_sw {
+                        script src="/_slabs/vendor/sw-register.js" defer {}
+                    }
                 }
             }
         }
@@ -1345,5 +1468,59 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("innerHTML")
         );
+    }
+
+    #[test]
+    fn page_bare_and_granular_vendor_toggles_emit_only_opted_in_assets() {
+        let styles = vec!["/assets/abc/styles/app.css".to_string()];
+        let scripts = vec!["/assets/abc/behaviors/app.js".to_string()];
+
+        let bare = Page::bare("Plain", html! { main { "Hello" } })
+            .stylesheets(&styles)
+            .scripts(&scripts)
+            .render()
+            .into_string();
+
+        assert!(bare.contains("<!DOCTYPE html>"));
+        assert!(bare.contains("<title>Plain</title>"));
+        assert!(bare.contains("/assets/abc/styles/app.css"));
+        assert!(bare.contains("/assets/abc/behaviors/app.js"));
+        assert!(!bare.contains("basecoat.min.css"));
+        assert!(!bare.contains("basecoat.min.js"));
+        assert!(!bare.contains("htmx.min.js"));
+        assert!(!bare.contains("htmx-config"));
+        assert!(!bare.contains("htmx-ext-sse.js"));
+        assert!(!bare.contains("idiomorph-ext.min.js"));
+        assert!(!bare.contains("alpine.min.js"));
+        assert!(!bare.contains("sw-register.js"));
+        assert!(!bare.contains("manifest.webmanifest"));
+        assert!(!bare.contains("hx-ext=\"morph\""));
+        assert!(bare.contains("<body><main>Hello</main></body>"));
+
+        let selective = Page::bare("Hybrid", html! { main { "Live" } })
+            .with_htmx(true)
+            .with_sse(true)
+            .with_manifest(true)
+            .render()
+            .into_string();
+
+        assert!(selective.contains("htmx.min.js"));
+        assert!(selective.contains("htmx-config"));
+        assert!(selective.contains("htmx-ext-sse.js"));
+        assert!(selective.contains("manifest.webmanifest"));
+        assert!(!selective.contains("basecoat.min.css"));
+        assert!(!selective.contains("alpine.min.js"));
+        assert!(!selective.contains("idiomorph-ext.min.js"));
+
+        let without_basecoat = Page::new("Custom CSS", html! { main { "Hi" } })
+            .with_basecoat(false)
+            .with_alpine(false)
+            .render()
+            .into_string();
+        assert!(!without_basecoat.contains("basecoat.min.css"));
+        assert!(!without_basecoat.contains("basecoat.min.js"));
+        assert!(!without_basecoat.contains("alpine.min.js"));
+        assert!(without_basecoat.contains("htmx.min.js"));
+        assert!(without_basecoat.contains("sw-register.js"));
     }
 }
