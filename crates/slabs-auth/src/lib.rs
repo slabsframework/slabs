@@ -20,7 +20,7 @@
 //!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
 //! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and 1024-byte cap) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
-//! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`), hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
+//! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`) and with at least one digit, hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token and does not fall back to a session cookie on failure.
 //! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction, and [`Auth::rotate_session`] on login or privilege escalation.
@@ -151,6 +151,8 @@ pub struct MagicLinkIssued {
     /// Application-defined purpose for the magic link (e.g. `"sign_in"`).
     pub purpose: String,
     /// Plaintext one-time verification code to deliver to the user.
+    ///
+    /// Always contains at least one digit.
     pub code: String,
     /// RFC 3339 UTC timestamp when the code expires.
     pub expires_at: String,
@@ -234,6 +236,23 @@ impl fmt::Debug for Auth {
             .field("cookie_secure", &self.cookie_secure)
             .finish_non_exhaustive()
     }
+}
+
+/// Replace one character with a digit from the short-code alphabet (`2`–`9`).
+///
+/// Used when redrawing a magic-link code still produced only letters. An empty
+/// input becomes a single digit so the result always contains one.
+fn force_short_code_digit(code: &str) -> String {
+    const DIGITS: &[u8] = b"23456789";
+    let mut chars: Vec<char> = code.chars().collect();
+    if chars.is_empty() {
+        return String::from("2");
+    }
+    let mut draw = [0u8; 2];
+    OsRng.fill_bytes(&mut draw);
+    let index = usize::from(draw[0]) % chars.len();
+    chars[index] = DIGITS[usize::from(draw[1]) % DIGITS.len()] as char;
+    chars.into_iter().collect()
 }
 
 impl Auth {
@@ -423,6 +442,8 @@ impl Auth {
     }
 
     /// Generate a random alphanumeric code of length `len`, omitting ambiguous `0`, `O`, `1`, and `I` characters.
+    ///
+    /// This draw can be all letters. [`Auth::issue_magic_link`] redraws until the code contains a digit.
     pub fn generate_short_code(&self, len: usize) -> String {
         const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
         let mut bytes = vec![0u8; len];
@@ -431,6 +452,21 @@ impl Auth {
             .into_iter()
             .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
             .collect()
+    }
+
+    /// Draw a 6-character magic-link code that contains at least one digit.
+    ///
+    /// Mail clients skip an all-letter token. Redraw from [`Auth::generate_short_code`], then
+    /// splice one digit into a leftover all-letter code so the invariant does not depend on luck.
+    fn generate_magic_link_code(&self) -> String {
+        const ATTEMPTS: usize = 32;
+        for _ in 0..ATTEMPTS {
+            let code = self.generate_short_code(6);
+            if code.bytes().any(|byte| byte.is_ascii_digit()) {
+                return code;
+            }
+        }
+        force_short_code_digit(&self.generate_short_code(6))
     }
 
     /// Compute a domain-separated hex-encoded HMAC-SHA256 signature over `"slabs:v1:{domain}\0{payload}"`.
@@ -994,6 +1030,7 @@ impl Auth {
 
     /// Issue an expiring 6-character magic link code bound to `(email, purpose)` and store its keyed HMAC digest in `slabs_magic_links`.
     ///
+    /// The code omits ambiguous `0`, `O`, `1`, and `I`, and always contains at least one digit.
     /// Deletes any prior pending codes for `(email, purpose)` in the same transaction.
     /// Rejects `ttl_minutes` outside `1..=1440`.
     pub async fn issue_magic_link(
@@ -1009,7 +1046,7 @@ impl Auth {
         }
 
         let link_id = id::new("mlk");
-        let code = self.generate_short_code(6);
+        let code = self.generate_magic_link_code();
         let email = email.trim().to_lowercase();
         let code_hash = self.hash_magic_link_code(&email, purpose, &code);
         let now = self.clock.now();
@@ -1630,6 +1667,38 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn force_short_code_digit_puts_one_digit_in_an_all_letter_code() {
+        let forced = force_short_code_digit("ABCDEF");
+        assert_eq!(forced.chars().count(), 6);
+        let digits: Vec<char> = forced.chars().filter(char::is_ascii_digit).collect();
+        assert_eq!(digits.len(), 1);
+        assert!(matches!(digits[0], '2'..='9'));
+        let unchanged = forced
+            .chars()
+            .zip("ABCDEF".chars())
+            .filter(|(left, right)| left == right)
+            .count();
+        assert_eq!(unchanged, 5);
+    }
+
+    #[tokio::test]
+    async fn issued_magic_link_code_contains_a_digit() {
+        let (_db, auth) = db_auth(false).await;
+        for n in 0..40 {
+            let issued = auth
+                .issue_magic_link(&format!("digit-{n}@example.com"), "sign_in", 15)
+                .await
+                .unwrap();
+            assert_eq!(issued.code.chars().count(), 6);
+            assert!(
+                issued.code.chars().any(|c| c.is_ascii_digit()),
+                "issued code {} contains no digit",
+                issued.code
+            );
+        }
     }
 
     #[tokio::test]

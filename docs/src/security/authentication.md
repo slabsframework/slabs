@@ -96,7 +96,7 @@ During sign-in, prefer `ctx.auth.verify_password_constant_time(&input.password, 
 
 ## Sign in with single-use 6-character magic links
 
-`issue_magic_link` generates a 6-character code from an unambiguous alphabet (omitting `0`, `O`, `1`, and `I`) and stores only a keyed domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
+`issue_magic_link` generates a 6-character code from an unambiguous alphabet (omitting `0`, `O`, `1`, and `I`). Every code contains at least one digit, so a mail client that skips an all-letter token can still extract it. The method stores only a keyed domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
 
 ```rust
 // Step 1: Issue code and send email

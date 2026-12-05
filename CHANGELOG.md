@@ -4,6 +4,12 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Magic-link codes always contain a digit (`slabs-auth`):** `Auth::issue_magic_link` redraws an all-letter code, then splices in one digit if every redraw is still all letters. Mail clients that skip an all-letter token can extract the code. `Auth::generate_short_code` is unchanged.
+
 ## [0.15.2] - 2026-12-05
 
 ### Added
