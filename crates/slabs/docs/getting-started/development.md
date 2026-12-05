@@ -149,6 +149,20 @@ slabs verify ui --env DEMO_MODE=true
 
 `slabs verify ui` automatically rebuilds Tailwind CSS if `assets/input.css` is newer than `assets/styles/app.css`, discovers `tests/bombadil/app.ts` (or the first `*.ts` spec under `tests/bombadil/`), checks universal LTL invariants (zero uncaught browser errors, zero HTTP 4xx/5xx asset failures, zero server error pages, visible `<main>` content, zero horizontal overflow, consistent `data-theme`/`html.dark` state, and zero raw JSON leaks), cleans up the ephemeral sandbox on exit, and preserves the `.trace` file on violation for `bombadil browser inspect <trace>`. Pass `--url http://127.0.0.1:3000` to verify an already-running dev server.
 
+## Formal state-machine verification with `slabs verify model`
+
+Pair Bombadil's UI property testing with exhaustive pure-Rust backend state-machine verification using [Stateright](https://docs.rs/stateright) (zero external runtimes; runs automatically inside `slabs check` / `cargo nextest run` as well as directly via `slabs verify model`):
+
+```bash
+# Run all discovered Stateright formal model integration tests (`tests/formal_*.rs`)
+slabs verify model
+
+# Run a single formal model target
+slabs verify model --model formal_incident_lifecycle
+```
+
+Add `stateright = "0.31"` under `[dev-dependencies]` and follow `.agents/skills/verify-model/SKILL.md` to model multi-step `BEGIN IMMEDIATE` transaction boundaries, optimistic offline locks (`version` / `expected_fingerprint`), idempotent webhook or lifecycle guards (`rows_affected() > 0`), and fractional list reordering (`slabs::prelude::position::between`). Keep each model paired with a negative counterexample test (`checker.discovery("<invariant>").is_some()`) proving the model catches the real concurrency race if its guard is removed.
+
 ## Run one-off jobs from the CLI (`slabs job run`)
 
 Run any discovered `jobs/*.rs` handler once with full `AppCtx` (database, storage, mail, config) without booting an HTTP server:

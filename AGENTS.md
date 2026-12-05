@@ -12,7 +12,7 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 ## Agent skills in this repository
 
-Six procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
+Seven procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
 
 - [`skills/add-slab/SKILL.md`](skills/add-slab/SKILL.md): end-to-end procedure for authoring and testing a new slab.
 - [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): expand-and-contract schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
@@ -20,6 +20,7 @@ Six procedural skills live in `skills/` for multi-step Slabs workflows (`slabs n
 - [`skills/deploy-app/SKILL.md`](skills/deploy-app/SKILL.md): production pre-flight checks, zero-downtime deployment, and rollback checklist for Kamal 2, Fly.io, and VPS hosts.
 - [`skills/fix-incident/SKILL.md`](skills/fix-incident/SKILL.md): closed-loop triage, reproduction, query-plan inspection, and fix workflow for runtime errors and slow routes.
 - [`skills/verify-ui/SKILL.md`](skills/verify-ui/SKILL.md): autonomous browser UI property-based testing workflow with Bombadil (`slabs verify ui`).
+- [`skills/verify-model/SKILL.md`](skills/verify-model/SKILL.md): exhaustive backend state-machine and concurrency model checking with Stateright (`slabs verify model`).
 
 ## Database and transaction rules
 
@@ -87,6 +88,9 @@ mise exec -- cargo run -q -p slabs-cli -- skills sync --check
 
 # Run autonomous headless browser UI verification with Bombadil
 mise exec -- cargo run -q -p slabs-cli -- verify ui --time-limit 25s
+
+# Run exhaustive Stateright backend formal model tests (`tests/formal_*.rs`)
+mise exec -- cargo run -q -p slabs-cli -- verify model
 
 # Run individual checks
 mise exec -- cargo test --doc --workspace

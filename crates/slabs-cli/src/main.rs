@@ -66,6 +66,8 @@
 //! - `slabs verify ui [--spec <path>] [--time-limit <dur>] [--url <origin>] [--trace <path>] [--package <name>] [--env KEY=VALUE]... [--no-seed] [--headed]`:
 //!   boot an isolated ephemeral instance of the app (unless `--url` is passed) and run autonomous
 //!   browser UI property-based testing with the standalone `bombadil` binary (zero Node.js).
+//! - `slabs verify model [--model <name>] [--package <name>]`:
+//!   discover and run Stateright formal state-machine model integration tests (`tests/formal_*.rs`).
 //! - `slabs skills sync [--check]`: refresh framework-owned agent skills under `.agents/skills/`
 //!   (and `.claude/skills`) without touching app-owned specs or custom skills.
 //!
@@ -263,6 +265,15 @@ enum VerifyAction {
         /// Show the browser window instead of running headless
         #[arg(long)]
         headed: bool,
+    },
+    /// Run Stateright formal state-machine model tests (`tests/formal_*.rs`)
+    Model {
+        /// Optional formal model test target name (for example `formal_incident_lifecycle`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Cargo package name (inferred from `<app_dir>/Cargo.toml` if omitted)
+        #[arg(long, short)]
+        package: Option<String>,
     },
 }
 
@@ -905,6 +916,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await?;
+            }
+            VerifyAction::Model { model, package } => {
+                run_verify_model(&cli.app_dir, model.as_deref(), package).await?;
             }
         },
         Commands::Skills { action } => match action {
@@ -1966,6 +1980,7 @@ fn scaffold_app_with_css(
     fs::create_dir_all(dir.join(".agents/skills/deploy-app"))?;
     fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
     fs::create_dir_all(dir.join(".agents/skills/verify-ui"))?;
+    fs::create_dir_all(dir.join(".agents/skills/verify-model"))?;
     fs::create_dir_all(dir.join(".claude"))?;
     fs::create_dir_all(dir.join("tests/bombadil"))?;
 
@@ -2650,8 +2665,8 @@ jobs:
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
 - Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
-- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
-- Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, and `slabs verify ui` (after UI changes) before finishing changes.
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `verify-model`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
+- Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, `slabs verify model` (when formal models exist), and `slabs verify ui` (after UI changes) before finishing changes.
 "
     );
 
@@ -2701,6 +2716,7 @@ const BUNDLED_SKILLS: &[(&str, &str)] = &[
     ("deploy-app", SKILL_DEPLOY_APP),
     ("fix-incident", SKILL_FIX_INCIDENT),
     ("verify-ui", SKILL_VERIFY_UI),
+    ("verify-model", SKILL_VERIFY_MODEL),
 ];
 
 fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -5503,6 +5519,26 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "PASS",
                 "bombadil UI spec",
                 &format!("found {}", bombadil_specs.join(", ")),
+            );
+        }
+
+        // 5f2. Stateright formal model presence
+        let formal_models = list_formal_models(app_dir);
+        if formal_models.is_empty() {
+            record(
+                "WARN",
+                "formal models",
+                "no tests/formal_*.rs found (optional; see .agents/skills/verify-model/SKILL.md and run `slabs verify model`)",
+            );
+        } else {
+            let paths: Vec<String> = formal_models
+                .iter()
+                .map(|m| format!("tests/{m}.rs"))
+                .collect();
+            record(
+                "PASS",
+                "formal models",
+                &format!("found {}", paths.join(", ")),
             );
         }
     }
@@ -8322,6 +8358,119 @@ async fn run_verify_ui(
     Ok(())
 }
 
+fn list_formal_models(app_dir: &Path) -> Vec<String> {
+    let tests_dir = app_dir.join("tests");
+    if !tests_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut stems: Vec<String> = fs::read_dir(&tests_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("formal_"))
+        })
+        .filter_map(|path| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    stems.sort();
+    stems
+}
+
+fn normalize_formal_model_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(".rs");
+    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if basename.starts_with("formal_") {
+        basename.to_string()
+    } else {
+        format!("formal_{basename}")
+    }
+}
+
+fn resolve_formal_model_targets(
+    app_dir: &Path,
+    model_filter: Option<&str>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let discovered = list_formal_models(app_dir);
+    if discovered.is_empty() {
+        return Err(
+            "no Stateright formal model tests found under `tests/formal_*.rs`. Add `stateright = \"0.31\"` under `[dev-dependencies]` and follow `.agents/skills/verify-model/SKILL.md`."
+                .into(),
+        );
+    }
+
+    if let Some(raw) = model_filter {
+        let target = normalize_formal_model_name(raw);
+        if discovered.iter().any(|stem| stem == &target) {
+            return Ok(vec![target]);
+        }
+        return Err(format!(
+            "formal model `{raw}` not found under `{}/tests/` (available: {})",
+            app_dir.display(),
+            discovered.join(", ")
+        )
+        .into());
+    }
+
+    Ok(discovered)
+}
+
+async fn run_verify_model(
+    app_dir: &Path,
+    model_filter: Option<&str>,
+    package: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let targets = resolve_formal_model_targets(app_dir, model_filter)?;
+    let manifest_path = resolve_cargo_manifest_path(app_dir);
+    let use_nextest = command_first_line("cargo", &["nextest", "--version"])
+        .await
+        .is_some();
+
+    println!(
+        "[slabs verify model] running {} formal model target(s): {}",
+        targets.len(),
+        targets.join(", ")
+    );
+
+    let mut cmd = Command::new("cargo");
+    if use_nextest {
+        cmd.arg("nextest").arg("run");
+    } else {
+        cmd.arg("test");
+    }
+    if let Some(manifest) = &manifest_path {
+        cmd.arg("--manifest-path").arg(manifest);
+    }
+    if let Some(pkg) = package {
+        cmd.arg("--package").arg(pkg);
+    }
+    for target in &targets {
+        cmd.arg("--test").arg(target);
+    }
+    cmd.current_dir(app_dir);
+
+    let status = cmd.status().await?;
+    if !status.success() {
+        return Err(format!("Stateright formal model verification failed (exit={status})").into());
+    }
+
+    println!(
+        "[slabs verify model] PASS — verified {} formal model target(s).",
+        targets.len()
+    );
+    Ok(())
+}
+
 fn ensure_tailwind_paths(app_dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let input = app_dir.join("assets/input.css");
     let output = app_dir.join("assets/styles/app.css");
@@ -10932,6 +11081,65 @@ bombadil browser inspect <trace_path>
 4. Never weaken a property to silence a real UI failure.
 ";
 
+const SKILL_VERIFY_MODEL: &str = r#"---
+name: verify-model
+description: Exhaustive backend state-machine and concurrency model checking with Stateright (`tests/formal_*.rs`). Use when adding or auditing multi-step write state machines, optimistic locking, background job races, transactional idempotency, or fractional list ordering.
+---
+
+# Verify Backend State Machines with Stateright
+
+Use [Stateright](https://docs.rs/stateright) to exhaustively check domain state machines and concurrency interleavings in pure Rust (`tests/formal_*.rs`). Models run inside normal `slabs check` / `cargo nextest run` and via `slabs verify model` with zero external runtimes.
+
+## 1. When to write a formal model
+
+Add a `tests/formal_<domain>.rs` model whenever a feature coordinates state across concurrent requests, background jobs, or external retries:
+
+- **Optimistic offline locking**: `WHERE id = ? AND version = ?` or `expected_fingerprint` conflict checks on shared records.
+- **`BEGIN IMMEDIATE` TOCTOU boundaries**: any flow that performs work outside a transaction (HTTP probe, Argon2id hash, pre-check query) before mutating inside `ctx.db.begin().await?`.
+- **Idempotent transitions & webhooks**: `INSERT OR IGNORE` + `rows_affected() > 0` guards, `claim_idempotency_in_tx`, replay windows, and duplicate-event suppression.
+- **Fractional list positioning**: `slabs::prelude::position::between` neighbor validation and concurrent drag-and-drop reorders.
+- **Job leasing & SLA timers**: delayed escalations, entropy sweeps, retries, and crash recovery.
+
+## 2. Set up the model test
+
+1. Add Stateright under `[dev-dependencies]` in `Cargo.toml`:
+
+```toml
+[dev-dependencies]
+stateright = "0.31"
+```
+
+2. Create `tests/formal_<domain>.rs` mirroring your real SQL transaction boundaries:
+   - Keep every pre-transaction read or I/O step as a **separate action** from the `BEGIN IMMEDIATE` commit action so Stateright explores every interleaving in between.
+   - Invoke pure production helpers directly inside the model (for example `slabs::prelude::position::between`) so the proof covers real math and edge cases.
+   - Bound the state space cleanly (`max_steps` / finite entities) so exhaustive BFS finishes in milliseconds while exploring hundreds to thousands of unique states.
+
+3. Follow the **dual-test pattern** in every `tests/formal_<domain>.rs`:
+   - **Positive exhaustive proof**: run `model.checker().spawn_bfs().join()`, call `checker.assert_properties()` with `Property::always` safety invariants and `Property::sometimes` reachability witnesses, and assert `checker.unique_state_count() >= N` so the model never silently collapses to a trivial graph.
+   - **Negative counterexample test**: toggle off the critical guard (for example, check before `BEGIN IMMEDIATE`, omit `rows_affected() > 0`, or skip adjacency validation) and assert `checker.discovery("<invariant_name>").is_some()` to prove your model actually catches the bug.
+
+4. Keep strict Slabs Clippy lints happy in `tests/formal_*.rs`:
+   - `Property::always` / `Property::sometimes` expect function pointers (`|model, state| ...`); never capture `self` in the closure.
+   - Avoid `.unwrap()`, `.expect()`, and `slice[idx]` inside `impl Model` and helper functions (only `#[test]` functions are exempted by `clippy.toml`).
+
+## 3. Run and triage
+
+```bash
+# Run all discovered tests/formal_*.rs models
+slabs verify model
+
+# Run a single formal model target
+slabs verify model --model formal_incident_lifecycle
+```
+
+When Stateright finds a counterexample:
+
+1. Read the minimal action trace returned by `checker.discovery(...)` to see the exact interleaving that broke the invariant.
+2. Reproduce the failure in a co-located SQLite test inside the owning `slabs/<feature>/<action>.rs` or `jobs/<name>.rs`.
+3. Fix the root cause (typically moving a check inside `BEGIN IMMEDIATE`, adding a `version`/`fingerprint` or `rows_affected() > 0` guard, or validating neighbor adjacency).
+4. Re-run `slabs verify model` and `slabs check --no-docs`. Never weaken an invariant to silence a real concurrency bug.
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11641,6 +11849,7 @@ ENV SLABS_ENV=development
             "deploy-app",
             "fix-incident",
             "verify-ui",
+            "verify-model",
         ];
         for skill in skill_names {
             let agents_path = app_dir.join(".agents/skills").join(skill).join("SKILL.md");
@@ -11725,6 +11934,40 @@ ENV SLABS_ENV=development
         let plain_ci = fs::read_to_string(plain_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(!plain_ci.contains("Build Tailwind CSS v4"));
         assert!(plain_ci.contains("slabs verify ui"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discovers_and_filters_formal_model_targets() {
+        let tmp = temp_test_dir("formal_models");
+        assert_eq!(list_formal_models(&tmp), Vec::<String>::new());
+        assert!(resolve_formal_model_targets(&tmp, None).is_err());
+
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+        fs::write(tmp.join("tests/end_to_end.rs"), "").unwrap();
+        fs::write(tmp.join("tests/formal_incident_lifecycle.rs"), "").unwrap();
+        fs::write(tmp.join("tests/formal_card_lifecycle.rs"), "").unwrap();
+
+        let all = resolve_formal_model_targets(&tmp, None).unwrap();
+        assert_eq!(
+            all,
+            vec!["formal_card_lifecycle", "formal_incident_lifecycle"]
+        );
+
+        assert_eq!(
+            resolve_formal_model_targets(&tmp, Some("formal_incident_lifecycle")).unwrap(),
+            vec!["formal_incident_lifecycle"]
+        );
+        assert_eq!(
+            resolve_formal_model_targets(&tmp, Some("card_lifecycle")).unwrap(),
+            vec!["formal_card_lifecycle"]
+        );
+        assert_eq!(
+            resolve_formal_model_targets(&tmp, Some("tests/formal_card_lifecycle.rs")).unwrap(),
+            vec!["formal_card_lifecycle"]
+        );
+        assert!(resolve_formal_model_targets(&tmp, Some("missing")).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

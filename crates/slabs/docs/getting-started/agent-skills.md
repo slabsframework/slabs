@@ -1,6 +1,6 @@
 # Use Slabs agent skills in your workflow
 
-Pair always-on repository rules in `AGENTS.md` and `CLAUDE.md` with the six procedural skills in `skills/`. Every new project created by `slabs new app` writes canonical copies of all six skills to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` (with a copy fallback on Windows) so Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot discover the exact same skill files with zero duplication.
+Pair always-on repository rules in `AGENTS.md` and `CLAUDE.md` with the seven procedural skills in `skills/`. Every new project created by `slabs new app` writes canonical copies of all seven skills to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` (with a copy fallback on Windows) so Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot discover the exact same skill files with zero duplication.
 
 ## Why static rules live in `AGENTS.md` and `CLAUDE.md`
 
@@ -19,9 +19,9 @@ This keeps one source of truth across coding tools with no duplicated instructio
 
 Multi-step procedures do not belong in `AGENTS.md`. Putting long checklists into the root file inflates every session prompt even when an agent is doing unrelated work. Move repeatable workflows into focused `SKILL.md` files that agents load on demand.
 
-## The six Slabs agent skills
+## The seven Slabs agent skills
 
-The [Slabs repository](https://github.com/sogamoso/slabs) ships six skills under `skills/` following the open Agent Skills specification (`SKILL.md` with YAML frontmatter). A workspace unit test asserts that the copies bundled by `slabs new app` match `skills/*/SKILL.md` byte for byte on every release:
+The [Slabs repository](https://github.com/sogamoso/slabs) ships seven skills under `skills/` following the open Agent Skills specification (`SKILL.md` with YAML frontmatter). A workspace unit test asserts that the copies bundled by `slabs new app` match `skills/*/SKILL.md` byte for byte on every release:
 
 | Skill file | When to use it | What it enforces |
 | --- | --- | --- |
@@ -31,12 +31,13 @@ The [Slabs repository](https://github.com/sogamoso/slabs) ships six skills under
 | `skills/deploy-app/SKILL.md` | Shipping a release, verifying production health after rollout, or rolling back on Kamal 2, Fly.io, or a Linux VPS. | Check `slabs docs read deployment`, run `slabs doctor` and `slabs check --no-docs`, generate single-writer SQLite configs with `slabs deploy init --target kamal\|fly\|vps`, verify `SLABS_ENV=production`, a 32-byte `SLABS_SECRET_KEY`, and zero unknown `SLABS_*` env vars, confirm expand-and-contract migrations, take a pre-deploy SQLite or Litestream backup, tag Docker images with an immutable git SHA (the `Dockerfile` compiles minified Tailwind CSS `v4.1.4` automatically), respect SQLite single-writer rollout limits and `PRAGMA wal_checkpoint(TRUNCATE)` drain, verify post-deploy health via `/health/ready`, `/_slabs/metrics` (`Authorization: Bearer $SLABS_METRICS_TOKEN`), and `slabs incidents list`, and keep rollback commands ready. |
 | `skills/fix-incident/SKILL.md` | Triaging and fixing active (`open` or `reopened`) runtime errors, slow routes, slow jobs, or user bug reports from `slabs_incidents`. | Check `slabs docs read incidents-and-performance`, pull `slabs incidents list --json` and `slabs incidents perf --json`, inspect `slabs incidents show <id>` (including its `repro_test` skeleton and `recent_occurrences_json`), read only the reported `source_file` and `schema.sql`, write a failing co-located test (using `Db::explain_query_plan` for slow queries), fix the bug, run `slabs check`, and resolve with `slabs incidents resolve <id> --sha <sha>`. See [Track incidents, bug reports, and performance](../digging-deeper/incidents-and-performance.md). |
 | `skills/verify-ui/SKILL.md` | Running autonomous browser UI property-based verification after UI, HTMX, SSE, layout, or client-behavior changes. | Scaffold `tests/bombadil/app.ts` with `slabs verify init`, run `slabs verify ui` against an isolated ephemeral sandbox using the standalone `bombadil` binary (zero Node.js), inspect any violation trace with `bombadil browser inspect`, and promote failures into co-located regression tests without weakening properties. |
+| `skills/verify-model/SKILL.md` | Exhaustively model checking backend state machines, optimistic locks, `BEGIN IMMEDIATE` TOCTOU races, transactional idempotency, or fractional list ordering with Stateright. | Add `stateright = "0.31"` under `[dev-dependencies]`, model exact SQL transaction boundaries in `tests/formal_<domain>.rs` with `Property::always` + `Property::sometimes` + `unique_state_count()` floors and a negative counterexample test, run `slabs verify model`, and promote any counterexample into a co-located SQLite test without weakening invariants. |
 
 ## Use and sync skills in an existing Slabs app
 
 1. Keep `AGENTS.md` at your application root with your commands, schema notes, and architecture rules.
 2. Add `CLAUDE.md` at your application root containing `@AGENTS.md`.
-3. Run `slabs skills sync` after creating or upgrading an existing app to install or refresh all six framework-owned skills in `.agents/skills/` and keep `.claude/skills -> ../.agents/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`) or custom skills under `.agents/skills/`:
+3. Run `slabs skills sync` after creating or upgrading an existing app to install or refresh all seven framework-owned skills in `.agents/skills/` and keep `.claude/skills -> ../.agents/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`, `tests/formal_*.rs`) or custom skills under `.agents/skills/`:
 
 ```bash
 # Refresh framework-owned skills in place
@@ -46,7 +47,7 @@ slabs skills sync
 slabs skills sync --check
 ```
 
-`slabs doctor` also checks whether all six bundled skills are present and current and warns if `tests/bombadil/*.ts` is missing.
+`slabs doctor` also checks whether all seven bundled skills are present and current, warns if `tests/bombadil/*.ts` is missing, and reports any discovered `tests/formal_*.rs` Stateright models.
 
 ## Version-matched offline documentation
 
