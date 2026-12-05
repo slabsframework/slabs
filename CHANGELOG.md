@@ -4,6 +4,20 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.2] - 2026-12-05
+
+### Added
+
+- **Stateright formal model runner, `verify-model` skill, and doctor discovery (`slabs-cli`, `skills/`):**
+  - Added `slabs verify model [--model <name>] [--package <name>]` to discover and run pure-Rust Stateright formal model integration tests (`tests/formal_*.rs`) via `cargo nextest run` (or `cargo test`).
+  - Added the seventh framework-owned agent skill (`skills/verify-model/SKILL.md`), bundled in `slabs new app` and refreshed automatically by `slabs skills sync [--check]`, documenting Slabs `BEGIN IMMEDIATE` TOCTOU boundaries, optimistic locks, idempotent transitions, fractional positioning checks, and the dual positive + negative counterexample test pattern.
+  - Extended `slabs doctor` to report discovered `tests/formal_*.rs` formal models alongside Bombadil UI specs and all seven bundled skills.
+
+### Fixed
+
+- **Relative `--app-dir` manifest resolution (`slabs-cli`):** Canonicalize `Cargo.toml` before passing `--manifest-path` alongside `.current_dir(app_dir)` in `slabs verify ui`, `slabs verify model`, and `slabs dev --ephemeral` so invoking `slabs --app-dir <relative> ...` from a parent directory no longer doubles the relative path.
+- **Headless Linux Chrome `ViewTransition` guard in starter Bombadil spec (`slabs-cli`):** Updated `STARTER_BOMBADIL_SPEC` (`slabs new app` / `slabs verify init`) to ignore Chromium's stackless `:0:0` engine-internal `@view-transition` abort (`ViewTransition opt-in disabled`) while still failing on every real unhandled promise rejection from application or library code.
+
 ## [0.15.1] - 2026-12-05
 
 ### Added
