@@ -1,4 +1,6 @@
 [tools]
 "github:nextest-rs/nextest" = "latest"
+"github:rust-lang/mdBook" = "0.5.4"
+"github:svenstaro/miniserve" = "latest"
 "github:tailwindlabs/tailwindcss" = "latest"
 rust = "latest"

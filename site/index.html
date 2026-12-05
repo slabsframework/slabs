@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slabs, a full-stack Rust web framework</title>
+  <meta name="description" content="Slabs is the full-stack Rust web framework where you and dozens of agents ship at once. Every HTTP endpoint lives in one self-contained file with compile-time discovery and no Node.js.">
+  <meta property="og:title" content="Slabs, a full-stack Rust web framework">
+  <meta property="og:description" content="The web framework where you and dozens of agents ship at once. Raw SQL transactions, server-rendered HTML, durable SQLite jobs, and compile-time discovery in a single Rust binary.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://sogamoso.github.io/slabs/">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("slabs-theme");
+        var pref =
+          saved === "dark" || saved === "light" || saved === "system"
+            ? saved
+            : "system";
+        var systemTheme = window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light";
+        var theme = pref === "system" ? systemTheme : pref;
+        document.documentElement.setAttribute("data-theme-pref", pref);
+        document.documentElement.setAttribute("data-theme", theme);
+        document.documentElement.style.colorScheme = theme;
+      } catch (_) {
+        document.documentElement.setAttribute("data-theme-pref", "system");
+        document.documentElement.setAttribute("data-theme", "light");
+      }
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=4">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand-link" href="#top" aria-label="Slabs home">
+        <img class="brand-wordmark" src="assets/slabs-logo.svg" alt="SLABS" width="101" height="26">
+      </a>
+
+      <nav class="nav-right" aria-label="Primary navigation">
+        <ul class="nav-links">
+          <li><a href="https://sogamoso.github.io/slabs/docs/" target="_blank" rel="noopener noreferrer">Docs</a></li>
+          <li><a href="https://docs.rs/slabs-framework/latest/slabs/" target="_blank" rel="noopener noreferrer">API</a></li>
+          <li><a href="https://github.com/sogamoso/slabs/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
+          <li><a href="https://github.com/sogamoso/slabs" target="_blank" rel="noopener noreferrer">Source</a></li>
+        </ul>
+
+        <button
+          id="theme-toggle"
+          class="theme-toggle"
+          type="button"
+          aria-label="Theme: System"
+          data-theme-pref="system"
+        >
+          <svg class="icon-system" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2.5"></rect>
+            <line x1="2.5" y1="13.5" x2="21.5" y2="13.5"></line>
+            <path d="M9.5 17L8 21h8l-1.5-4"></path>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-inner">
+          <h1>The web framework where you and dozens of agents ship at once.</h1>
+
+          <p class="hero-lead">
+            Slabs is a full-stack Rust web framework where each endpoint lives in one file with its auth, raw SQL, and HTML or JSON response. Compile-time discovery registers every route and job into a single binary with no Node.js.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="https://sogamoso.github.io/slabs/docs/">Read the docs</a>
+          </div>
+
+          <nav class="hero-section-nav" aria-label="Page sections">
+            <a href="#principles">Principles</a>
+            <span class="jump-sep" aria-hidden="true">&middot;</span>
+            <a href="#batteries">Batteries included</a>
+            <span class="jump-sep" aria-hidden="true">&middot;</span>
+            <a href="#code">Quick example</a>
+            <span class="jump-sep" aria-hidden="true">&middot;</span>
+            <a href="#quickstart">Quickstart</a>
+            <span class="jump-sep" aria-hidden="true">&middot;</span>
+            <a href="#examples">Reference apps</a>
+          </nav>
+
+          <p class="install-lead">
+            <strong>Try it in your terminal.</strong> Install the CLI and generate a working app in one command:
+          </p>
+
+          <div class="install-bar">
+            <div class="install-cmd">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <span>cargo install slabs-cli &amp;&amp; slabs new app my_app</span>
+            </div>
+            <button
+              class="copy-btn"
+              type="button"
+              data-copy-text="cargo install slabs-cli && slabs new app my_app"
+              aria-label="Copy install command"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="principles" class="section" aria-labelledby="principles-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Architectural Principles</p>
+          <h2 id="principles-heading">Eight principles behind Slabs</h2>
+          <p>
+            These engineering choices explain why Slabs is built this way, what you get out of them, and the conventions you follow when building with the framework.
+          </p>
+        </div>
+
+        <div class="principles-grid">
+          <article class="principle-card">
+            <span class="principle-num">01</span>
+            <h3>One file per use case</h3>
+            <p>
+              Route, types, auth guards, raw SQL, and tests sit in one slab file so any contributor reads the full request in one place.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">02</span>
+            <h3>Compile-time discovery</h3>
+            <p>
+              <code>slabs-build</code> registers every route, job, and schedule automatically with no <code>routes.rs</code>, so parallel branches merge with zero conflicts.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">03</span>
+            <h3>Raw SQL over ORMs</h3>
+            <p>
+              Read one domain <code>schema.sql</code>, write parameterized SQLx queries, and let <code>slabs check</code> verify syntax, binds, and indexes offline.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">04</span>
+            <h3>Explicit code over magic</h3>
+            <p>
+              Line-1 auth guards, <code>BEGIN IMMEDIATE</code> transactions, and SQL outbox jobs keep every side effect visible without model callbacks or replay engines.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">05</span>
+            <h3>Fail at compile or boot time</h3>
+            <p>
+              <code>unsafe_code = "forbid"</code>, compiled Maud templates, strict production boot checks, and static security scans catch mistakes before traffic hits.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">06</span>
+            <h3>Isolated co-located tests</h3>
+            <p>
+              Every slab tests itself in the same file against a fresh in-memory SQLite database so the entire suite runs in parallel in seconds.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">07</span>
+            <h3>Web platform, zero Node.js</h3>
+            <p>
+              Ship server-rendered HTML with Maud, standalone Tailwind v4, Basecoat, HTMX, Idiomorph, Alpine, SSE, and WebSockets with no npm build chain.
+            </p>
+          </article>
+
+          <article class="principle-card">
+            <span class="principle-num">08</span>
+            <h3>Single binary, fast rollbacks</h3>
+            <p>
+              Deploy one native binary with Litestream SQLite backups, active incident tracking, bounded <code>SIGTERM</code> drain with WAL checkpoints, and one-command rollbacks.
+            </p>
+          </article>
+        </div>
+
+        <a class="section-cta-link" href="https://sogamoso.github.io/slabs/docs/architecture/principles.html">
+          Read the architectural principles in detail
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14"></path>
+            <path d="m12 5 7 7-7 7"></path>
+          </svg>
+        </a>
+      </div>
+    </section>
+
+    <section id="batteries" class="section section-alt" aria-labelledby="batteries-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Full stack in Rust</p>
+          <h2 id="batteries-heading">Batteries included, zero MVC layers</h2>
+          <p>
+            Sixteen crates attach directly to <code>AppCtx</code>. Your application compiles into one native binary with embedded migrations and content-hashed assets.
+          </p>
+        </div>
+
+        <div class="cap-grid">
+          <article class="cap-card">
+            <p class="cap-kicker">Requests and HTML</p>
+            <h3>Server-rendered pages without Node.js</h3>
+            <ul class="cap-list">
+              <li>Axum 0.8 routing, compile-time <code>routes::*</code> URL builders, structured <code>SlabJson</code>/<code>SlabForm</code>/<code>SlabQuery</code> extractors, and <code>HtmlOrJson</code>.</li>
+              <li>Compile-time <code>maud!</code> templates, <code>html::Page</code> automatic system light/dark themes, zero-vendor <code>Page::bare</code> with granular toggles, and safe <code>html::render_markdown</code>.</li>
+              <li>Vendored Basecoat UI, HTMX 2, Idiomorph, Alpine.js 3, and standalone Tailwind CSS v4 (or <code>--css plain</code>).</li>
+            </ul>
+            <div class="cap-crates">
+              <span class="crate-tag">slabs-http</span>
+              <span class="crate-tag">slabs-html</span>
+              <span class="crate-tag">slabs-assets</span>
+            </div>
+          </article>
+
+          <article class="cap-card">
+            <p class="cap-kicker cap-kicker-blue">Data and raw SQL</p>
+            <h3>SQLite WAL pools behind a pluggable adapter</h3>
+            <ul class="cap-list">
+              <li>SQLite-first <code>DbAdapter</code> seam built for future PostgreSQL, MySQL, and other SQL adapters.</li>
+              <li>16-connection reader pool, 1-connection <code>BEGIN IMMEDIATE</code> writer pool, and an off-path background WAL checkpointer.</li>
+              <li>Offline <code>[sql]</code> bind checks, <code>--explain</code> gating, FTS5 search, cursor pagination, TTL cache, and UTC migrations.</li>
+            </ul>
+            <div class="cap-crates">
+              <span class="crate-tag">slabs-db</span>
+              <span class="crate-tag">slabs-cache</span>
+            </div>
+          </article>
+
+          <article class="cap-card">
+            <p class="cap-kicker">Security and auth</p>
+            <h3>Fail-closed defaults and explicit guards</h3>
+            <ul class="cap-list">
+              <li>Async Argon2id hashing, <code>__Host-slabs_session</code> cookies, 6-character magic links, and Bearer tokens.</li>
+              <li>Signed URLs and cookies, AES-256-GCM encryption, Fetch Metadata CSRF, opt-in CORS, and per-key rate limiting.</li>
+              <li><code>unsafe_code = "forbid"</code>, SSRF-hardened <code>ctx.http_client()</code>, and static <code>possible-idor</code> route scans in <code>slabs check</code>.</li>
+            </ul>
+            <div class="cap-crates">
+              <span class="crate-tag">slabs-auth</span>
+              <span class="crate-tag">slabs-http</span>
+            </div>
+          </article>
+
+          <article class="cap-card">
+            <p class="cap-kicker cap-kicker-blue">Background work and real time</p>
+            <h3>Durable jobs, streams, and webhooks</h3>
+            <ul class="cap-list">
+              <li>Stateright-verified SQLite job queue with transactional <code>enqueue_in_tx</code>, attempt-fenced leases, auto-discovered schedules, and <code>slabs job run</code>.</li>
+              <li>Server-Sent Events, managed zero-spawn <code>ws_stream</code> WebSockets, and in-process <code>Presence</code> tracking.</li>
+              <li>HMAC-SHA256 webhooks with SSRF blocking, streaming blobs, and SMTP or Resend mail.</li>
+            </ul>
+            <div class="cap-crates">
+              <span class="crate-tag">slabs-jobs</span>
+              <span class="crate-tag">slabs-realtime</span>
+              <span class="crate-tag">slabs-webhooks</span>
+              <span class="crate-tag">slabs-storage</span>
+              <span class="crate-tag">slabs-mail</span>
+            </div>
+          </article>
+
+          <article class="cap-card">
+            <p class="cap-kicker">Operations and incidents</p>
+            <h3>Built-in observability and deploy templates</h3>
+            <ul class="cap-list">
+              <li><code>slabs_incidents</code> active failures inbox with <code>repro_test</code> skeletons, automatic secret redaction, and <code>slabs incidents</code> CLI.</li>
+              <li><code>GET /_slabs/metrics</code> per-route latency histograms (<code>p50</code>, <code>p95</code>, <code>p99</code>, <code>max</code>) and <code>GET /health/ready</code>.</li>
+              <li>Hourly automatic housekeeping plus <code>cargo-chef</code>, Litestream, Kamal, Fly.io, and VPS templates.</li>
+            </ul>
+            <div class="cap-crates">
+              <span class="crate-tag">slabs-http</span>
+              <span class="crate-tag">slabs-cli</span>
+            </div>
+          </article>
+
+          <article class="cap-card">
+            <p class="cap-kicker cap-kicker-blue">AI agent workflows</p>
+            <h3>First-class tooling for coding agents</h3>
+            <ul class="cap-list">
+              <li>Bundled <code>AGENTS.md</code> and six skills in <code>.agents/skills/</code> with a <code>.claude/skills</code> symlink.</li>
+              <li>Works with Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot out of the box.</li>
+              <li>Strict <code>clippy.toml</code> guardrails, <code>slabs check --changed</code>, <code>slabs manifest --diff</code>, <code>slabs verify ui</code> (Bombadil), and offline <code>slabs docs read</code>.</li>
+            </ul>
+            <div class="cap-crates">
+              <span class="crate-tag">slabs-cli</span>
+              <span class="crate-tag">skills/</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="code" class="section" aria-labelledby="code-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">One file per endpoint</p>
+          <h2 id="code-heading">Read an entire request in one file</h2>
+          <p>
+            Slabs has no central routes file, no ORM, and no models or controllers directory. Add a Rust file under <code>slabs/</code> or <code>jobs/</code>, and <code>slabs-build</code> discovers it at compile time.
+          </p>
+        </div>
+
+        <div class="code-workbench">
+          <div class="code-header">
+            <div class="code-tabs" role="tablist" aria-label="Slabs code examples">
+              <button
+                id="tab-create-card"
+                class="code-tab"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                aria-controls="panel-create-card"
+                tabindex="0"
+              >slabs/cards/create_card.rs</button>
+              <button
+                id="tab-list-notes"
+                class="code-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-list-notes"
+                tabindex="-1"
+              >slabs/notes/list_notes.rs</button>
+              <button
+                id="tab-archive-job"
+                class="code-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-archive-job"
+                tabindex="-1"
+              >jobs/archive_stale_cards.rs</button>
+            </div>
+
+            <button
+              class="copy-btn"
+              type="button"
+              data-copy-active-panel
+              aria-label="Copy current code example"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+
+          <div
+            id="panel-create-card"
+            class="code-panel"
+            role="tabpanel"
+            aria-labelledby="tab-create-card"
+          >
+            <pre><code><span class="hl-keyword">use</span> axum::{extract::<span class="hl-type">State</span>, http::<span class="hl-type">StatusCode</span>, <span class="hl-type">Json</span>};
+<span class="hl-keyword">use</span> axum_extra::extract::<span class="hl-type">CookieJar</span>;
+<span class="hl-keyword">use</span> serde::{<span class="hl-type">Deserialize</span>, <span class="hl-type">Serialize</span>};
+<span class="hl-keyword">use</span> slabs::prelude::*;
+
+<span class="hl-keyword">pub fn</span> <span class="hl-func">slab</span>() -&gt; <span class="hl-type">SlabDef</span> {
+    <span class="hl-type">SlabDef</span>::<span class="hl-func">post</span>(<span class="hl-string">"/api/boards/{board_id}/cards"</span>, handle)
+        .<span class="hl-func">name</span>(<span class="hl-string">"cards.create_card"</span>)
+        .<span class="hl-func">summary</span>(<span class="hl-string">"Create a card and enqueue watcher notifications atomically"</span>)
+}
+
+<span class="hl-attr">#[derive(Debug, Deserialize)]</span>
+<span class="hl-keyword">pub struct</span> <span class="hl-type">Input</span> {
+    <span class="hl-keyword">pub</span> title: <span class="hl-type">String</span>,
+}
+
+<span class="hl-attr">#[derive(Debug, Serialize)]</span>
+<span class="hl-keyword">pub struct</span> <span class="hl-type">Output</span> {
+    <span class="hl-keyword">pub</span> id: <span class="hl-type">String</span>,
+    <span class="hl-keyword">pub</span> title: <span class="hl-type">String</span>,
+}
+
+<span class="hl-keyword">async fn</span> <span class="hl-func">handle</span>(
+    <span class="hl-type">State</span>(ctx): <span class="hl-type">State</span>&lt;<span class="hl-type">AppCtx</span>&gt;,
+    jar: <span class="hl-type">CookieJar</span>,
+    axum::extract::<span class="hl-type">Path</span>(board_id): axum::extract::<span class="hl-type">Path</span>&lt;<span class="hl-type">String</span>&gt;,
+    <span class="hl-type">SlabJson</span>(input): <span class="hl-type">SlabJson</span>&lt;<span class="hl-type">Input</span>&gt;,
+) -&gt; <span class="hl-type">SlabResult</span>&lt;(<span class="hl-type">StatusCode</span>, <span class="hl-type">Json</span>&lt;<span class="hl-type">Output</span>&gt;)&gt; {
+    <span class="hl-keyword">let</span> session = ctx.auth.<span class="hl-func">require_session</span>(&amp;jar).<span class="hl-keyword">await</span>?;
+    ctx.rate_limit.<span class="hl-func">check</span>(&amp;<span class="hl-func">format!</span>(<span class="hl-string">"cards:create:{}"</span>, session.user_id), <span class="hl-number">60</span>, <span class="hl-number">60</span>)?;
+
+    <span class="hl-keyword">let</span> title = input.title.<span class="hl-func">trim</span>().<span class="hl-func">to_string</span>();
+    <span class="hl-keyword">let mut</span> v = <span class="hl-type">Validate</span>::<span class="hl-func">new</span>();
+    v.<span class="hl-func">required</span>(<span class="hl-string">"title"</span>, &amp;title).<span class="hl-func">max_len</span>(<span class="hl-string">"title"</span>, &amp;title, <span class="hl-number">200</span>);
+    v.<span class="hl-func">finish</span>()?;
+
+    <span class="hl-keyword">let</span> card_id = id::<span class="hl-func">new</span>(<span class="hl-string">"crd"</span>);
+    <span class="hl-comment">// Opens BEGIN IMMEDIATE on the dedicated SQLite writer pool</span>
+    <span class="hl-keyword">let mut</span> tx = ctx.db.<span class="hl-func">begin</span>().<span class="hl-keyword">await</span>?;
+
+    sqlx::<span class="hl-func">query</span>(<span class="hl-string">"INSERT INTO cards (id, board_id, creator_id, title) VALUES (?, ?, ?, ?)"</span>)
+        .<span class="hl-func">bind</span>(&amp;card_id)
+        .<span class="hl-func">bind</span>(&amp;board_id)
+        .<span class="hl-func">bind</span>(&amp;session.user_id)
+        .<span class="hl-func">bind</span>(&amp;title)
+        .<span class="hl-func">execute</span>(&amp;<span class="hl-keyword">mut</span> *tx)
+        .<span class="hl-keyword">await</span>?;
+
+    ctx.jobs
+        .<span class="hl-func">enqueue_in_tx</span>(&amp;<span class="hl-keyword">mut</span> tx, <span class="hl-string">"notify_watchers"</span>, serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"card_id"</span>: card_id }))
+        .<span class="hl-keyword">await</span>?;
+
+    tx.<span class="hl-func">commit</span>().<span class="hl-keyword">await</span>?;
+    <span class="hl-type">Ok</span>((<span class="hl-type">StatusCode</span>::<span class="hl-type">CREATED</span>, <span class="hl-type">Json</span>(<span class="hl-type">Output</span> { id: card_id, title })))
+}
+
+<span class="hl-attr">#[cfg(test)]</span>
+<span class="hl-keyword">mod</span> tests {
+    <span class="hl-attr">#[tokio::test]</span>
+    <span class="hl-keyword">async fn</span> <span class="hl-func">creates_card_and_uses_board_index</span>() {
+        <span class="hl-comment">// Ephemeral in-memory SQLite DB + temp storage dir per test</span>
+        <span class="hl-keyword">let</span> app = <span class="hl-keyword">crate</span>::<span class="hl-func">test_app</span>().<span class="hl-keyword">await</span>;
+        <span class="hl-keyword">let</span> cookie = app.<span class="hl-func">acting_as</span>(<span class="hl-string">"usr_ada"</span>, <span class="hl-string">"member"</span>).<span class="hl-keyword">await</span>;
+
+        app.<span class="hl-func">post_json_with_cookie</span>(
+            &amp;<span class="hl-keyword">crate</span>::routes::cards::<span class="hl-func">create_card</span>(<span class="hl-string">"brd_1"</span>),
+            &amp;cookie,
+            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.0"</span> }),
+        )
+        .<span class="hl-keyword">await</span>
+        .<span class="hl-func">assert_created</span>()
+        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.0"</span>);
+
+        <span class="hl-comment">// Catch accidental full table scans inside co-located tests</span>
+        <span class="hl-keyword">let</span> plan = app.ctx.db
+            .<span class="hl-func">explain_query_plan</span>(
+                <span class="hl-string">"SELECT id, title FROM cards WHERE board_id = ? ORDER BY created_at DESC"</span>,
+            )
+            .<span class="hl-keyword">await</span>
+            .<span class="hl-func">unwrap</span>();
+        <span class="hl-func">assert!</span>(plan.<span class="hl-func">iter</span>().<span class="hl-func">any</span>(|row| row.<span class="hl-func">contains</span>(<span class="hl-string">"USING INDEX"</span>)));
+    }
+}</code></pre>
+            <div class="code-caption">
+              <span><strong>Transaction Script.</strong> Line-1 session guard, rate limit, <code>BEGIN IMMEDIATE</code> write, transactional job outbox, and co-located test live in one file.</span>
+              <span>POST /api/boards/{board_id}/cards</span>
+            </div>
+          </div>
+
+          <div
+            id="panel-list-notes"
+            class="code-panel"
+            role="tabpanel"
+            aria-labelledby="tab-list-notes"
+            hidden
+          >
+            <pre><code><span class="hl-keyword">use</span> axum::{extract::<span class="hl-type">State</span>, http::<span class="hl-type">HeaderMap</span>, response::<span class="hl-type">IntoResponse</span>};
+<span class="hl-keyword">use</span> axum_extra::extract::<span class="hl-type">CookieJar</span>;
+<span class="hl-keyword">use</span> slabs::prelude::*;
+
+<span class="hl-keyword">pub fn</span> <span class="hl-func">slab</span>() -&gt; <span class="hl-type">SlabDef</span> {
+    <span class="hl-type">SlabDef</span>::<span class="hl-func">get</span>(<span class="hl-string">"/notes"</span>, handle)
+        .<span class="hl-func">name</span>(<span class="hl-string">"notes.list_notes"</span>)
+        .<span class="hl-func">summary</span>(<span class="hl-string">"Render notes list with Maud, Basecoat UI, HTMX, and Tailwind v4"</span>)
+}
+
+<span class="hl-attr">#[derive(sqlx::FromRow)]</span>
+<span class="hl-keyword">struct</span> <span class="hl-type">NoteRow</span> {
+    id: <span class="hl-type">String</span>,
+    title: <span class="hl-type">String</span>,
+    updated_at: <span class="hl-type">String</span>,
+}
+
+<span class="hl-keyword">async fn</span> <span class="hl-func">handle</span>(
+    <span class="hl-type">State</span>(ctx): <span class="hl-type">State</span>&lt;<span class="hl-type">AppCtx</span>&gt;,
+    jar: <span class="hl-type">CookieJar</span>,
+    headers: <span class="hl-type">HeaderMap</span>,
+) -&gt; <span class="hl-type">SlabResult</span>&lt;axum::response::<span class="hl-type">Response</span>&gt; {
+    <span class="hl-keyword">let</span> session = ctx.auth.<span class="hl-func">require_session</span>(&amp;jar).<span class="hl-keyword">await</span>?;
+
+    <span class="hl-keyword">let</span> notes: <span class="hl-type">Vec</span>&lt;<span class="hl-type">NoteRow</span>&gt; = sqlx::<span class="hl-func">query_as</span>(
+        <span class="hl-string">"SELECT id, title, updated_at FROM notes WHERE user_id = ? ORDER BY updated_at DESC LIMIT 50"</span>,
+    )
+    .<span class="hl-func">bind</span>(&amp;session.user_id)
+    .<span class="hl-func">fetch_all</span>(ctx.db.<span class="hl-func">reader</span>())
+    .<span class="hl-keyword">await</span>?;
+
+    <span class="hl-keyword">let</span> fragment = <span class="hl-func">maud!</span> {
+        section id=<span class="hl-string">"notes-list"</span> class=<span class="hl-string">"mx-auto w-full max-w-3xl px-4 sm:px-6 py-6 sm:py-10 space-y-4"</span> {
+            header class=<span class="hl-string">"flex flex-wrap items-center justify-between gap-2"</span> {
+                h1 class=<span class="hl-string">"text-2xl font-semibold tracking-tight"</span> { <span class="hl-string">"Notes"</span> }
+                button class=<span class="hl-string">"btn"</span> hx-get=(<span class="hl-keyword">crate</span>::routes::notes::<span class="hl-func">new_note</span>()) hx-target=<span class="hl-string">"#modal"</span> { <span class="hl-string">"New note"</span> }
+            }
+            ul class=<span class="hl-string">"grid gap-3"</span> {
+                @<span class="hl-keyword">for</span> note <span class="hl-keyword">in</span> &amp;notes {
+                    li class=<span class="hl-string">"card p-4 flex flex-wrap items-center justify-between gap-2"</span> {
+                        a href=(<span class="hl-keyword">crate</span>::routes::notes::<span class="hl-func">show_note</span>(&amp;note.id)) class=<span class="hl-string">"font-medium"</span> { (note.title) }
+                        span class=<span class="hl-string">"badge-secondary"</span> { (note.updated_at) }
+                    }
+                }
+            }
+        }
+    };
+
+    <span class="hl-keyword">if</span> htmx::<span class="hl-func">is_htmx</span>(&amp;headers) {
+        <span class="hl-keyword">return</span> <span class="hl-type">Ok</span>(fragment.<span class="hl-func">into_response</span>());
+    }
+
+    <span class="hl-type">Ok</span>(html::<span class="hl-type">Page</span>::<span class="hl-func">new</span>(<span class="hl-string">"Notes"</span>, fragment)
+        .<span class="hl-func">theme</span>(ctx.config.default_theme)
+        .<span class="hl-func">stylesheets</span>(&amp;ctx.assets.<span class="hl-func">stylesheet_urls</span>())
+        .<span class="hl-func">scripts</span>(&amp;ctx.assets.<span class="hl-func">behavior_urls</span>())
+        .<span class="hl-func">into_response</span>())
+}</code></pre>
+            <div class="code-caption">
+              <span><strong>Server HTML.</strong> Compile-time escaped <code>maud!</code> templates render <code>html::Page</code> layouts, Basecoat UI classes, HTMX 2 partials, and Tailwind CSS v4.</span>
+              <span>GET /notes</span>
+            </div>
+          </div>
+
+          <div
+            id="panel-archive-job"
+            class="code-panel"
+            role="tabpanel"
+            aria-labelledby="tab-archive-job"
+            hidden
+          >
+            <pre><code><span class="hl-keyword">use</span> std::time::<span class="hl-type">Duration</span>;
+<span class="hl-keyword">use</span> serde_json::{json, <span class="hl-type">Value</span>};
+<span class="hl-keyword">use</span> slabs::prelude::*;
+<span class="hl-keyword">use</span> sqlx::types::chrono::<span class="hl-type">Duration</span> <span class="hl-keyword">as</span> <span class="hl-type">ChronoDuration</span>;
+
+<span class="hl-keyword">pub fn</span> <span class="hl-func">job</span>() -&gt; <span class="hl-type">JobDef</span> {
+    <span class="hl-type">JobDef</span>::<span class="hl-func">new</span>(<span class="hl-string">"archive_stale_cards"</span>, run)
+        .<span class="hl-func">queue</span>(<span class="hl-string">"maintenance"</span>)
+        .<span class="hl-func">summary</span>(<span class="hl-string">"Archive open cards inactive for more than 30 days"</span>)
+}
+
+<span class="hl-comment">// Auto-discovered by slabs-build via collect_schedules()</span>
+<span class="hl-keyword">pub fn</span> <span class="hl-func">schedule</span>() -&gt; <span class="hl-type">ScheduleDef</span> {
+    <span class="hl-type">ScheduleDef</span>::<span class="hl-func">every</span>(<span class="hl-type">Duration</span>::<span class="hl-func">from_secs</span>(<span class="hl-number">3600</span>), <span class="hl-string">"archive_stale_cards"</span>, <span class="hl-func">json!</span>({}))
+}
+
+<span class="hl-keyword">async fn</span> <span class="hl-func">run</span>(ctx: <span class="hl-type">AppCtx</span>, _payload: <span class="hl-type">Value</span>) -&gt; <span class="hl-type">SlabResult</span>&lt;()&gt; {
+    <span class="hl-keyword">let</span> now = ctx.clock.<span class="hl-func">now_rfc3339</span>();
+    <span class="hl-keyword">let</span> cutoff = (ctx.clock.<span class="hl-func">now</span>() - <span class="hl-type">ChronoDuration</span>::<span class="hl-func">days</span>(<span class="hl-number">30</span>)).<span class="hl-func">to_rfc3339</span>();
+    <span class="hl-keyword">let mut</span> tx = ctx.db.<span class="hl-func">begin</span>().<span class="hl-keyword">await</span>?;
+
+    sqlx::<span class="hl-func">query</span>(
+        <span class="hl-string">"UPDATE cards SET status = 'archived', updated_at = ? WHERE status = 'open' AND updated_at &lt;= ?"</span>,
+    )
+    .<span class="hl-func">bind</span>(&amp;now)
+    .<span class="hl-func">bind</span>(&amp;cutoff)
+    .<span class="hl-func">execute</span>(&amp;<span class="hl-keyword">mut</span> *tx)
+    .<span class="hl-keyword">await</span>?;
+
+    tx.<span class="hl-func">commit</span>().<span class="hl-keyword">await</span>?;
+    <span class="hl-type">Ok</span>(())
+}</code></pre>
+            <div class="code-caption">
+              <span><strong>Background job and schedule.</strong> SQLite stores durable jobs with exponential backoff, dead-lettering, and an auto-discovered <code>ScheduleDef</code>.</span>
+              <span>jobs/archive_stale_cards.rs</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section section-alt" aria-labelledby="quickstart-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Quickstart</p>
+          <h2 id="quickstart-heading">Start a new app in four commands</h2>
+          <p>
+            Install the CLI, generate a standalone application with bundled agent skills and deploy templates, run environment checks, and start the dev server.
+          </p>
+        </div>
+
+        <div class="quickstart-steps">
+          <article class="step-card">
+            <div class="step-head">
+              <span class="step-label"><span class="step-index">1</span> Install the CLI</span>
+              <button class="copy-btn" type="button" data-copy-text="cargo install slabs-cli" aria-label="Copy cargo install command">
+                <span class="copy-label">Copy</span>
+              </button>
+            </div>
+            <div class="step-code">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <span>cargo install slabs-cli</span>
+            </div>
+            <p class="step-desc">Cargo builds and installs the <code>slabs</code> binary for code generation, offline SQL checks, migrations, and incident triage.</p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-head">
+              <span class="step-label"><span class="step-index">2</span> Create an application</span>
+              <button class="copy-btn" type="button" data-copy-text="slabs new app my_app" aria-label="Copy slabs new app command">
+                <span class="copy-label">Copy</span>
+              </button>
+            </div>
+            <div class="step-code">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <span>slabs new app my_app</span>
+            </div>
+            <p class="step-desc">The generator writes a Rust project with SQLite migrations, Tailwind v4 config, a Litestream Dockerfile, CI workflow, and <code>.agents/skills/</code>.</p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-head">
+              <span class="step-label"><span class="step-index">3</span> Check your environment</span>
+              <button class="copy-btn" type="button" data-copy-text="cd my_app && slabs doctor" aria-label="Copy slabs doctor command">
+                <span class="copy-label">Copy</span>
+              </button>
+            </div>
+            <div class="step-code">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <span>cd my_app &amp;&amp; slabs doctor</span>
+            </div>
+            <p class="step-desc"><code>slabs doctor</code> verifies the Rust toolchain, <code>unsafe_code = "forbid"</code>, <code>schema.sql</code>, secret key rules, and static security checks.</p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-head">
+              <span class="step-label"><span class="step-index">4</span> Run the dev server</span>
+              <button class="copy-btn" type="button" data-copy-text="slabs dev" aria-label="Copy slabs dev command">
+                <span class="copy-label">Copy</span>
+              </button>
+            </div>
+            <div class="step-code">
+              <span class="install-prompt" aria-hidden="true">$</span>
+              <span>slabs dev</span>
+            </div>
+            <p class="step-desc"><code>slabs dev</code> watches standalone Tailwind CSS v4 beside your Rust application on localhost. Add <code>--ephemeral</code> for an isolated seeded sandbox.</p>
+          </article>
+        </div>
+
+        <div class="next-steps">
+          <div class="next-steps-header">
+            <h3>Next steps</h3>
+            <p>
+              Pick a hands-on tutorial to see how slabs, migrations, authentication, and background jobs work in practice.
+            </p>
+          </div>
+
+          <div class="tutorials-grid">
+            <a class="tutorial-card" href="https://sogamoso.github.io/slabs/docs/tutorials/create-a-store.html#2-add-the-products-migration">
+              <div class="tutorial-top">
+                <h4>Tutorial: Create a store</h4>
+                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M7 17 17 7"></path>
+                  <path d="M7 7h10v10"></path>
+                </svg>
+              </div>
+              <p>
+                Generate the app, add a SQLite migration and <code>schema.sql</code>, build product CRUD slabs with Maud and HTMX, and pass <code>slabs check</code>.
+              </p>
+            </a>
+
+            <a class="tutorial-card" href="https://sogamoso.github.io/slabs/docs/tutorials/sign-up-and-settings.html#2-register-users-and-issue-a-session-atomically">
+              <div class="tutorial-top">
+                <h4>Tutorial: Sign up and settings</h4>
+                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M7 17 17 7"></path>
+                  <path d="M7 7h10v10"></path>
+                </svg>
+              </div>
+              <p>
+                Add Argon2id registration, session cookies, admin guards on writes, profile settings with signed flash banners, and manifest auth checks.
+              </p>
+            </a>
+
+            <a class="tutorial-card" href="https://sogamoso.github.io/slabs/docs/tutorials/user-wishlists.html#2-create-a-user-owned-wishlist">
+              <div class="tutorial-top">
+                <h4>Tutorial: User wishlists</h4>
+                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M7 17 17 7"></path>
+                  <path d="M7 7h10v10"></path>
+                </svg>
+              </div>
+              <p>
+                Add indexed wishlist tables, per-user ownership scoping, HTMX item toggles, shareable public wishlist URLs, and <code>--strict-explain</code> verification.
+              </p>
+            </a>
+
+            <a class="tutorial-card" href="https://sogamoso.github.io/slabs/docs/tutorials/product-reviews.html#2-create-the-background-notification-job">
+              <div class="tutorial-top">
+                <h4>Tutorial: Product reviews</h4>
+                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M7 17 17 7"></path>
+                  <path d="M7 7h10v10"></path>
+                </svg>
+              </div>
+              <p>
+                Render safe Markdown reviews with FTS5 search, enqueue transactional notification jobs, stream live updates over SSE, and run <code>slabs dev --ephemeral</code>.
+              </p>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="examples" class="section" aria-labelledby="examples-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Reference applications</p>
+          <h2 id="examples-heading">Built with Slabs</h2>
+          <p>
+            Four standalone full-stack web applications built in Rust and SQLite live in <code>sogamoso/slabs-reference-apps</code> — try the live deployments of <a href="https://slabs-beacon.fly.dev/">Beacon</a>, <a href="https://slabs-fizzy.fly.dev/">Fizzy</a>, and <a href="https://slabs-writebook.fly.dev/">Writebook</a> on Fly.io.
+          </p>
+        </div>
+
+        <div class="examples-grid">
+          <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/beacon">
+            <div class="example-top">
+              <span class="example-stats">35 slabs, 4 jobs</span>
+              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 17 17 7"></path>
+                <path d="M7 7h10v10"></path>
+              </svg>
+            </div>
+            <h3>Beacon</h3>
+            <p>
+              Self-hosted uptime monitor and public status page with Light/Dark/System theme switching, scheduled HTTP checks, live SSE probe stream, AES-256-GCM encrypted credentials, signed URLs and cookies, optimistic locking, WebSocket responder presence, and incoming HMAC heartbeats.
+            </p>
+            <span class="example-repo">sogamoso/slabs-reference-apps/beacon</span>
+          </a>
+
+          <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/campfire">
+            <div class="example-top">
+              <span class="example-stats">31 slabs, 2 jobs</span>
+              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 17 17 7"></path>
+                <path d="M7 7h10v10"></path>
+              </svg>
+            </div>
+            <h3>Campfire</h3>
+            <p>
+              Group chat application with FTS5 message search, SSE live rooms, WebSockets, emoji boosts, streaming file uploads, and webhook bots.
+            </p>
+            <span class="example-repo">sogamoso/slabs-reference-apps/campfire</span>
+          </a>
+
+          <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/fizzy">
+            <div class="example-top">
+              <span class="example-stats">43 slabs, 2 jobs</span>
+              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 17 17 7"></path>
+                <path d="M7 7h10v10"></path>
+              </svg>
+            </div>
+            <h3>Fizzy</h3>
+            <p>
+              Kanban tracker with passwordless magic links, Bearer API tokens, multi-filter boards, native dialog modals with Idiomorph, signed webhooks, user bug reports, and an hourly entropy schedule.
+            </p>
+            <span class="example-repo">sogamoso/slabs-reference-apps/fizzy</span>
+          </a>
+
+          <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/writebook">
+            <div class="example-top">
+              <span class="example-stats">29 slabs, 1 job</span>
+              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 17 17 7"></path>
+                <path d="M7 7h10v10"></path>
+              </svg>
+            </div>
+            <h3>Writebook</h3>
+            <p>
+              Book publishing application with safe Markdown pages, section dividers, streaming picture uploads, SHA-256 conflict detection, O(1) fractional leaf ordering, revision history, and FTS5 porter search.
+            </p>
+            <span class="example-repo">sogamoso/slabs-reference-apps/writebook</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="footer-mark" src="assets/slabs-mark.svg" alt="Slabs mark" width="30" height="30">
+        <div>
+          <p class="footer-brand-title">Slabs</p>
+          <p class="footer-brand-meta">Full-stack Rust web framework. Released under the <a href="https://github.com/sogamoso/slabs/blob/main/LICENSE">MIT License</a>.</p>
+        </div>
+      </div>
+
+      <ul class="footer-links" aria-label="Footer links">
+        <li><a href="https://sogamoso.github.io/slabs/docs/llms.txt">llms.txt</a></li>
+        <li><a href="https://crates.io/crates/slabs-framework">crates.io</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script src="app.js?v=2" defer></script>
+</body>
+</html>

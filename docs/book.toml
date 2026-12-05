@@ -1,0 +1,51 @@
+[book]
+title = "Docs & Guides"
+description = "Documentation for Slabs, a batteries-included Rust web framework built for parallel AI agents and humans."
+authors = ["Sebastian Sogamoso"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+hash-files = false
+additional-css = ["theme/custom.css"]
+additional-js = ["theme/theme-switcher.js"]
+git-repository-url = "https://github.com/sogamoso/slabs"
+site-url = "/slabs/docs/"
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+
+[output.html.playground]
+runnable = false
+
+[output.html.redirect]
+"/getting-started/first-app.html" = "anatomy.html"
+"/getting-started/principles.html" = "../architecture/principles.html"
+"/getting-started/directory-structure.html" = "../architecture/directory-structure.html"
+"/database/transactions-and-jobs.html" = "../digging-deeper/transactions-and-jobs.html"
+"/operations/agent-skills.html" = "../getting-started/agent-skills.html"
+"/operations/incidents-and-performance.html" = "../digging-deeper/incidents-and-performance.html"
+"/tutorials/first-slabs-app.html" = "../tutorials/create-a-store.html"
+"/tutorials/realtime-htmx-sse.html" = "../basics/realtime.html"
+"/explanation/doctrine.html" = "../architecture/principles.html"
+"/explanation/principles.html" = "../architecture/principles.html"
+"/explanation/transaction-scripts-for-agents.html" = "../architecture/directory-structure.html"
+"/explanation/html-over-the-wire.html" = "../basics/html-and-frontend.html"
+"/explanation/sqlite-wal-split-pools.html" = "../database/sqlite-wal.html"
+"/explanation/glossary-and-adrs.html" = "../reference/glossary.html"
+"/how-to/atomic-transactions-and-jobs.html" = "../digging-deeper/transactions-and-jobs.html"
+"/how-to/authentication-and-rate-limits.html" = "../security/authentication.html"
+"/how-to/compile-time-sql-and-postgres.html" = "../database/sql-and-migrations.html"
+"/how-to/agent-skills.html" = "../getting-started/agent-skills.html"
+"/how-to/incidents-and-performance.html" = "../digging-deeper/incidents-and-performance.html"
+"/how-to/formatting-linting-ci.html" = "../getting-started/development.html"
+"/how-to/pwa-and-production-deploy.html" = "../getting-started/deployment.html"

@@ -25,6 +25,8 @@ All 16 crates live under `crates/` and share one workspace version in the root [
 - `crates/slabs`: top-level `slabs-framework` facade (imported in Rust as `slabs`), `slabs::prelude::*`, `SlabsApp`, and bundled offline docs in `crates/slabs/docs/`.
 - `crates/slabs-cli`: the `slabs` CLI (`new`, `check`, `doctor`, `fmt`, `manifest`, `docs`, `db`, `dev`, `css`, `deploy`, `incidents`, `list`).
 - `skills/`: five agent skills (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`). Their contents must stay byte-for-byte identical to the embedded `SKILL_*` constants in `crates/slabs-cli/src/main.rs` (verified by `bundled_skills_match_repo_skill_files_byte_for_byte`).
+- `docs/`: mdBook documentation site (`docs/src/`, `docs/book.toml`, `docs/versions.json`, `docs/theme/`, `docs/scripts/`), deployed to `https://sogamoso.github.io/slabs/docs/`. Not packaged into crates.io releases.
+- `site/`: static homepage (`site/index.html`, `site/styles.css`, `site/app.js`, `site/assets/`), deployed to `https://sogamoso.github.io/slabs/`. Not packaged into crates.io releases.
 
 ## Local setup
 
@@ -67,7 +69,7 @@ cargo deny check
 - **Fail closed and redact secrets:** Unsafe configuration in `staging` and `production` must fail at boot (`AppConfig::validate()`). Custom `Debug` implementations on types holding keys, tokens, or credentials must redact secret values.
 - **Formatting:** Use default `rustfmt` with no custom `rustfmt.toml`.
 - **Dependencies:** Only add permissive open-source crates (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0). Keep the dependency tree lean and avoid requiring Node.js or external runtime daemons.
-- **Docs and skills parity:** When a PR changes a public API, CLI flag, environment variable, system table, or `slabs check` rule, update the matching rustdoc comments, `skills/*/SKILL.md` (plus `SKILL_*` constants in `slabs-cli`), and open a companion PR in [`sogamoso/slabs-docs`](https://github.com/sogamoso/slabs-docs).
+- **Docs and skills parity:** When a PR changes a public API, CLI flag, environment variable, system table, or `slabs check` rule, update the matching rustdoc comments, `skills/*/SKILL.md` (plus `SKILL_*` constants in `slabs-cli`), `docs/src/` (and `crates/slabs/docs/`), and `site/index.html` if homepage examples are affected.
 
 ## Pull request checklist
 

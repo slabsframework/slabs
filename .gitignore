@@ -1,4 +1,6 @@
 /target
+/docs/book
+/_site
 *.db
 *.db-shm
 *.db-wal

@@ -99,22 +99,37 @@ mise exec -- cargo run -p slabs-cli -- --app-dir my_app deploy init --target kam
 # Inspect active production incidents (`open` and `reopened`) and per-route latency percentiles
 mise exec -- cargo run -p slabs-cli -- incidents list --url http://127.0.0.1:3000
 mise exec -- cargo run -p slabs-cli -- incidents perf --url http://127.0.0.1:3000
+# Preview homepage (`site/`) locally at http://127.0.0.1:8080
+mise exec -- miniserve --index index.html -p 8080 site
+
+# Preview documentation (`docs/`) locally with live reload at http://localhost:3000
+mise exec -- mdbook serve docs --open
+
+# Build full static documentation, llms.txt, PDF, and versioned snapshots
+mise exec -- mdbook build docs
+sh docs/scripts/build-llms.sh docs/book
 ```
+
+## Documentation and homepage (`docs/` and `site/`)
+
+- `site/` holds the static zero-Node homepage deployed to `https://sogamoso.github.io/slabs/`.
+- `docs/` holds the mdBook documentation source (`docs/src/`), `docs/book.toml`, `docs/versions.json`, `docs/theme/`, and `docs/scripts/`, deployed to `https://sogamoso.github.io/slabs/docs/`.
+- Register every new or reordered page in both `docs/src/SUMMARY.md` and `docs/scripts/build-llms.sh`, and add a redirect under `[output.html.redirect]` in `docs/book.toml` when moving or renaming pages.
+- Keep `crates/slabs/docs/` (bundled inside `slabs-framework` for `slabs docs read`) in sync with `docs/src/`.
+- Both `docs/` and `site/` live outside `crates/` and are never packaged into crates.io releases.
 
 ## Release protocol (every release)
 
-Every framework release must be verified and dogfooded across all four repositories before calling it done:
+Every framework release must be verified and dogfooded before calling it done:
 
-1. **`sogamoso/slabs` (framework & crates.io):**
+1. **`sogamoso/slabs` (framework, docs, homepage, and crates.io):**
    - Bump `[workspace.package].version` and internal `slabs-*` versions in `Cargo.toml`.
-   - Sync updated Markdown guides into `crates/slabs/docs/` and update `crates/slabs/docs/INDEX.md`.
+   - Update affected pages in `docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`, and `site/index.html` (code tabs and capability cards), and sync `docs/src/` into `crates/slabs/docs/` with an updated `crates/slabs/docs/INDEX.md`.
+   - Verify the docs build (`mise exec -- mdbook build docs && sh docs/scripts/build-llms.sh docs/book`) with 0 errors.
    - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo nextest run --workspace`, `cargo test --workspace --doc`, and `cargo publish --workspace --dry-run`.
-   - Commit, tag `vX.Y.Z`, push `main` and the tag, and publish the GitHub Release (which triggers CI and the idempotent topological publish to crates.io).
-2. **`sogamoso/slabs-docs` (documentation site):**
-   - Update affected docs pages, `versions.json`, `scripts/build-llms.sh`, `theme/theme-switcher.js`, and `README.md`, rebuild locally to verify 0 errors, commit, tag `vX.Y.Z`, and push the tag before `main` to deploy GitHub Pages.
-3. **`sogamoso/slabs-reference-apps` (mandatory dogfooding):**
+   - Commit, tag `vX.Y.Z`, push the tag before `main` (`git push origin vX.Y.Z && git push origin main`), and confirm CI, crates.io publishing, and GitHub Pages deployment succeed.
+2. **`sogamoso/slabs-reference-apps` (mandatory dogfooding):**
    - Upgrade `beacon`, `campfire`, `fizzy`, and `writebook` to the published crates.io release.
    - Adopt new framework capabilities and guardrails in the reference apps (for example, `clippy.toml`, `Realtime::ws_stream`, `html::Page`, `slabs/_layout.rs`).
    - Run `slabs doctor` and `slabs check --no-docs --strict-explain` inside each standalone app directory (`beacon`, `campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.
-4. **`sogamoso/slabs-website` (homepage parity):**
-   - Update the homepage code tabs, capability cards, and reference app slab/job counts in `index.html` to reflect the new release, commit, and push to deploy GitHub Pages.
+   - If slab or job counts changed in the reference apps, refresh `#examples` in `site/index.html`.
