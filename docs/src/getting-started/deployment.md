@@ -143,7 +143,7 @@ Single-volume SQLite with Litestream allows only one writer process to mount `/d
 
 Keep every schema change backward-compatible with the previous release binary so a rollback never crashes on missing columns:
 
-1. Expand first. Add new tables, nullable columns, or columns with defaults in release N.
+1. Expand first. Add new tables, nullable columns, or columns with defaults in release N. Do not combine `REFERENCES` with a non-NULL `DEFAULT` on `ALTER TABLE ... ADD COLUMN`: SQLite 3.46 aborts that on a non-empty table, and `slabs check` rejects it (`sqlite-add-column-fk`). See `slabs docs read sql-and-migrations`.
 2. Switch reads and writes to the new schema in release N or N+1.
 3. Contract later. Drop unused columns or tables only after the old image is no longer a rollback candidate.
 

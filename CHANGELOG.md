@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **`slabs check` rejects `ADD COLUMN` foreign keys with a non-NULL default (`slabs-cli`):** SQLite 3.46 aborts `ALTER TABLE ... ADD COLUMN ... REFERENCES ... DEFAULT` when the table already has rows and foreign keys are on. An empty test database accepts it, so the failure shows up as a deploy crash loop. The `sqlite-add-column-fk` error tells you to add the column with `NOT NULL DEFAULT` and no `REFERENCES`, or to add a nullable column and backfill it.
+
 ### Fixed
 
 - **Magic-link codes always contain a digit (`slabs-auth`):** `Auth::issue_magic_link` redraws an all-letter code, then splices in one digit if every redraw is still all letters. Mail clients that skip an all-letter token can extract the code. `Auth::generate_short_code` is unchanged.

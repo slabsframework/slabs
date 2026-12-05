@@ -38,6 +38,25 @@ slabs new migration add_card_labels
 
 `slabs db migrate` automatically refreshes `schema.sql` after applying local migrations (pass `--no-dump` or set `SLABS_ENV=production` to skip). You can also run `slabs db dump-schema` standalone with no database file: when `--database-url` is omitted, it migrates an ephemeral `sqlite::memory:` database from `migrations/` and writes deterministic domain-only DDL via `Db::dump_schema_sql()` (stripping SQLite FTS5 internal shadow tables and summarizing `slabs_*` system tables in a 2-line footer). `slabs check` verifies `schema.sql` against `migrations/` on every run and fails with `[SCHEMA]` if it has drifted. Call `Db::dump_full_schema_sql()` in Rust when you need the full DDL including `slabs_*` system tables.
 
+## Do not add a foreign key and a default in one `ALTER TABLE`
+
+SQLite 3.46, which Slabs embeds, rejects this statement when `PRAGMA foreign_keys = ON` (every Slabs connection) and the table already has rows:
+
+```sql
+ALTER TABLE monitors ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'org_beacon'
+    REFERENCES organizations(id);
+```
+
+The error is `Cannot add a REFERENCES column with non-NULL default value`. An empty table accepts the statement, so a fresh test database and `slabs db dump-schema` both pass, and the failure shows up on the next deploy as a crash loop. `slabs check` reports `sqlite-add-column-fk` for that shape even when the table is empty.
+
+Add the column with a non-NULL default and no `REFERENCES`. Existing rows take the default, and a previous binary that does not yet write the column can still insert:
+
+```sql
+ALTER TABLE monitors ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'org_beacon';
+```
+
+A nullable column that `REFERENCES` another table, including `DEFAULT NULL`, is also accepted. Backfill it in the same migration. Put the foreign key on `CREATE TABLE` when the table is new.
+
 ## Enable compile-time SQL checks with `slabs db prepare`
 
 If you want `rustc` to verify SQL column types and bind types at compile time, opt individual queries into `sqlx::query!` or `sqlx::query_as!`.

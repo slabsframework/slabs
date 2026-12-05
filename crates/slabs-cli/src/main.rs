@@ -5760,6 +5760,10 @@ fn rule_guidance(rule: &str) -> (&'static str, &'static str) {
             "give each discovered slab a unique `(HTTP method, path)` or merge content negotiation (`HtmlOrJson`) into one slab",
             "routing-and-slabs",
         ),
+        "sqlite-add-column-fk" => (
+            "add the column with `NOT NULL DEFAULT` and no `REFERENCES`, or add a nullable column and backfill it in the same migration",
+            "sql-and-migrations",
+        ),
         "broken-htmx-target" => (
             "point the HTMX attribute to an existing discovered slab route (prefer typed `routes::<feature>::<action>(...)`) or add `// slabs:allow-htmx-target: <reason>`",
             "html-and-frontend",
@@ -5927,9 +5931,196 @@ fn scan_security(
         if !slab_files.is_empty() {
             scan_route_contracts(&crate_dir, &slab_files, &mut report)?;
         }
+        scan_migration_sql(&crate_dir, &mut report)?;
     }
 
     Ok(report)
+}
+
+fn scan_migration_sql(
+    crate_dir: &Path,
+    report: &mut SecurityReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = crate_dir.join("migrations");
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("sql") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    for path in files {
+        let content = fs::read_to_string(&path)?;
+        report.files_scanned += 1;
+        for line in sqlite_add_column_fk_lines(&content) {
+            report.findings.push(SecurityFinding {
+                severity: Severity::Error,
+                rule: "sqlite-add-column-fk",
+                file: path.clone(),
+                line,
+                message: "ADD COLUMN combines REFERENCES with a non-NULL DEFAULT. SQLite 3.46 aborts that statement when the table already has rows and foreign_keys is ON (\"Cannot add a REFERENCES column with non-NULL default value\"). An empty test database hides it.".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+struct SqlWord<'a> {
+    offset: usize,
+    text: &'a str,
+}
+
+fn sqlite_add_column_fk_lines(sql: &str) -> Vec<usize> {
+    let masked = mask_sql_literals_and_comments(sql);
+    let mut hits = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in masked.bytes().enumerate() {
+        if byte == b';' {
+            if let Some(line) = forbidden_add_column_line(&masked, start, index) {
+                hits.push(line);
+            }
+            start = index + 1;
+        }
+    }
+    if let Some(line) = forbidden_add_column_line(&masked, start, masked.len()) {
+        hits.push(line);
+    }
+    hits
+}
+
+fn forbidden_add_column_line(masked: &str, start: usize, end: usize) -> Option<usize> {
+    let statement = &masked[start..end];
+    let words = sql_words(statement);
+    let mut index = 0;
+    while index + 1 < words.len() {
+        if words[index].text.eq_ignore_ascii_case("ALTER")
+            && words[index + 1].text.eq_ignore_ascii_case("TABLE")
+        {
+            let add_at = words[index + 2..]
+                .iter()
+                .position(|word| word.text.eq_ignore_ascii_case("ADD"))?;
+            let add_index = index + 2 + add_at;
+            let mut column_index = add_index + 1;
+            if words
+                .get(column_index)
+                .is_some_and(|word| word.text.eq_ignore_ascii_case("COLUMN"))
+            {
+                column_index += 1;
+            }
+            if references_with_non_null_default(&words[column_index..]) {
+                let reference_at = words[column_index..]
+                    .iter()
+                    .find(|word| word.text.eq_ignore_ascii_case("REFERENCES"))
+                    .map_or(words[index].offset, |word| word.offset);
+                return Some(line_number_at(&masked[..start + reference_at]));
+            }
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn references_with_non_null_default(words: &[SqlWord<'_>]) -> bool {
+    let has_references = words
+        .iter()
+        .any(|word| word.text.eq_ignore_ascii_case("REFERENCES"));
+    if !has_references {
+        return false;
+    }
+    words.iter().enumerate().any(|(idx, word)| {
+        word.text.eq_ignore_ascii_case("DEFAULT")
+            && words
+                .get(idx + 1)
+                .is_none_or(|next| !next.text.eq_ignore_ascii_case("NULL"))
+    })
+}
+
+fn sql_words(statement: &str) -> Vec<SqlWord<'_>> {
+    let bytes = statement.as_bytes();
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            words.push(SqlWord {
+                offset: start,
+                text: &statement[start..index],
+            });
+        } else {
+            index += 1;
+        }
+    }
+    words
+}
+
+fn line_number_at(prefix: &str) -> usize {
+    prefix.bytes().filter(|byte| *byte == b'\n').count() + 1
+}
+
+fn mask_sql_literals_and_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'-' && bytes.get(index + 1) == Some(&b'-') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                out.push(b' ');
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            out.push(b' ');
+            out.push(b' ');
+            index += 2;
+            while index < bytes.len() {
+                if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    out.push(b' ');
+                    out.push(b' ');
+                    index += 2;
+                    break;
+                }
+                out.push(if bytes[index] == b'\n' { b'\n' } else { b' ' });
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'\'' || bytes[index] == b'"' {
+            let quote = bytes[index];
+            out.push(b' ');
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        out.push(b' ');
+                        out.push(b' ');
+                        index += 2;
+                        continue;
+                    }
+                    out.push(b' ');
+                    index += 1;
+                    break;
+                }
+                out.push(if bytes[index] == b'\n' { b'\n' } else { b' ' });
+                index += 1;
+            }
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| sql.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10584,6 +10775,7 @@ slabs new migration <name>
 This creates `migrations/<YYYYMMDDHHMMSS>_<slug>.sql` using a UTC timestamp so parallel agents never collide on migration numbers.
 
 - Use explicit `NOT NULL`, `PRIMARY KEY`, `FOREIGN KEY (...) REFERENCES ... ON DELETE CASCADE`, and indexes for common `WHERE` and `ORDER BY` columns.
+- Never `ALTER TABLE ... ADD COLUMN` with both `REFERENCES` and a non-NULL `DEFAULT`. SQLite 3.46 rejects that on a non-empty table (`Cannot add a REFERENCES column with non-NULL default value`) even though an empty test database accepts it. `slabs check` reports `sqlite-add-column-fk`. Add `NOT NULL DEFAULT` without `REFERENCES`, or add a nullable column and backfill.
 - Avoid colliding with the 12 framework system tables (`slabs_sessions`, `slabs_magic_links`, `slabs_access_tokens`, `slabs_jobs`, `slabs_mail_outbox`, `slabs_blobs`, `slabs_cache`, `slabs_webhooks`, `slabs_webhook_deliveries`, `slabs_idempotency_keys`, `slabs_audit_log`, `slabs_incidents`).
 - For full-text search tables, use SQLite `CREATE VIRTUAL TABLE ... USING fts5(...)` and update the index inside the same `BEGIN IMMEDIATE` transaction.
 
@@ -11149,6 +11341,51 @@ mod tests {
             std::env::temp_dir().join(format!("slabs_cli_{prefix}_{}", slabs_core::id::new("tst")));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn flags_add_column_references_with_non_null_default() {
+        let bad = "ALTER TABLE monitors ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'org_beacon'\n    REFERENCES organizations(id);\n";
+        assert_eq!(sqlite_add_column_fk_lines(bad), vec![2]);
+
+        let fixed =
+            "ALTER TABLE monitors ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'org_beacon';\n";
+        assert_eq!(sqlite_add_column_fk_lines(fixed), Vec::<usize>::new());
+
+        let nullable = "ALTER TABLE monitors ADD COLUMN organization_id TEXT DEFAULT NULL REFERENCES organizations(id);\n";
+        assert_eq!(sqlite_add_column_fk_lines(nullable), Vec::<usize>::new());
+
+        let created = "CREATE TABLE monitors (\n    organization_id TEXT NOT NULL DEFAULT 'org_beacon' REFERENCES organizations(id)\n);\n";
+        assert_eq!(sqlite_add_column_fk_lines(created), Vec::<usize>::new());
+
+        let commented = "-- REFERENCES organizations(id) DEFAULT 'x'\nALTER TABLE monitors ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'org_beacon';\n";
+        assert_eq!(sqlite_add_column_fk_lines(commented), Vec::<usize>::new());
+
+        let quoted = "ALTER TABLE monitors ADD COLUMN note TEXT NOT NULL DEFAULT 'REFERENCES organizations DEFAULT';\n";
+        assert_eq!(sqlite_add_column_fk_lines(quoted), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn security_scan_reports_sqlite_add_column_fk() {
+        let tmp = temp_test_dir("add_col_fk");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::write(
+            tmp.join("migrations/20261205090818_organizations.sql"),
+            "ALTER TABLE monitors ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'org_beacon'\n    REFERENCES organizations(id);\n",
+        )
+        .unwrap();
+
+        let report = scan_security(&tmp, false).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.rule == "sqlite-add-column-fk")
+            .expect("sqlite-add-column-fk finding");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.line, 2);
+        assert!(finding.file.ends_with("20261205090818_organizations.sql"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
