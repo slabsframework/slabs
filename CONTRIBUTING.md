@@ -77,6 +77,7 @@ cargo deny check
 2. Add tests covering both normal behavior and failure, validation, or security edge cases.
 3. Confirm every check under **Required checks before opening a pull request** passes locally with zero warnings.
 4. Confirm any modified `skills/*/SKILL.md` matches its embedded `SKILL_*` constant in `crates/slabs-cli/src/main.rs`.
+5. Confirm framework behavior changes are reflected in `docs/src/`, synced into `crates/slabs/docs/` (`sh docs/scripts/sync-crate-docs.sh --check`), and reflected in `site/index.html` when homepage examples or capability cards are affected.
 
 ## Security vulnerabilities
 

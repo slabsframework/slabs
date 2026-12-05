@@ -29,6 +29,9 @@ jobs:
 
       - uses: taiki-e/install-action@nextest
 
+      - name: Verify bundled crate docs match docs/src
+        run: sh docs/scripts/sync-crate-docs.sh --check
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

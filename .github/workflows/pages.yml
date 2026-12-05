@@ -38,6 +38,9 @@ jobs:
         with:
           mdbook-version: "0.5.4"
 
+      - name: Verify crates/slabs/docs matches docs/src
+        run: sh docs/scripts/sync-crate-docs.sh --check
+
       - name: Build homepage, mdBook docs, and versioned snapshots
         run: |
           rm -rf _site

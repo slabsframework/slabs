@@ -10,7 +10,7 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
 ## Release checklist
 
 1. Update `[workspace.package].version` and every internal `slabs-*` version under `[workspace.dependencies]` in `Cargo.toml`.
-2. Update `docs/` (`docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`) and `site/index.html` for the new version, sync the Markdown guides from `docs/src/` into `crates/slabs/docs/`, and regenerate `crates/slabs/docs/INDEX.md`.
+2. Update `docs/` (`docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`) and `site/index.html` for the new version, run `sh docs/scripts/sync-crate-docs.sh` to sync `docs/src/` into `crates/slabs/docs/`, and regenerate `crates/slabs/docs/INDEX.md`.
 3. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
 4. Run the full verification and dry-run script:
 
