@@ -113,8 +113,8 @@ Every framework release must be verified and dogfooded across all four repositor
 2. **`sogamoso/slabs-docs` (documentation site):**
    - Update affected docs pages, `versions.json`, `scripts/build-llms.sh`, `theme/theme-switcher.js`, and `README.md`, rebuild locally to verify 0 errors, commit, tag `vX.Y.Z`, and push the tag before `main` to deploy GitHub Pages.
 3. **`sogamoso/slabs-reference-apps` (mandatory dogfooding):**
-   - Upgrade `campfire`, `fizzy`, and `writebook` to the published crates.io release.
+   - Upgrade `beacon`, `campfire`, `fizzy`, and `writebook` to the published crates.io release.
    - Adopt new framework capabilities and guardrails in the reference apps (for example, `clippy.toml`, `Realtime::ws_stream`, `html::Page`, `slabs/_layout.rs`).
-   - Run `slabs doctor` and `slabs check --no-docs --strict-explain` inside each standalone app directory (`campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.
+   - Run `slabs doctor` and `slabs check --no-docs --strict-explain` inside each standalone app directory (`beacon`, `campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.
 4. **`sogamoso/slabs-website` (homepage parity):**
    - Update the homepage code tabs, capability cards, and reference app slab/job counts in `index.html` to reflect the new release, commit, and push to deploy GitHub Pages.

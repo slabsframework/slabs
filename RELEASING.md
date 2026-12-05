@@ -33,8 +33,8 @@ Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workfl
 Once the new version is live on crates.io, update all three companion repositories:
 
 1. **`sogamoso/slabs-docs`:** Cut and push the matching `vX.Y.Z` tag (before pushing `main` so GitHub Pages builds from the new tag) and update `versions.json`.
-2. **`sogamoso/slabs-reference-apps`:** Upgrade `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
-3. **`sogamoso/slabs-website`:** Update the homepage code tabs in `index.html` to reflect the latest APIs and idioms, update the capability cards if new features landed, and refresh the slab/job counts for `campfire`, `fizzy`, and `writebook`.
+2. **`sogamoso/slabs-reference-apps`:** Upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
+3. **`sogamoso/slabs-website`:** Update the homepage code tabs in `index.html` to reflect the latest APIs and idioms, update the capability cards if new features landed, and refresh the slab/job counts for `beacon`, `campfire`, `fizzy`, and `writebook`.
 
 To publish locally instead of via GitHub Actions:
 
