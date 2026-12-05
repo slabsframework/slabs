@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.14.1`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.15.0`.
 
 ## CLI global options
 
@@ -20,7 +20,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 
 | Command | Flags | Action |
 | --- | --- | --- |
-| `slabs new app <name>` | `--dir <path>` | Create a standalone PWA-ready Slabs app (`#[cfg(test)]` `test_app()`, `.with_schedules(collect_schedules())` in `src/lib.rs`, `[profile.dev.package."*"] debug = false`, starter and PWA slabs, `.gitignore` ignoring compiled `assets/styles/app.css`, `cargo-chef` + Tailwind CSS `v4.1.4` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.agents/skills/` + `.claude/skills` symlink, `CLAUDE.md`, and least-privilege CI). |
+| `slabs new app <name>` | `--dir <path>`, `--css <tailwind\|plain>` (default `tailwind`) | Create a standalone PWA-ready Slabs app (`#[cfg(test)]` `test_app()`, `.with_schedules(collect_schedules())` in `src/lib.rs`, `[profile.dev.package."*"] debug = false`, starter and PWA slabs, `.gitignore` ignoring compiled `assets/styles/app.css`, `cargo-chef` + Tailwind CSS `v4.1.4` + Litestream `v0.3.13` `Dockerfile`, `docker-entrypoint.sh`, `.dockerignore`, `litestream.yml`, `seeds.sql`, bundled `.agents/skills/` + `.claude/skills` symlink, `CLAUDE.md`, and least-privilege CI). Pass `--css plain` to write authored CSS directly to `assets/styles/app.css` with `html::Page::bare` and a Tailwind-free `Dockerfile`. |
 | `slabs new slab <feature> <name>` | `--method <verb>` (default `post`), `--path <route>` (default `/api/<feature>/<name>`, or `/<feature>/<name>` with `--html`), `--html` | Validate identifiers and route syntax, then create `slabs/<feature>/<name>.rs` with a starter guard and co-located test without editing any existing file. Pass `--html` to scaffold a Maud + HTMX server-rendered slab instead of JSON. |
 | `slabs new bug-report` | `--feature <name>` (default `support`), `--name <stem>` (default `report_bug`) | Create `slabs/<feature>/<name>.rs` with a zero-JS HTML/HTMX multipart form (up to 3 image, video, or file attachments stored via `ctx.storage.put_scoped("bug_report", ...)`), server-side `user_id`, sanitized `Referer` path, `User-Agent`, `ctx.incidents` recording, and co-located tests. |
 | `slabs new job <name>` | None | Create `jobs/<name>.rs` without editing any existing file. Export optional `pub fn schedule() -> ScheduleDef` to auto-register a recurring schedule via `collect_schedules()`. |
@@ -46,6 +46,8 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs incidents show <id>` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Fetch one incident from `GET /_slabs/incidents/{id}`, including `source_file`, `repro_hint`, `recent_occurrences_json`, attachment IDs, and a ready-to-paste `repro_test` Rust skeleton. |
 | `slabs incidents resolve <id>` | `--sha <git_sha>`, `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`) | Mark an incident `resolved` via `POST /_slabs/incidents/{id}/resolve` with an optional deployed commit SHA. |
 | `slabs incidents perf` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Print per-route `p50`/`p95`/`p99` latency percentiles, job queue stats, and active incident count from `GET /_slabs/metrics`. |
+| `slabs verify init` | `--force` | Scaffold `tests/bombadil/app.ts` with universal Slabs LTL browser invariants and `.agents/skills/verify-ui/SKILL.md`. |
+| `slabs verify ui` | `--spec <path>`, `--time-limit <dur>` (default `25s`), `--url <origin>`, `--trace <path>`, `--package <name>` / `-p`, `--headed` | Boot an isolated ephemeral instance of the app (unless `--url` is passed), wait for `GET /health/ready`, run standalone `bombadil` (zero Node.js) against `tests/bombadil/*.ts`, print explored state count, and clean up the ephemeral sandbox on exit. |
 
 ## Local verification CLI contracts
 

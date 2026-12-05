@@ -46,6 +46,29 @@ let page = html::Page::new("Store", body)
 
 `html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, use `email_layout("Order confirmed", body)` to wrap Maud markup in a responsive 600px inline-styled email card with zero external CSS or JavaScript.
 
+### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
+
+If you want to write your own native CSS design system (without Tailwind CSS v4 or Basecoat) or strip unused vendor JavaScript, start with `html::Page::bare(title, body)` and opt into only the pieces you need:
+
+```rust
+let page = html::Page::bare("Campfire", body)
+    .with_htmx(true)
+    .with_sse(true)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .scripts(&ctx.assets.behavior_urls())
+    .render();
+```
+
+`html::Page::bare` emits zero vendor `<link>` or `<script>` tags and leaves `<body>` unclassed. Granular opt-in/opt-out builders are available on both `Page::new` and `Page::bare`: `.with_basecoat(bool)`, `.with_htmx(bool)`, `.with_sse(bool)`, `.with_idiomorph(bool)`, `.with_alpine(bool)`, `.with_service_worker(bool)`, and `.with_manifest(bool)`.
+
+To scaffold a new application without Tailwind CSS from day one, pass `--css plain`:
+
+```bash
+slabs new app my_app --css plain
+```
+
+This writes authored CSS directly to `assets/styles/app.css`, uses `html::Page::bare`, omits the Tailwind download from `Dockerfile`, and tells `slabs dev` to skip the Tailwind watcher automatically whenever `assets/input.css` is absent.
+
 ### Multiple explicit layouts with `slabs/_layout.rs`
 
 When several features share an application-wide shell (such as a navigation bar, flash banner slot, or footer), place those layout functions in `slabs/_layout.rs` instead of creating a `views/` directory. `slabs-build` declares every top-level `_`-prefixed file in `slabs/` as a module inside `discovered_slabs` without registering any route, so you can define multiple layouts as plain Rust functions in `slabs/_layout.rs` (or split them across files such as `slabs/_layout.rs` and `slabs/_auth_layout.rs`):

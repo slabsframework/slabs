@@ -4,6 +4,26 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-04
+
+### Added
+
+- **Zero-vendor HTML shell, granular vendor toggles, and plain CSS app mode (`slabs-html`, `slabs-cli`):**
+  - Added `html::Page::bare(title, body)` emitting zero vendored CSS/JS links and an unclassed `<body>` so apps can bring their own native CSS design system with zero bloat.
+  - Added granular vendor toggles on `html::Page` (`.with_basecoat(bool)`, `.with_htmx(bool)`, `.with_sse(bool)`, `.with_idiomorph(bool)`, `.with_alpine(bool)`, `.with_service_worker(bool)`, and `.with_manifest(bool)`).
+  - Added `slabs new app <name> --css plain` (writing authored CSS directly to `assets/styles/app.css`, using `Page::bare`, and omitting Tailwind from `Dockerfile`) and automatic plain-CSS detection in `slabs dev` whenever `assets/input.css` is absent.
+- **Autonomous browser UI property testing (`slabs-cli`, `skills/verify-ui`):**
+  - Added `slabs verify init [--force]` to scaffold a Bombadil LTL specification (`tests/bombadil/app.ts`) and `.agents/skills/verify-ui/SKILL.md`.
+  - Added `slabs verify ui [--spec] [--time-limit] [--url] [--trace] [--package] [--headed]` to boot an isolated ephemeral sandbox (unless `--url` is passed), wait for `/health/ready`, run standalone `bombadil` (zero Node.js), report explored browser states, preserve violation traces, and clean up automatically on exit.
+  - Bundled `verify-ui` into `slabs new app` alongside `add-slab`, `add-migration`, `review-slab`, `deploy-app`, and `fix-incident`.
+- **Exhaustive Stateright formal model for `slabs-jobs` (`crates/slabs-jobs/tests/formal_job_model.rs`, `.agents/skills/verify-jobs/SKILL.md`):**
+  - Added exhaustive BFS safety (86,167 unique states), weak-fairness liveness, and live SQLite conformance checks covering transactional outbox visibility, dual-lease exclusion, terminal monotonicity, attempt bounds, delayed `run_at`, stale lease reclamation, and attempt-fenced worker transitions.
+
+### Fixed
+
+- **Attempt-fenced worker job completion and dead-lettering (`slabs-jobs`, `slabs-http`):**
+  - Caught by the Stateright formal model: added `Jobs::mark_done_attempt(&self, job: &JobRecord) -> SlabResult<bool>` and `Jobs::mark_dead_attempt(&self, job: &JobRecord, error: &str) -> SlabResult<bool>` enforcing `WHERE id = ? AND status = 'running' AND attempts = ?` (matching `mark_failed`) so a stalled worker whose lease expired cannot overwrite a newer worker's active attempt. Updated `spawn_workers_with_telemetry`, `JobRegistry::dispatch`, and `JobRegistry::run_next` to use attempt-fenced transitions while keeping `mark_done` and `mark_dead` backwards-compatible.
+
 ## [0.14.1] - 2026-12-04
 
 ### Fixed

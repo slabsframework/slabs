@@ -132,6 +132,20 @@ slabs dev --ephemeral
 
 `slabs dev --ephemeral` creates a temporary SQLite database, applies migrations, seeds it from `seeds.sql`, binds an ephemeral loopback port (`127.0.0.1:0`), prints `SLABS_EPHEMERAL_URL=http://127.0.0.1:<port>` once ready, and deletes the temporary database and storage directory on exit. Agents can run parallel browser checks or `curl` smoke tests against their own `SLABS_EPHEMERAL_URL` without touching the shared development database.
 
+## Autonomous browser UI verification with `slabs verify ui`
+
+Complement Rust HTTP tests with autonomous browser property-based testing using [Bombadil](https://github.com/antithesishq/bombadil) (a standalone Rust binary requiring zero Node.js):
+
+```bash
+# Scaffold tests/bombadil/app.ts and .agents/skills/verify-ui/SKILL.md once
+slabs verify init
+
+# Boot an isolated ephemeral instance, wait for /health/ready, and explore with Bombadil
+slabs verify ui --time-limit 25s
+```
+
+`slabs verify ui` automatically discovers `tests/bombadil/app.ts` (or the first `*.ts` spec under `tests/bombadil/`), checks universal LTL invariants (zero uncaught browser errors, zero HTTP 4xx/5xx asset failures, zero server error pages, visible `<main>` content, zero horizontal overflow, and zero raw JSON leaks), cleans up the ephemeral sandbox on exit, and preserves the `.trace` file on violation for `bombadil browser inspect <trace>`. Pass `--url http://127.0.0.1:3000` to verify an already-running dev server.
+
 ## Run one-off jobs from the CLI (`slabs job run`)
 
 Run any discovered `jobs/*.rs` handler once with full `AppCtx` (database, storage, mail, config) without booting an HTTP server:
