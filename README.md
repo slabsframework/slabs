@@ -6,7 +6,7 @@
 
 # Documentation
 
-Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework, version `v0.14.0`, built with [mdBook](https://rust-lang.github.io/mdBook/) and deployed to GitHub Pages.
+Static documentation site for the [Slabs](https://github.com/sogamoso/slabs) Rust web framework, version `v0.14.1`, built with [mdBook](https://rust-lang.github.io/mdBook/) and deployed to GitHub Pages.
 
 - Documentation site lives at [sogamoso.github.io/slabs-docs](https://sogamoso.github.io/slabs-docs/).
 - Project homepage lives at [sogamoso.github.io/slabs-website](https://sogamoso.github.io/slabs-website/).
