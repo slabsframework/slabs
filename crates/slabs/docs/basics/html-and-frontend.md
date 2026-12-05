@@ -69,6 +69,16 @@ slabs new app my_app --css plain
 
 This writes authored CSS directly to `assets/styles/app.css`, uses `html::Page::bare`, omits the Tailwind download from `Dockerfile`, and tells `slabs dev` to skip the Tailwind watcher automatically whenever `assets/input.css` is absent.
 
+### Opt-in signed theme preference cookies
+
+By default `html::Page` follows `ctx.config.default_theme` (`SLABS_THEME=system`, zero UI toggle required). Apps that opt into a user-controlled Light / Dark / System switcher can persist the choice in a signed `slabs_theme` cookie using `read_theme_cookie` and `set_theme_cookie` from `slabs::prelude::*`:
+
+```rust
+let theme = read_theme_cookie(&ctx.auth, &jar, ctx.config.default_theme);
+// In your theme-preference POST slab:
+let jar = set_theme_cookie(&ctx.auth, jar, Theme::parse_theme(&input.theme))?;
+```
+
 ### Multiple explicit layouts with `slabs/_layout.rs`
 
 When several features share an application-wide shell (such as a navigation bar, flash banner slot, or footer), place those layout functions in `slabs/_layout.rs` instead of creating a `views/` directory. `slabs-build` declares every top-level `_`-prefixed file in `slabs/` as a module inside `discovered_slabs` without registering any route, so you can define multiple layouts as plain Rust functions in `slabs/_layout.rs` (or split them across files such as `slabs/_layout.rs` and `slabs/_auth_layout.rs`):

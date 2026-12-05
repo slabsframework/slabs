@@ -134,17 +134,20 @@ slabs dev --ephemeral
 
 ## Autonomous browser UI verification with `slabs verify ui`
 
-Complement Rust HTTP tests with autonomous browser property-based testing using [Bombadil](https://github.com/antithesishq/bombadil) (a standalone Rust binary requiring zero Node.js):
+Complement Rust HTTP tests with autonomous browser property-based testing using [Bombadil](https://github.com/antithesishq/bombadil) (a standalone Rust binary requiring zero Node.js). `slabs new app` scaffolds `tests/bombadil/app.ts` automatically; for existing apps, scaffold it with `slabs verify init`:
 
 ```bash
-# Scaffold tests/bombadil/app.ts and .agents/skills/verify-ui/SKILL.md once
+# Scaffold tests/bombadil/app.ts and .agents/skills/verify-ui/SKILL.md in an existing app
 slabs verify init
 
 # Boot an isolated ephemeral instance, wait for /health/ready, and explore with Bombadil
 slabs verify ui --time-limit 25s
+
+# Pass extra environment variables (for example read-only demo fixtures)
+slabs verify ui --env DEMO_MODE=true
 ```
 
-`slabs verify ui` automatically discovers `tests/bombadil/app.ts` (or the first `*.ts` spec under `tests/bombadil/`), checks universal LTL invariants (zero uncaught browser errors, zero HTTP 4xx/5xx asset failures, zero server error pages, visible `<main>` content, zero horizontal overflow, and zero raw JSON leaks), cleans up the ephemeral sandbox on exit, and preserves the `.trace` file on violation for `bombadil browser inspect <trace>`. Pass `--url http://127.0.0.1:3000` to verify an already-running dev server.
+`slabs verify ui` automatically rebuilds Tailwind CSS if `assets/input.css` is newer than `assets/styles/app.css`, discovers `tests/bombadil/app.ts` (or the first `*.ts` spec under `tests/bombadil/`), checks universal LTL invariants (zero uncaught browser errors, zero HTTP 4xx/5xx asset failures, zero server error pages, visible `<main>` content, zero horizontal overflow, consistent `data-theme`/`html.dark` state, and zero raw JSON leaks), cleans up the ephemeral sandbox on exit, and preserves the `.trace` file on violation for `bombadil browser inspect <trace>`. Pass `--url http://127.0.0.1:3000` to verify an already-running dev server.
 
 ## Run one-off jobs from the CLI (`slabs job run`)
 
@@ -165,7 +168,7 @@ Before deploying or opening a pull request, run `slabs doctor`:
 slabs doctor
 ```
 
-`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `dockerfile-hardening`, `SLABS_ENV`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, whether `clippy.toml` and strict `[lints.clippy]` guardrails are configured, and prints a summary of the `[security]` static scan.
+`slabs doctor` verifies your Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, `dockerfile-hardening`, `SLABS_ENV`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, unknown `SLABS_*` environment variables (failing in `staging`/`production` and warning in `development`/`test`), whether `AGENTS.md` mentions `slabs docs`, whether `clippy.toml` and strict `[lints.clippy]` guardrails are configured, whether bundled `.agents/skills/` files are up to date (`slabs skills sync`), whether `tests/bombadil/*.ts` and the `bombadil` binary are present, and prints a summary of the `[security]` static scan.
 
 ## Format both `src/` and auto-discovered `slabs/` and `jobs/`
 
@@ -240,7 +243,7 @@ Put your formatting, security scan, Clippy, Tailwind, and `cargo nextest` comman
 @AGENTS.md
 ```
 
-See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the five Slabs skills.
+See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the six Slabs skills and keep them refreshed with `slabs skills sync`.
 
 ## Run isolated tests with `cargo-nextest`
 
@@ -335,4 +338,30 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo nextest run
+      - name: Build Tailwind CSS v4
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/tailwindcss" \
+            https://github.com/tailwindlabs/tailwindcss/releases/download/v4.1.4/tailwindcss-linux-x64
+          chmod +x "$HOME/.local/bin/tailwindcss"
+          mkdir -p assets/styles
+          "$HOME/.local/bin/tailwindcss" -i assets/input.css -o assets/styles/app.css --minify
+      - name: UI property-based tests (Bombadil)
+        env:
+          BOMBADIL_TRACE: ${{ runner.temp }}/bombadil.trace
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/bombadil" \
+            https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux
+          chmod +x "$HOME/.local/bin/bombadil"
+          export PATH="$HOME/.local/bin:$PATH"
+          cargo install --locked slabs-cli || true
+          slabs verify ui --time-limit 20s --trace "$BOMBADIL_TRACE"
+      - name: Upload Bombadil failure trace
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bombadil-trace
+          path: ${{ runner.temp }}/bombadil.trace
+          if-no-files-found: ignore
 ```

@@ -4,6 +4,21 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-05
+
+### Added
+
+- **Bundled skills synchronization, Bombadil onboarding, and doctor enforcement (`slabs-cli`, `skills/`):**
+  - Added `slabs skills sync [--check]` to install or refresh all six framework-owned skills in `.agents/skills/` and keep `.claude/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`) or custom skills.
+  - Updated `slabs new app` to scaffold `tests/bombadil/app.ts` automatically (including `validThemeState` and a dedicated app-specific invariants section) and include Tailwind CSS v4 (in `tailwind` mode) plus Bombadil UI verification with failure trace artifact uploads in `.github/workflows/ci.yml`.
+  - Extended `slabs doctor` to verify `.agents/skills/` freshness (`slabs skills sync`), `tests/bombadil/*.ts` presence (`slabs verify init`), and `bombadil` binary availability.
+  - Added repeatable `--env KEY=VALUE` and `--no-seed` flags to `slabs verify ui` (plus `--no-seed` on `slabs dev --ephemeral`) and automatic Tailwind rebuild whenever `assets/input.css` is newer than `assets/styles/app.css`.
+  - Updated `add-slab`, `review-slab`, and `verify-ui` skills to direct agents to maintain `tests/bombadil/*.ts`, run `slabs verify ui` after UI/behavior changes, and verify `slabs skills sync --check`.
+- **Generic read-only HTTP mode (`slabs-http`, `slabs-framework`):**
+  - Added `ReadOnlyMode`, `read_only_middleware`, and `SlabsApp::with_read_only_mode(mode)` to allow safe HTTP methods (`GET`, `HEAD`, `OPTIONS`) plus explicitly allowlisted mutation routes while returning `403 Forbidden` (`{"error":"read_only",...}`) for all other writes — useful for public read-only demos and SQLite maintenance windows.
+- **Opt-in signed `Theme` cookie helpers (`slabs-html`, `slabs-framework`):**
+  - Added `THEME_COOKIE_NAME` (`"slabs_theme"`), `read_theme_cookie(&ctx.auth, &jar, default)`, and `set_theme_cookie(&ctx.auth, jar, theme)` re-exported in `slabs::prelude::*` for apps that opt into a Light/Dark/System preference switcher.
+
 ## [0.15.0] - 2026-12-04
 
 ### Added

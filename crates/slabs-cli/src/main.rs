@@ -42,9 +42,9 @@
 //! - `slabs list`: print all auto-discovered slabs and background jobs in the app directory.
 //! - `slabs css [--watch]`: compile `assets/input.css` into `assets/styles/app.css` via the
 //!   standalone `tailwindcss` binary.
-//! - `slabs dev [--package <name>] [--bind <addr>] [--ephemeral]`: compile Tailwind CSS, start
+//! - `slabs dev [--package <name>] [--bind <addr>] [--ephemeral] [--no-seed]`: compile Tailwind CSS, start
 //!   `tailwindcss --watch`, and run `cargo watch` (or `cargo run` when `cargo-watch` is absent),
-//!   or boot an isolated ephemeral seeded preview sandbox with `--ephemeral`.
+//!   or boot an isolated ephemeral seeded preview sandbox with `--ephemeral` (pass `--no-seed` to skip `seeds.sql`).
 //! - `slabs incidents list [--url <base_url>] [--token <token>] [--status active|open|reopened|resolved|all] [--limit 50] [--json]`:
 //!   query `GET /_slabs/incidents` and print active, open, reopened, resolved, or all incidents.
 //! - `slabs incidents show <id> [--url <base_url>] [--token <token>] [--json]`:
@@ -63,9 +63,11 @@
 //!   Markdown guide to stdout.
 //! - `slabs verify init [--force]`: scaffold a Bombadil LTL browser UI specification in
 //!   `tests/bombadil/app.ts` and the `verify-ui` agent skill.
-//! - `slabs verify ui [--spec <path>] [--time-limit <dur>] [--url <origin>] [--trace <path>] [--package <name>] [--headed]`:
+//! - `slabs verify ui [--spec <path>] [--time-limit <dur>] [--url <origin>] [--trace <path>] [--package <name>] [--env KEY=VALUE]... [--no-seed] [--headed]`:
 //!   boot an isolated ephemeral instance of the app (unless `--url` is passed) and run autonomous
 //!   browser UI property-based testing with the standalone `bombadil` binary (zero Node.js).
+//! - `slabs skills sync [--check]`: refresh framework-owned agent skills under `.agents/skills/`
+//!   (and `.claude/skills`) without touching app-owned specs or custom skills.
 //!
 //! # Why `slabs fmt` exists
 //!
@@ -186,6 +188,9 @@ enum Commands {
         /// Boot an isolated, migrated, seeded ephemeral preview sandbox and clean it up on exit
         #[arg(long)]
         ephemeral: bool,
+        /// Skip applying `seeds.sql` when booting an `--ephemeral` sandbox (for apps that seed fixtures in Rust boot hooks)
+        #[arg(long)]
+        no_seed: bool,
     },
     /// Inspect production incidents and per-route performance metrics
     Incidents {
@@ -206,6 +211,21 @@ enum Commands {
     Verify {
         #[command(subcommand)]
         action: VerifyAction,
+    },
+    /// Manage framework-owned agent skills under `.agents/skills/`
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillsAction {
+    /// Refresh framework-owned skills in `.agents/skills/` and `.claude/skills` without overwriting app-owned specs or custom skills
+    Sync {
+        /// Check whether bundled skills are present and up to date without modifying files
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -234,6 +254,12 @@ enum VerifyAction {
         /// Cargo package name (inferred from `<app_dir>/Cargo.toml` if omitted)
         #[arg(long, short)]
         package: Option<String>,
+        /// Extra environment variable(s) (`KEY=VALUE`) passed to the ephemeral app process (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Skip applying `seeds.sql` in the ephemeral sandbox (for apps that seed fixtures in Rust boot hooks)
+        #[arg(long)]
+        no_seed: bool,
         /// Show the browser window instead of running headless
         #[arg(long)]
         headed: bool,
@@ -764,9 +790,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             package,
             bind,
             ephemeral,
+            no_seed,
         } => {
             if ephemeral {
-                run_dev_ephemeral(&cli.app_dir, package, bind).await?;
+                run_dev_ephemeral(&cli.app_dir, package, bind, !no_seed).await?;
             } else {
                 run_dev(&cli.app_dir, package, bind).await?;
             }
@@ -860,18 +887,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 url,
                 trace,
                 package,
+                env,
+                no_seed,
                 headed,
             } => {
                 run_verify_ui(
                     &cli.app_dir,
-                    spec.as_deref(),
-                    &time_limit,
-                    url.as_deref(),
-                    trace.as_deref(),
-                    package,
-                    headed,
+                    &VerifyUiOptions {
+                        spec: spec.as_deref(),
+                        time_limit: &time_limit,
+                        url: url.as_deref(),
+                        trace: trace.as_deref(),
+                        package,
+                        extra_env: &env,
+                        seed: !no_seed,
+                        headed,
+                    },
                 )
                 .await?;
+            }
+        },
+        Commands::Skills { action } => match action {
+            SkillsAction::Sync { check } => {
+                run_skills_sync(&cli.app_dir, check)?;
             }
         },
     }
@@ -1929,6 +1967,7 @@ fn scaffold_app_with_css(
     fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
     fs::create_dir_all(dir.join(".agents/skills/verify-ui"))?;
     fs::create_dir_all(dir.join(".claude"))?;
+    fs::create_dir_all(dir.join("tests/bombadil"))?;
 
     let dep_ver = env!("CARGO_PKG_VERSION");
     let cargo_toml = format!(
@@ -2540,7 +2579,23 @@ body {
 }
 ";
 
-    let ci_yml = r"name: CI
+    let tailwind_ci_step = match css_mode {
+        CssMode::Tailwind => {
+            r#"      - name: Build Tailwind CSS v4
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/tailwindcss" \
+            https://github.com/tailwindlabs/tailwindcss/releases/download/v4.1.4/tailwindcss-linux-x64
+          chmod +x "$HOME/.local/bin/tailwindcss"
+          mkdir -p assets/styles
+          "$HOME/.local/bin/tailwindcss" -i assets/input.css -o assets/styles/app.css --minify
+"#
+        }
+        CssMode::Plain => "",
+    };
+
+    let ci_yml = format!(
+        r#"name: CI
 
 permissions:
   contents: read
@@ -2567,7 +2622,26 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo nextest run
-";
+{tailwind_ci_step}      - name: UI property-based tests (Bombadil)
+        env:
+          BOMBADIL_TRACE: ${{{{ runner.temp }}}}/bombadil.trace
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/bombadil" \
+            https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux
+          chmod +x "$HOME/.local/bin/bombadil"
+          export PATH="$HOME/.local/bin:$PATH"
+          cargo install --locked slabs-cli || true
+          slabs verify ui --time-limit 20s --trace "$BOMBADIL_TRACE"
+      - name: Upload Bombadil failure trace
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bombadil-trace
+          path: ${{{{ runner.temp }}}}/bombadil.trace
+          if-no-files-found: ignore
+"#
+    );
 
     let agents_md = format!(
         r"# AGENTS.md: {name} (Slabs App)
@@ -2576,8 +2650,8 @@ jobs:
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
 - Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
-- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code.
-- Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs` before finishing changes.
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
+- Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, and `slabs verify ui` (after UI changes) before finishing changes.
 "
     );
 
@@ -2614,42 +2688,192 @@ jobs:
     fs::write(dir.join(".github/workflows/ci.yml"), ci_yml)?;
     fs::write(dir.join("AGENTS.md"), agents_md)?;
     fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
+    fs::write(dir.join("tests/bombadil/app.ts"), STARTER_BOMBADIL_SPEC)?;
     write_bundled_skills(dir)?;
 
     Ok(())
 }
 
-fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let skills = [
-        ("add-slab", SKILL_ADD_SLAB),
-        ("add-migration", SKILL_ADD_MIGRATION),
-        ("review-slab", SKILL_REVIEW_SLAB),
-        ("deploy-app", SKILL_DEPLOY_APP),
-        ("fix-incident", SKILL_FIX_INCIDENT),
-        ("verify-ui", SKILL_VERIFY_UI),
-    ];
+const BUNDLED_SKILLS: &[(&str, &str)] = &[
+    ("add-slab", SKILL_ADD_SLAB),
+    ("add-migration", SKILL_ADD_MIGRATION),
+    ("review-slab", SKILL_REVIEW_SLAB),
+    ("deploy-app", SKILL_DEPLOY_APP),
+    ("fix-incident", SKILL_FIX_INCIDENT),
+    ("verify-ui", SKILL_VERIFY_UI),
+];
 
-    for (skill_name, contents) in skills {
-        fs::write(
-            dir.join(".agents/skills").join(skill_name).join("SKILL.md"),
-            contents,
-        )?;
+fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    for (skill_name, contents) in BUNDLED_SKILLS {
+        let skill_dir = dir.join(".agents/skills").join(skill_name);
+        fs::create_dir_all(&skill_dir)?;
+        fs::write(skill_dir.join("SKILL.md"), contents)?;
     }
+
+    ensure_claude_skills_link(dir)?;
+    Ok(())
+}
+
+fn ensure_claude_skills_link(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let claude_dir = dir.join(".claude");
+    fs::create_dir_all(&claude_dir)?;
+    let claude_skills = claude_dir.join("skills");
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("../.agents/skills", dir.join(".claude/skills"))?;
+        if let Ok(meta) = fs::symlink_metadata(&claude_skills) {
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&claude_skills)?;
+                if target == Path::new("../.agents/skills") {
+                    return Ok(());
+                }
+                fs::remove_file(&claude_skills)?;
+            } else if meta.is_dir() {
+                // Keep existing concrete directory synced if the user replaced the symlink.
+                for (skill_name, contents) in BUNDLED_SKILLS {
+                    let claude_skill_dir = claude_skills.join(skill_name);
+                    fs::create_dir_all(&claude_skill_dir)?;
+                    fs::write(claude_skill_dir.join("SKILL.md"), contents)?;
+                }
+                return Ok(());
+            } else {
+                fs::remove_file(&claude_skills)?;
+            }
+        }
+        std::os::unix::fs::symlink("../.agents/skills", &claude_skills)?;
     }
 
     #[cfg(not(unix))]
     {
-        for (skill_name, contents) in skills {
-            let claude_skill_dir = dir.join(".claude/skills").join(skill_name);
+        for (skill_name, contents) in BUNDLED_SKILLS {
+            let claude_skill_dir = claude_skills.join(skill_name);
             fs::create_dir_all(&claude_skill_dir)?;
             fs::write(claude_skill_dir.join("SKILL.md"), contents)?;
         }
     }
 
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SkillsAudit {
+    missing: Vec<&'static str>,
+    stale: Vec<&'static str>,
+    claude_link_missing: bool,
+}
+
+impl SkillsAudit {
+    fn is_clean(&self) -> bool {
+        self.missing.is_empty() && self.stale.is_empty() && !self.claude_link_missing
+    }
+}
+
+fn audit_bundled_skills(app_dir: &Path) -> SkillsAudit {
+    let mut audit = SkillsAudit::default();
+    for (skill_name, expected) in BUNDLED_SKILLS {
+        let path = app_dir
+            .join(".agents/skills")
+            .join(skill_name)
+            .join("SKILL.md");
+        match fs::read_to_string(&path) {
+            Ok(actual) if actual == *expected => {}
+            Ok(_) => audit.stale.push(skill_name),
+            Err(_) => audit.missing.push(skill_name),
+        }
+    }
+
+    let claude_skills = app_dir.join(".claude/skills");
+    #[cfg(unix)]
+    {
+        let linked = fs::symlink_metadata(&claude_skills).is_ok_and(|m| {
+            if m.file_type().is_symlink() {
+                fs::read_link(&claude_skills).ok().as_deref()
+                    == Some(Path::new("../.agents/skills"))
+            } else {
+                m.is_dir()
+                    && BUNDLED_SKILLS.iter().all(|(name, expected)| {
+                        fs::read_to_string(claude_skills.join(name).join("SKILL.md"))
+                            .is_ok_and(|c| c == *expected)
+                    })
+            }
+        });
+        if !linked {
+            audit.claude_link_missing = true;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let synced = BUNDLED_SKILLS.iter().all(|(name, expected)| {
+            fs::read_to_string(claude_skills.join(name).join("SKILL.md"))
+                .is_ok_and(|c| c == *expected)
+        });
+        if !synced {
+            audit.claude_link_missing = true;
+        }
+    }
+
+    audit
+}
+
+fn run_skills_sync(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if check {
+        let audit = audit_bundled_skills(app_dir);
+        if audit.is_clean() {
+            println!(
+                "All {} bundled Slabs skills in {} are present and up to date.",
+                BUNDLED_SKILLS.len(),
+                app_dir.join(".agents/skills").display()
+            );
+            return Ok(());
+        }
+        let mut details = Vec::new();
+        if !audit.missing.is_empty() {
+            details.push(format!("missing: {}", audit.missing.join(", ")));
+        }
+        if !audit.stale.is_empty() {
+            details.push(format!("out of date: {}", audit.stale.join(", ")));
+        }
+        if audit.claude_link_missing {
+            details.push(".claude/skills link/copy out of sync".to_string());
+        }
+        return Err(format!(
+            "bundled Slabs skills need syncing ({}); run `slabs skills sync`",
+            details.join("; ")
+        )
+        .into());
+    }
+
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+
+    for (skill_name, expected) in BUNDLED_SKILLS {
+        let skill_dir = app_dir.join(".agents/skills").join(skill_name);
+        let path = skill_dir.join("SKILL.md");
+        match fs::read_to_string(&path) {
+            Ok(actual) if actual == *expected => {
+                unchanged += 1;
+            }
+            Ok(_) => {
+                fs::create_dir_all(&skill_dir)?;
+                fs::write(&path, expected)?;
+                updated += 1;
+                println!("Updated skill: {}", path.display());
+            }
+            Err(_) => {
+                fs::create_dir_all(&skill_dir)?;
+                fs::write(&path, expected)?;
+                created += 1;
+                println!("Created skill: {}", path.display());
+            }
+        }
+    }
+
+    ensure_claude_skills_link(app_dir)?;
+    println!(
+        "Synced {} bundled Slabs skills ({created} created, {updated} updated, {unchanged} unchanged). App-owned specs and custom skills were left untouched.",
+        BUNDLED_SKILLS.len()
+    );
     Ok(())
 }
 
@@ -5236,6 +5460,66 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "missing clippy.toml or strict [lints.clippy] guardrails (unwrap_used / disallowed_methods); Run: slabs docs read development",
             );
         }
+
+        // 5e. Bundled agent skills freshness
+        let skills_audit = audit_bundled_skills(app_dir);
+        if skills_audit.is_clean() {
+            record(
+                "PASS",
+                "agent skills",
+                &format!(
+                    "all {} bundled skills in .agents/skills/ are present and up to date",
+                    BUNDLED_SKILLS.len()
+                ),
+            );
+        } else {
+            let mut notes = Vec::new();
+            if !skills_audit.missing.is_empty() {
+                notes.push(format!("missing: {}", skills_audit.missing.join(", ")));
+            }
+            if !skills_audit.stale.is_empty() {
+                notes.push(format!("out of date: {}", skills_audit.stale.join(", ")));
+            }
+            if skills_audit.claude_link_missing {
+                notes.push(".claude/skills out of sync".to_string());
+            }
+            record(
+                "WARN",
+                "agent skills",
+                &format!("{}; run `slabs skills sync`", notes.join("; ")),
+            );
+        }
+
+        // 5f. Bombadil UI property-based spec presence
+        let bombadil_specs = list_bombadil_specs(app_dir);
+        if bombadil_specs.is_empty() {
+            record(
+                "WARN",
+                "bombadil UI spec",
+                "missing tests/bombadil/*.ts; run `slabs verify init` to scaffold browser UI property checks",
+            );
+        } else {
+            record(
+                "PASS",
+                "bombadil UI spec",
+                &format!("found {}", bombadil_specs.join(", ")),
+            );
+        }
+    }
+
+    // 5g. Standalone Bombadil binary availability (optional; used by `slabs verify ui`)
+    match find_bombadil_binary() {
+        Ok(bin) => {
+            let ver = command_first_line(&bin.to_string_lossy(), &["--version"])
+                .await
+                .unwrap_or_else(|| bin.display().to_string());
+            record("PASS", "bombadil", &ver);
+        }
+        Err(_) => record(
+            "WARN",
+            "bombadil",
+            "not installed (optional; needed for `slabs verify ui`; install standalone binary from github.com/antithesishq/bombadil)",
+        ),
     }
 
     // 6. Static security scan summary
@@ -7569,6 +7853,7 @@ fn pick_ephemeral_bind_addr(bind: Option<String>) -> Result<String, Box<dyn std:
 async fn prepare_ephemeral_sandbox(
     app_dir: &Path,
     sandbox_dir: &Path,
+    seed: bool,
 ) -> Result<EphemeralSandbox, Box<dyn std::error::Error>> {
     fs::create_dir_all(sandbox_dir)?;
     set_dir_private_if_unix(sandbox_dir)?;
@@ -7588,7 +7873,7 @@ async fn prepare_ephemeral_sandbox(
     }
 
     let seeds_path = app_dir.join("seeds.sql");
-    let seeded = if seeds_path.is_file() {
+    let seeded = if seed && seeds_path.is_file() {
         db.execute_sql_file(&seeds_path).await?;
         true
     } else {
@@ -7609,6 +7894,7 @@ async fn run_dev_ephemeral(
     app_dir: &Path,
     package: Option<String>,
     bind: Option<String>,
+    seed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let pkg = match package {
         Some(p) => {
@@ -7620,7 +7906,7 @@ async fn run_dev_ephemeral(
 
     let sandbox_dir = new_ephemeral_sandbox_dir();
     let _cleanup_guard = SandboxDirGuard(sandbox_dir.clone());
-    let sandbox = prepare_ephemeral_sandbox(app_dir, &sandbox_dir).await?;
+    let sandbox = prepare_ephemeral_sandbox(app_dir, &sandbox_dir, seed).await?;
 
     let bind_addr = pick_ephemeral_bind_addr(bind)?;
     let secret_key = ephemeral_secret_key();
@@ -7817,42 +8103,107 @@ async fn wait_for_health_ready(
     }
 }
 
+fn list_bombadil_specs(app_dir: &Path) -> Vec<String> {
+    let bombadil_dir = app_dir.join("tests/bombadil");
+    if !bombadil_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = fs::read_dir(&bombadil_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ts"))
+        .filter_map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| format!("tests/bombadil/{n}"))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn parse_env_pairs(raw: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut pairs = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((key, val)) = entry.split_once('=') else {
+            return Err(
+                format!("invalid `--env` value `{entry}`: expected `KEY=VALUE` format").into(),
+            );
+        };
+        let key = key.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return Err(format!(
+                "invalid `--env` key in `{entry}`: key must be non-empty without whitespace"
+            )
+            .into());
+        }
+        pairs.push((key.to_string(), val.to_string()));
+    }
+    Ok(pairs)
+}
+
+fn tailwind_output_needs_build(app_dir: &Path) -> bool {
+    let input = app_dir.join("assets/input.css");
+    if !input.is_file() {
+        return false;
+    }
+    let output = app_dir.join("assets/styles/app.css");
+    let Ok(out_meta) = fs::metadata(&output) else {
+        return true;
+    };
+    let Ok(in_meta) = fs::metadata(&input) else {
+        return false;
+    };
+    match (in_meta.modified(), out_meta.modified()) {
+        (Ok(in_mtime), Ok(out_mtime)) => in_mtime > out_mtime,
+        _ => false,
+    }
+}
+
+struct VerifyUiOptions<'a> {
+    spec: Option<&'a Path>,
+    time_limit: &'a str,
+    url: Option<&'a str>,
+    trace: Option<&'a Path>,
+    package: Option<String>,
+    extra_env: &'a [String],
+    seed: bool,
+    headed: bool,
+}
+
 async fn run_verify_ui(
     app_dir: &Path,
-    spec_override: Option<&Path>,
-    time_limit: &str,
-    url_override: Option<&str>,
-    trace_override: Option<&Path>,
-    package: Option<String>,
-    headed: bool,
+    opts: &VerifyUiOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let extra_env_pairs = parse_env_pairs(opts.extra_env)?;
     let bombadil_bin = find_bombadil_binary()?;
-    let spec_path = resolve_bombadil_spec(app_dir, spec_override)?;
+    let spec_path = resolve_bombadil_spec(app_dir, opts.spec)?;
 
     let mut sandbox_guard: Option<SandboxDirGuard> = None;
     let mut app_child: Option<tokio::process::Child> = None;
 
-    let origin = if let Some(raw_url) = url_override {
+    let origin = if let Some(raw_url) = opts.url {
         normalize_base_url(raw_url)?
     } else {
-        let pkg = match package {
+        let pkg = match opts.package.as_deref() {
             Some(p) => {
-                validate_app_name(&p)?;
-                p
+                validate_app_name(p)?;
+                p.to_string()
             }
             None => infer_package_name(app_dir)?,
         };
         let sandbox_dir = new_ephemeral_sandbox_dir();
-        let sandbox = prepare_ephemeral_sandbox(app_dir, &sandbox_dir).await?;
+        let sandbox = prepare_ephemeral_sandbox(app_dir, &sandbox_dir, opts.seed).await?;
         sandbox_guard = Some(SandboxDirGuard(sandbox_dir));
 
         let bind_addr = pick_ephemeral_bind_addr(None)?;
         let secret_key = ephemeral_secret_key();
         let db_url = format!("sqlite://{}?mode=rwc", sandbox.db_path.display());
 
-        if app_dir.join("assets/input.css").is_file()
-            && !app_dir.join("assets/styles/app.css").is_file()
-        {
+        if tailwind_output_needs_build(app_dir) {
             let _ = run_tailwind(app_dir, false).await;
         }
 
@@ -7875,6 +8226,9 @@ async fn run_verify_ui(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true);
+        for (key, val) in &extra_env_pairs {
+            app_cmd.env(key, val);
+        }
 
         let mut child = app_cmd.spawn()?;
         if let Err(err) = wait_for_health_ready(&origin, &mut child, Duration::from_secs(90)).await
@@ -7887,7 +8241,7 @@ async fn run_verify_ui(
         origin
     };
 
-    let (trace_path, user_requested_trace) = match trace_override {
+    let (trace_path, user_requested_trace) = match opts.trace {
         Some(path) => (path.to_path_buf(), true),
         None => (
             std::env::temp_dir().join(format!(
@@ -7899,19 +8253,20 @@ async fn run_verify_ui(
     };
 
     println!(
-        "[slabs verify ui] running {} against {origin} (time-limit={time_limit}, spec={})",
+        "[slabs verify ui] running {} against {origin} (time-limit={}, spec={})",
         bombadil_bin.display(),
+        opts.time_limit,
         spec_path.display()
     );
 
     let mut cmd = Command::new(&bombadil_bin);
     cmd.arg("browser").arg("test");
-    if !headed {
+    if !opts.headed {
         cmd.arg("--headless");
     }
     cmd.arg("--exit-on-violation")
         .arg("--time-limit")
-        .arg(time_limit)
+        .arg(opts.time_limit)
         .arg("--output-path")
         .arg(&trace_path)
         .arg("--output-path-overwrite")
@@ -10035,6 +10390,10 @@ slabs check --changed --explain
 
 # Full verification before opening a pull request
 slabs check --no-docs --explain
+
+# When adding or modifying HTML pages, public routes, HTMX/SSE flows, or `assets/behaviors/*.js`,
+# update `tests/bombadil/*.ts` with any new UI or security invariants and run:
+slabs verify ui
 ```
 "#;
 
@@ -10149,6 +10508,8 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Run `slabs manifest --diff origin/main --fail-on-auth-downgrade` (or `--diff HEAD --fail-on-auth-downgrade`) to review added, removed, and changed routes, tables, and jobs and fail automatically on any `[SECURITY]` auth guard downgrade or newly enabled `skip_csrf`.
 - Run `slabs fmt --check` (instead of `cargo fmt --check` alone, which skips `slabs/` and `jobs/`).
 - Run `slabs doctor` and `slabs check --no-docs --strict-explain` (add `--verbose` to expand all collapsed `[security]` warnings; runs `[security]` including `possible-idor`, `[sql]` schema + `?`/`.bind(...)` count + `[SCHEMA]` drift, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
+- When HTML pages, public routes, HTMX/SSE interactions, or `assets/behaviors/*.js` files changed, verify `tests/bombadil/*.ts` covers the new UI/security invariants and run `slabs verify ui`.
+- Confirm bundled framework skills are current with `slabs skills sync --check` (run `slabs skills sync` after upgrading `slabs-cli`).
 "#;
 
 const SKILL_DEPLOY_APP: &str = r#"---
@@ -10409,6 +10770,8 @@ const pageSnapshot = extract((state) => {
   return {
     pathname: win.location.pathname || "/",
     title: doc.title || "",
+    dataTheme: html ? html.getAttribute("data-theme") : null,
+    hasDarkClass: html ? html.classList.contains("dark") : false,
     visibleText,
     scrollWidth: html ? html.scrollWidth : 0,
     innerWidth: win.innerWidth || 0,
@@ -10447,6 +10810,18 @@ export const noRawJsonLeakedIntoDom = always(() => {
   const text = pageSnapshot.current.visibleText;
   return !/\{"[a-z_]+":/.test(text);
 });
+
+export const validThemeState = always(() => {
+  const s = pageSnapshot.current;
+  if (s.dataTheme === "dark") return s.hasDarkClass;
+  if (s.dataTheme === "light") return !s.hasDarkClass;
+  return true;
+});
+
+// --- App-specific invariants & targeted action generators ---
+// Add domain-specific LTL properties below (for example: unauthenticated pages
+// never render admin links or secrets, key dialogs open cleanly, and interactive
+// controls keep their expected state across HTMX swaps and history navigation).
 "#;
 
 const SKILL_VERIFY_UI: &str = r"---
@@ -10458,9 +10833,9 @@ description: Autonomous browser UI property-based testing with Bombadil against 
 
 Run autonomous browser exploration with [Bombadil](https://github.com/antithesishq/bombadil) against an isolated ephemeral instance of your Slabs app. No Node.js runtime is required; Bombadil ships as a standalone Rust binary.
 
-## 1. Scaffold a specification (once per app)
+## 1. Scaffold or customize your specification
 
-If your app does not yet have a spec under `tests/bombadil/`, scaffold one:
+`slabs new app` scaffolds `tests/bombadil/app.ts` automatically. For existing apps that do not yet have a spec under `tests/bombadil/`, scaffold one with:
 
 ```bash
 slabs verify init
@@ -10472,9 +10847,10 @@ This creates `tests/bombadil/app.ts` with universal Slabs UI invariants:
 - Zero server panic or 500 error pages.
 - Visible `<main>` content and non-empty document title on every page.
 - Zero horizontal layout overflow.
+- Consistent `data-theme` / `html.dark` theme state.
 - Zero raw JSON payloads leaked into visible DOM text.
 
-Edit `tests/bombadil/app.ts` to add app-specific invariants (for example: unauthenticated routes must never render admin controls, theme toggles must stay consistent with `html.dark` / `data-theme`, and live SSE containers must format events rather than dumping JSON).
+Edit `tests/bombadil/app.ts` to add app-specific invariants (for example: unauthenticated routes must never render admin controls, live SSE containers must format events rather than dumping JSON, and dialogs/popovers must stay navigable).
 
 ## 2. Run autonomous UI verification
 
@@ -10484,10 +10860,11 @@ slabs verify ui
 
 `slabs verify ui` automatically:
 
-1. Boots an isolated ephemeral instance of your app (temporary SQLite database, migrations, optional `seeds.sql`, and free loopback port).
-2. Waits for `GET /health/ready` to return HTTP 200.
-3. Runs headless Bombadil against `tests/bombadil/*.ts` for `--time-limit` (default `25s`).
-4. Cleans up the ephemeral process and temporary directory on exit.
+1. Compiles Tailwind CSS if `assets/input.css` is newer than `assets/styles/app.css` (or missing).
+2. Boots an isolated ephemeral instance of your app (temporary SQLite database, migrations, optional `seeds.sql`, and free loopback port).
+3. Waits for `GET /health/ready` to return HTTP 200.
+4. Runs headless Bombadil against `tests/bombadil/*.ts` for `--time-limit` (default `25s`).
+5. Cleans up the ephemeral process and temporary directory on exit.
 
 Useful flags:
 
@@ -10497,6 +10874,9 @@ slabs verify ui --time-limit 45s
 
 # Target a specific specification file
 slabs verify ui --spec tests/bombadil/beacon.ts
+
+# Pass extra environment variables to the ephemeral app (repeatable)
+slabs verify ui --env DEMO_MODE=true
 
 # Test an already-running local dev server instead of booting an ephemeral sandbox
 slabs verify ui --url http://127.0.0.1:3000
@@ -11273,25 +11653,98 @@ ENV SLABS_ENV=development
             // Packaged outside the workspace (for example `cargo publish --verify`).
             return;
         }
-        let bundled = [
-            ("add-slab", SKILL_ADD_SLAB),
-            ("add-migration", SKILL_ADD_MIGRATION),
-            ("review-slab", SKILL_REVIEW_SLAB),
-            ("deploy-app", SKILL_DEPLOY_APP),
-            ("fix-incident", SKILL_FIX_INCIDENT),
-            ("verify-ui", SKILL_VERIFY_UI),
-        ];
+        let bundled = BUNDLED_SKILLS;
         for (name, constant) in bundled {
             let path = skills_dir.join(name).join("SKILL.md");
             let on_disk = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             assert_eq!(
-                constant,
+                *constant,
                 on_disk,
                 "bundled SKILL constant for `{name}` drifted from {}",
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn scaffold_app_creates_bombadil_spec_and_ci_steps() {
+        let tmp = temp_test_dir("scaffold_bombadil");
+        let app_dir = tmp.join("demo_app");
+        scaffold_app("demo_app", &app_dir).unwrap();
+
+        let spec = fs::read_to_string(app_dir.join("tests/bombadil/app.ts")).unwrap();
+        assert!(spec.contains("export const noServerErrorPages"));
+        assert!(spec.contains("export const validThemeState"));
+        assert!(spec.contains("App-specific invariants"));
+
+        let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
+        assert!(ci.contains("Build Tailwind CSS v4"));
+        assert!(ci.contains("slabs verify ui"));
+        assert!(ci.contains("actions/upload-artifact@v4"));
+
+        let plain_dir = tmp.join("plain_app");
+        scaffold_app_with_css("plain_app", &plain_dir, CssMode::Plain).unwrap();
+        let plain_ci = fs::read_to_string(plain_dir.join(".github/workflows/ci.yml")).unwrap();
+        assert!(!plain_ci.contains("Build Tailwind CSS v4"));
+        assert!(plain_ci.contains("slabs verify ui"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skills_sync_refreshes_bundled_skills_without_touching_custom_skills() {
+        let tmp = temp_test_dir("skills_sync");
+        let app_dir = tmp.join("sync_app");
+        scaffold_app("sync_app", &app_dir).unwrap();
+
+        // Clean right after scaffold.
+        run_skills_sync(&app_dir, true).unwrap();
+
+        // Add a custom app-owned skill and a custom Bombadil spec.
+        let custom_skill = app_dir.join(".agents/skills/my-custom/SKILL.md");
+        fs::create_dir_all(custom_skill.parent().unwrap()).unwrap();
+        fs::write(&custom_skill, "# Custom app skill\n").unwrap();
+
+        // Drift one bundled skill and remove another.
+        fs::write(
+            app_dir.join(".agents/skills/add-slab/SKILL.md"),
+            "# stale copy\n",
+        )
+        .unwrap();
+        fs::remove_dir_all(app_dir.join(".agents/skills/verify-ui")).unwrap();
+
+        let err = run_skills_sync(&app_dir, true).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("missing: verify-ui"), "got: {msg}");
+        assert!(msg.contains("out of date: add-slab"), "got: {msg}");
+
+        // Sync fixes bundled skills and preserves custom skills and specs.
+        run_skills_sync(&app_dir, false).unwrap();
+        run_skills_sync(&app_dir, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&custom_skill).unwrap(),
+            "# Custom app skill\n"
+        );
+        assert!(app_dir.join("tests/bombadil/app.ts").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_verify_ui_env_pairs() {
+        let parsed =
+            parse_env_pairs(&["DEMO_MODE=true".to_string(), "FOO=bar=baz".to_string()]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("DEMO_MODE".to_string(), "true".to_string()),
+                ("FOO".to_string(), "bar=baz".to_string()),
+            ]
+        );
+        assert!(parse_env_pairs(&["MISSING_EQUALS".to_string()]).is_err());
+        assert!(parse_env_pairs(&["=value".to_string()]).is_err());
+        assert!(parse_env_pairs(&["BAD KEY=value".to_string()]).is_err());
     }
 
     #[test]
@@ -12116,7 +12569,7 @@ mod tests {}
         let sandbox_dir = temp_test_dir("ephemeral_sandbox");
         {
             let _guard = SandboxDirGuard(sandbox_dir.clone());
-            let sandbox = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir)
+            let sandbox = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir, true)
                 .await
                 .unwrap();
             assert!(sandbox.seeded);
@@ -12140,10 +12593,18 @@ mod tests {}
         // Guard drop deletes the ephemeral sandbox directory
         assert!(!sandbox_dir.exists());
 
+        // With seed = false (`--no-seed`), seeds.sql is skipped even when present
+        let sandbox_dir_no_seed = temp_test_dir("ephemeral_sandbox_no_seed");
+        let sandbox_no_seed = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir_no_seed, false)
+            .await
+            .unwrap();
+        assert!(!sandbox_no_seed.seeded);
+        let _ = fs::remove_dir_all(&sandbox_dir_no_seed);
+
         // Without seeds.sql, seeded == false
         fs::remove_file(app_dir.join("seeds.sql")).unwrap();
         let sandbox_dir_2 = temp_test_dir("ephemeral_sandbox_unseeded");
-        let sandbox_2 = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir_2)
+        let sandbox_2 = prepare_ephemeral_sandbox(&app_dir, &sandbox_dir_2, true)
             .await
             .unwrap();
         assert!(!sandbox_2.seeded);

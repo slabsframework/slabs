@@ -65,6 +65,29 @@ pub use slabs_core::Theme;
 /// Cookie name used to store one-shot signed flash messages.
 pub const FLASH_COOKIE_NAME: &str = "slabs_flash";
 
+/// Cookie name used by [`read_theme_cookie`] and [`set_theme_cookie`] to persist an opt-in
+/// signed user [`Theme`] preference (`system`, `light`, or `dark`).
+pub const THEME_COOKIE_NAME: &str = "slabs_theme";
+
+/// Read and verify the signed [`THEME_COOKIE_NAME`] preference cookie from `jar`, falling back
+/// to `default` (typically `ctx.config.default_theme`) when absent, malformed, or tampered.
+#[must_use]
+pub fn read_theme_cookie(auth: &Auth, jar: &CookieJar, default: Theme) -> Theme {
+    auth.verify_cookie(jar, THEME_COOKIE_NAME)
+        .map_or(default, |raw| Theme::parse_theme(&raw))
+}
+
+/// Sign and store a user's [`Theme`] preference in the [`THEME_COOKIE_NAME`] cookie (1-year TTL,
+/// `HttpOnly`, `SameSite=Lax`, `Path=/`).
+pub fn set_theme_cookie(auth: &Auth, jar: CookieJar, theme: Theme) -> SlabResult<CookieJar> {
+    let cookie = auth.sign_cookie(
+        THEME_COOKIE_NAME,
+        theme.as_str(),
+        std::time::Duration::from_secs(365 * 24 * 3600),
+    )?;
+    Ok(jar.add(cookie))
+}
+
 /// External service-worker registration script served at `/_slabs/vendor/sw-register.js`.
 ///
 /// Referenced via `<script src="/_slabs/vendor/sw-register.js" defer></script>` from [`document`]
@@ -1522,5 +1545,35 @@ mod tests {
         assert!(!without_basecoat.contains("alpine.min.js"));
         assert!(without_basecoat.contains("htmx.min.js"));
         assert!(without_basecoat.contains("sw-register.js"));
+    }
+
+    #[test]
+    fn signed_theme_cookie_roundtrips_and_rejects_tampering() {
+        let auth = Auth::for_signing("a-very-strong-test-secret-key-at-least-32-bytes", false);
+
+        let empty = CookieJar::new();
+        assert_eq!(
+            read_theme_cookie(&auth, &empty, Theme::System),
+            Theme::System
+        );
+        assert_eq!(read_theme_cookie(&auth, &empty, Theme::Light), Theme::Light);
+
+        let dark_jar = set_theme_cookie(&auth, CookieJar::new(), Theme::Dark).unwrap();
+        assert_eq!(
+            read_theme_cookie(&auth, &dark_jar, Theme::Light),
+            Theme::Dark
+        );
+
+        let light_jar = set_theme_cookie(&auth, dark_jar, Theme::Light).unwrap();
+        assert_eq!(
+            read_theme_cookie(&auth, &light_jar, Theme::Dark),
+            Theme::Light
+        );
+
+        let tampered = CookieJar::new().add(Cookie::new(THEME_COOKIE_NAME, "dark.bad-sig"));
+        assert_eq!(
+            read_theme_cookie(&auth, &tampered, Theme::System),
+            Theme::System
+        );
     }
 }

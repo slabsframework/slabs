@@ -2745,6 +2745,103 @@ async fn serve_asset_handler(
     Ok((StatusCode::OK, headers, entry.bytes.clone()).into_response())
 }
 
+/// Generic read-only HTTP mode configuration for public previews, read-only demos, and
+/// maintenance/failover windows.
+///
+/// Safe HTTP methods (`GET`, `HEAD`, `OPTIONS`) are always permitted. State-changing methods
+/// (`POST`, `PUT`, `PATCH`, `DELETE`, etc.) are rejected with `403 Forbidden`
+/// (`{"error":"read_only","message":...}`) unless explicitly allowlisted via [`ReadOnlyMode::allow`].
+#[derive(Debug, Clone)]
+pub struct ReadOnlyMode {
+    allowed: Arc<Vec<(Method, String)>>,
+    message: Arc<str>,
+}
+
+impl Default for ReadOnlyMode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReadOnlyMode {
+    /// Create a read-only mode policy that allows safe methods (`GET`, `HEAD`, `OPTIONS`) and
+    /// blocks all mutations with a default message.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            allowed: Arc::new(Vec::new()),
+            message: Arc::from("This instance is running in read-only mode."),
+        }
+    }
+
+    /// Allow a specific state-changing `(method, path)` pair (for example a demo sign-in or
+    /// sign-out route).
+    #[must_use]
+    pub fn allow(mut self, method: Method, path: impl Into<String>) -> Self {
+        let mut allowed = (*self.allowed).clone();
+        allowed.push((method, normalize_read_only_path(&path.into()).to_string()));
+        self.allowed = Arc::new(allowed);
+        self
+    }
+
+    /// Customize the human-readable message returned in `403 Forbidden` JSON responses.
+    #[must_use]
+    pub fn message(mut self, message: impl Into<String>) -> Self {
+        self.message = Arc::from(message.into());
+        self
+    }
+
+    /// Return `true` if a request with `method` and `path` is permitted under this policy.
+    #[must_use]
+    pub fn allows(&self, method: &Method, path: &str) -> bool {
+        if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+            return true;
+        }
+        let normalized = normalize_read_only_path(path);
+        self.allowed
+            .iter()
+            .any(|(m, p)| m == method && p == normalized)
+    }
+
+    /// Human-readable message returned when a mutation is rejected.
+    #[must_use]
+    pub fn rejection_message(&self) -> &str {
+        &self.message
+    }
+}
+
+fn normalize_read_only_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// Axum middleware enforcing a [`ReadOnlyMode`] policy across a router.
+///
+/// Prefer attaching via `SlabsApp::with_read_only_mode(mode)` or
+/// `router.layer(axum::middleware::from_fn_with_state(mode, slabs::http::read_only_middleware))`.
+pub async fn read_only_middleware(
+    State(mode): State<ReadOnlyMode>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if mode.allows(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "read_only",
+            "message": mode.rejection_message(),
+        })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4290,5 +4387,65 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/json")
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_allows_safe_and_allowlisted_routes_and_blocks_mutations() {
+        let mode = ReadOnlyMode::new()
+            .allow(Method::POST, "/web/demo-sign-in")
+            .allow(Method::DELETE, "/api/session")
+            .message("Preview is read-only.");
+
+        assert!(mode.allows(&Method::GET, "/boards/1"));
+        assert!(mode.allows(&Method::HEAD, "/"));
+        assert!(mode.allows(&Method::OPTIONS, "/api/items"));
+        assert!(mode.allows(&Method::POST, "/web/demo-sign-in"));
+        assert!(mode.allows(&Method::POST, "/web/demo-sign-in/"));
+        assert!(mode.allows(&Method::DELETE, "/api/session"));
+        assert!(!mode.allows(&Method::POST, "/api/items"));
+        assert!(!mode.allows(&Method::DELETE, "/api/items/1"));
+
+        let router = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/web/demo-sign-in", post(|| async { "signed-in" }))
+            .route("/api/items", post(|| async { "created" }))
+            .layer(middleware::from_fn_with_state(mode, read_only_middleware));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok");
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .method(Method::POST)
+                .uri("/web/demo-sign-in")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "signed-in");
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/items")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("read_only"));
+        assert!(body.contains("Preview is read-only."));
     }
 }

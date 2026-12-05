@@ -68,12 +68,13 @@ pub use slabs_db::{
     Pagination, WalCheckpointStats,
 };
 pub use slabs_html::{
-    email_layout, error_summary, field_error, json_script, redirect_external, Flash, FlashKind,
-    Page, Theme,
+    email_layout, error_summary, field_error, json_script, read_theme_cookie, redirect_external,
+    set_theme_cookie, Flash, FlashKind, Page, Theme, THEME_COOKIE_NAME,
 };
 pub use slabs_http::{
-    build_router, client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, JobRegistry,
-    RateLimiter, ScheduleDef, SlabDef, SlabForm, SlabJson, SlabQuery,
+    build_router, client_ip, read_only_middleware, wants_json, AppCtx, ClientIp, HtmlOrJson,
+    JobDef, JobRegistry, RateLimiter, ReadOnlyMode, ScheduleDef, SlabDef, SlabForm, SlabJson,
+    SlabQuery,
 };
 pub use slabs_realtime::{
     format_ws_envelope, validate_ws_origin, PresenceEntry, PresenceGuard, WsPeer, WsStream,
@@ -96,11 +97,12 @@ pub mod prelude {
     };
     pub use slabs_html::{
         self as html, email_layout, error_summary, field_error, html as maud, htmx, json_script,
-        redirect_external, Flash, FlashKind, Markup, Page, Theme,
+        read_theme_cookie, redirect_external, set_theme_cookie, Flash, FlashKind, Markup, Page,
+        Theme, THEME_COOKIE_NAME,
     };
     pub use slabs_http::{
-        client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ScheduleDef, SlabDef,
-        SlabForm, SlabJson, SlabQuery,
+        client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ReadOnlyMode, ScheduleDef,
+        SlabDef, SlabForm, SlabJson, SlabQuery,
     };
     pub use slabs_mail::Email;
     pub use slabs_realtime::{
@@ -160,6 +162,18 @@ impl SlabsApp {
     #[must_use]
     pub fn with_schedules(mut self, schedules: Vec<ScheduleDef>) -> Self {
         self.schedules = schedules;
+        self
+    }
+
+    /// Wrap the router in [`ReadOnlyMode`], allowing safe HTTP methods (`GET`, `HEAD`, `OPTIONS`)
+    /// plus any explicitly allowlisted mutation routes while rejecting all other writes with
+    /// `403 Forbidden`.
+    #[must_use]
+    pub fn with_read_only_mode(mut self, mode: ReadOnlyMode) -> Self {
+        self.router = self.router.layer(axum::middleware::from_fn_with_state(
+            mode,
+            slabs_http::read_only_middleware,
+        ));
         self
     }
 

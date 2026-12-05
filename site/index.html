@@ -311,7 +311,7 @@
             <p class="cap-kicker cap-kicker-blue">AI agent workflows</p>
             <h3>First-class tooling for coding agents</h3>
             <ul class="cap-list">
-              <li>Bundled <code>AGENTS.md</code> and six skills in <code>.agents/skills/</code> with a <code>.claude/skills</code> symlink.</li>
+              <li>Bundled <code>AGENTS.md</code> and six skills in <code>.agents/skills/</code> with a <code>.claude/skills</code> symlink and <code>slabs skills sync</code>.</li>
               <li>Works with Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot out of the box.</li>
               <li>Strict <code>clippy.toml</code> guardrails, <code>slabs check --changed</code>, <code>slabs manifest --diff</code>, <code>slabs verify ui</code> (Bombadil), and offline <code>slabs docs read</code>.</li>
             </ul>
@@ -453,11 +453,11 @@
         app.<span class="hl-func">post_json_with_cookie</span>(
             &amp;<span class="hl-keyword">crate</span>::routes::cards::<span class="hl-func">create_card</span>(<span class="hl-string">"brd_1"</span>),
             &amp;cookie,
-            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.0"</span> }),
+            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.1"</span> }),
         )
         .<span class="hl-keyword">await</span>
         .<span class="hl-func">assert_created</span>()
-        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.0"</span>);
+        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.1"</span>);
 
         <span class="hl-comment">// Catch accidental full table scans inside co-located tests</span>
         <span class="hl-keyword">let</span> plan = app.ctx.db
@@ -630,7 +630,7 @@
               <span class="install-prompt" aria-hidden="true">$</span>
               <span>slabs new app my_app</span>
             </div>
-            <p class="step-desc">The generator writes a Rust project with SQLite migrations, Tailwind v4 config, a Litestream Dockerfile, CI workflow, and <code>.agents/skills/</code>.</p>
+            <p class="step-desc">The generator writes a Rust project with SQLite migrations, Tailwind v4 config, a Litestream Dockerfile, <code>tests/bombadil/app.ts</code>, CI workflow, and <code>.agents/skills/</code>.</p>
           </article>
 
           <article class="step-card">
@@ -733,7 +733,7 @@
           <p class="section-kicker">Reference applications</p>
           <h2 id="examples-heading">Built with Slabs</h2>
           <p>
-            Four standalone full-stack web applications built in Rust and SQLite live in <code>sogamoso/slabs-reference-apps</code> — try the live deployments of <a href="https://slabs-beacon.fly.dev/">Beacon</a>, <a href="https://slabs-fizzy.fly.dev/">Fizzy</a>, and <a href="https://slabs-writebook.fly.dev/">Writebook</a> on Fly.io.
+            Four standalone full-stack web applications built in Rust and SQLite live in <code>sogamoso/slabs-reference-apps</code> — try the live deployments of <a href="https://slabs-beacon.fly.dev/">Beacon</a>, <a href="https://slabs-campfire.fly.dev/">Campfire</a>, <a href="https://slabs-fizzy.fly.dev/">Fizzy</a>, and <a href="https://slabs-writebook.fly.dev/">Writebook</a> on Fly.io.
           </p>
         </div>
 
@@ -755,7 +755,7 @@
 
           <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/campfire">
             <div class="example-top">
-              <span class="example-stats">31 slabs, 2 jobs</span>
+              <span class="example-stats">32 slabs, 2 jobs</span>
               <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M7 17 17 7"></path>
                 <path d="M7 7h10v10"></path>
@@ -770,7 +770,7 @@
 
           <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/fizzy">
             <div class="example-top">
-              <span class="example-stats">43 slabs, 2 jobs</span>
+              <span class="example-stats">45 slabs, 2 jobs</span>
               <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M7 17 17 7"></path>
                 <path d="M7 7h10v10"></path>
@@ -785,7 +785,7 @@
 
           <a class="example-card" href="https://github.com/sogamoso/slabs-reference-apps/tree/main/writebook">
             <div class="example-top">
-              <span class="example-stats">29 slabs, 1 job</span>
+              <span class="example-stats">30 slabs, 1 job</span>
               <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M7 17 17 7"></path>
                 <path d="M7 7h10v10"></path>
