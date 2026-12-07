@@ -388,7 +388,8 @@ enum DeployAction {
         /// Deployment target platform
         #[arg(long, value_enum)]
         target: DeployTarget,
-        /// Application name override (inferred from `<app_dir>/Cargo.toml` if omitted)
+        /// Application name override (inferred from `<app_dir>/Cargo.toml` if omitted; for `fly`,
+        /// underscores in the inferred name become dashes)
         #[arg(long)]
         app: Option<String>,
         /// Overwrite existing deployment files if they already exist
@@ -783,13 +784,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Deploy { action } => match action {
             DeployAction::Init { target, app, force } => {
-                let app_name = match app {
-                    Some(a) => {
-                        validate_app_name(&a)?;
-                        a
-                    }
-                    None => infer_package_name(&cli.app_dir)?,
-                };
+                let app_name = deploy_app_name(&cli.app_dir, target, app)?;
                 let created = scaffold_deploy(&cli.app_dir, &app_name, target, force)?;
                 for path in created {
                     println!("Created deployment template: {}", path.display());
@@ -3262,6 +3257,47 @@ fn set_executable_if_unix(_path: &Path) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Returns `--app` when given, or else the Cargo package name. Fly.io app names cannot contain
+/// underscores, so for `fly` a package such as `demo_app` becomes `demo-app`, the name
+/// `fly launch` would pick.
+fn deploy_app_name(
+    app_dir: &Path,
+    target: DeployTarget,
+    app: Option<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match app {
+        Some(app) => Ok(app),
+        None if target == DeployTarget::Fly => Ok(infer_package_name(app_dir)?.replace('_', "-")),
+        None => infer_package_name(app_dir),
+    }
+}
+
+/// Fly.io app names become `<app>.fly.dev` hostnames, so they allow lowercase letters, digits,
+/// and dashes, and no underscores.
+fn validate_fly_app_name(app: &str) -> Result<(), String> {
+    if app.contains('_') {
+        return Err(format!(
+            "invalid Fly.io app name `{app}`: Fly.io allows only lowercase letters, digits, and dashes; pass `--app {}`",
+            app.replace('_', "-")
+        ));
+    }
+    Ok(())
+}
+
+/// Fly.io volume names allow lowercase letters, digits, and underscores, up to 30 characters.
+/// Names that fit stay `<app>_data`, so regenerating `fly.toml` keeps pointing at the existing
+/// volume; longer app names are cut to fit.
+fn fly_volume_name(app: &str) -> String {
+    const MAX_LEN: usize = 30;
+    const SUFFIX: &str = "_data";
+    let stem: String = app
+        .replace('-', "_")
+        .chars()
+        .take(MAX_LEN - SUFFIX.len())
+        .collect();
+    format!("{}{SUFFIX}", stem.trim_end_matches('_'))
+}
+
 fn scaffold_deploy(
     app_dir: &Path,
     app_name: &str,
@@ -3269,6 +3305,9 @@ fn scaffold_deploy(
     force: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_app_name(app_name)?;
+    if target == DeployTarget::Fly {
+        validate_fly_app_name(app_name)?;
+    }
     let db_name = infer_package_name(app_dir).unwrap_or_else(|_| app_name.to_string());
     let files = match target {
         DeployTarget::Kamal => vec![(
@@ -3394,7 +3433,7 @@ env:
 }
 
 fn render_fly_config(app: &str, db_name: &str) -> String {
-    let volume_source = format!("{}_data", app.replace('-', "_"));
+    let volume_source = fly_volume_name(app);
     format!(
         r#"# Fly.io deployment configuration for `{app}` (SQLite).
 #
@@ -13097,6 +13136,68 @@ ENV SLABS_ENV=development
         assert!(custom_kamal.contains("service: slabs-beacon"));
         assert!(custom_kamal.contains("DATABASE_URL: sqlite:///data/beacon.db?mode=rwc"));
         let _ = fs::remove_dir_all(&custom);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deploy_init_picks_names_that_fly_accepts() {
+        let tmp = temp_test_dir("deploy_init_fly_names");
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        // Fly.io app names cannot contain underscores; the other targets keep the package name.
+        assert_eq!(
+            deploy_app_name(&tmp, DeployTarget::Fly, None).unwrap(),
+            "demo-app"
+        );
+        assert_eq!(
+            deploy_app_name(&tmp, DeployTarget::Kamal, None).unwrap(),
+            "demo_app"
+        );
+        assert_eq!(
+            deploy_app_name(&tmp, DeployTarget::Vps, None).unwrap(),
+            "demo_app"
+        );
+        assert_eq!(
+            deploy_app_name(&tmp, DeployTarget::Fly, Some("other-app".to_string())).unwrap(),
+            "other-app"
+        );
+
+        // An explicit Fly.io name with an underscore fails before any file is written.
+        let err = scaffold_deploy(&tmp, "demo_app", DeployTarget::Fly, false).unwrap_err();
+        assert!(err.to_string().contains("pass `--app demo-app`"), "{err}");
+        assert!(!tmp.join("fly.toml").exists());
+        assert!(!tmp.join(".github/workflows/deploy.yml").exists());
+        assert!(scaffold_deploy(&tmp, "demo_app", DeployTarget::Kamal, false).is_ok());
+
+        // The volume and the database keep the names that worked before.
+        scaffold_deploy(&tmp, "demo-app", DeployTarget::Fly, false).unwrap();
+        let fly = fs::read_to_string(tmp.join("fly.toml")).unwrap();
+        assert!(fly.contains("app = \"demo-app\""));
+        assert!(fly.contains("source = \"demo_app_data\""));
+        assert!(fly.contains("DATABASE_URL = \"sqlite:///data/demo_app.db?mode=rwc\""));
+
+        // Fly.io volume names allow lowercase letters, digits, and underscores, up to 30 characters.
+        let fits = "a".repeat(25);
+        assert_eq!(fly_volume_name(&fits), format!("{fits}_data"));
+        assert_eq!(
+            fly_volume_name("a-very-long-application-name-for-fly"),
+            "a_very_long_application_n_data"
+        );
+        // A cut that ends on a separator drops it instead of doubling the underscore.
+        assert_eq!(
+            fly_volume_name("abcdefghijklmnopqrstuvwx-yz"),
+            "abcdefghijklmnopqrstuvwx_data"
+        );
+        let longest = fly_volume_name(&"a-".repeat(32));
+        assert!(longest.len() <= 30, "{longest}");
+        assert!(longest
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
 
         let _ = fs::remove_dir_all(&tmp);
     }

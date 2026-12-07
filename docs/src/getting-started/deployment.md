@@ -56,6 +56,8 @@ slabs deploy init --target fly
 slabs deploy init --target vps
 ```
 
+Without `--app`, the app name is the package name in `Cargo.toml`. Fly.io app names allow only lowercase letters, digits, and dashes, so for `--target fly` the package `demo_app` becomes the app `demo-app`, and an `--app` value with an underscore is refused.
+
 Each template configures `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/health/ready` health checks, a 20-second `SIGTERM` drain window, and single-writer SQLite rollout guards:
 
 - On Kamal 2, the generated `config/deploy.yml` sets `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests briefly while the old container drains in-flight traffic, checkpoints SQLite with `PRAGMA wal_checkpoint(TRUNCATE)`, and exits before the new container mounts the volume and passes `/health/ready`. That keeps single-writer SQLite deploys free of dropped requests and lock contention. Its `registry` section uses the registry that Kamal 2.8 and later run on the server, so a first deploy needs no registry account. Its `builder` section sets the `arch` that Kamal 2 requires and passes the commit Kamal builds as `SLABS_GIT_SHA`.
