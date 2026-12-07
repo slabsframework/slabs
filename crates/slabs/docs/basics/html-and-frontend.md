@@ -46,6 +46,34 @@ let page = html::Page::new("Store", body)
 
 `html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, wrap Maud markup in `email_layout("Order confirmed", body)` and render clickable absolute links with `email_cta("View order", &url)` and `email_link("Unsubscribe", &unsub_url)` (which reject relative paths and non-HTTP schemes; use `resolve_email_url(&ctx.public_base_url(None), path)` to upgrade relative paths first).
 
+### Head metadata for search and answer engines
+
+`.head(markup)` appends Maud markup inside `<head>`, after `<title>`. Use it for canonical links, robots directives, Open Graph tags, and structured data. `json_ld(&value)?` renders a `<script type="application/ld+json">` block with the same escaping as `json_script`.
+
+```rust
+let canonical = format!("{}/incidents/{}", ctx.public_base_url(None), incident.id);
+let structured_data = serde_json::json!({
+    "@context": "https://schema.org",
+    "@type": "Article",
+    "headline": incident.title,
+    "url": canonical,
+});
+
+let page = html::Page::new(&incident.title, body)
+    .theme(ctx.config.default_theme)
+    .description(&excerpt)
+    .head(maud! {
+        link rel="canonical" href=(canonical);
+        meta property="og:title" content=(incident.title);
+        meta property="og:url" content=(canonical);
+    })
+    .head(json_ld(&structured_data)?)
+    .stylesheets(&ctx.assets.stylesheet_urls())
+    .render();
+```
+
+Each `.head(...)` call appends in order, so a layout can add site-wide tags and a slab can add page tags. Maud escapes attribute values, so a user-supplied title cannot break out of `content="..."`. Browsers never execute JSON-LD blocks, so they need no `script-src` Content Security Policy exception.
+
 ### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
 
 If you want to write your own native CSS design system (without Tailwind CSS v4 or Basecoat) or strip unused vendor JavaScript, start with `html::Page::bare(title, body)` and opt into only the pieces you need:

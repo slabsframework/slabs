@@ -259,7 +259,8 @@ pub fn json_script<T: Serialize>(id: &str, value: &T) -> SlabResult<Markup> {
 /// Serialize `value` as a JSON-LD structured data block: `<script type="application/ld+json">`.
 ///
 /// Search engines and answer engines read these blocks for schema.org data such as
-/// `Organization`, `Article`, `BreadcrumbList`, or `FAQPage`, in either `<head>` or `<body>`.
+/// `Organization`, `Article`, `BreadcrumbList`, or `FAQPage`. Pass the result to
+/// [`Page::head`].
 ///
 /// Escapes `<`, `>`, `&`, U+2028, and U+2029 as `\uXXXX` sequences, the same way [`json_script`]
 /// does, so user-supplied titles and excerpts cannot close the tag. JSON parsers decode the
@@ -269,18 +270,17 @@ pub fn json_script<T: Serialize>(id: &str, value: &T) -> SlabResult<Markup> {
 /// # Example
 ///
 /// ```rust
-/// use slabs_html::{html, json_ld};
+/// use slabs_html::{html, json_ld, Page};
 ///
 /// let data = serde_json::json!({
 ///     "@context": "https://schema.org",
 ///     "@type": "Article",
 ///     "headline": "Postmortem: </script> in a title",
 /// });
-/// let page = html! {
-///     main { h1 { "Postmortem" } }
-///     (json_ld(&data)?)
-/// }
-/// .into_string();
+/// let page = Page::new("Postmortem", html! { main { h1 { "Postmortem" } } })
+///     .head(json_ld(&data)?)
+///     .render()
+///     .into_string();
 /// assert!(page.contains(r#"<script type="application/ld+json">"#));
 /// assert!(page.contains(r"Postmortem: \u003c/script\u003e in a title"));
 /// assert!(!page.contains("Postmortem: </script>"));
@@ -721,6 +721,7 @@ pub struct Page<'a> {
     theme: Theme,
     theme_color: Option<String>,
     description: Option<String>,
+    head: Vec<Markup>,
     body_class: String,
     stylesheets: &'a [String],
     scripts: &'a [String],
@@ -740,6 +741,7 @@ impl<'a> Page<'a> {
             theme: Theme::System,
             theme_color: None,
             description: None,
+            head: Vec::new(),
             body_class: "min-h-screen bg-background text-foreground antialiased".to_string(),
             stylesheets: &[],
             scripts: &[],
@@ -751,9 +753,10 @@ impl<'a> Page<'a> {
     /// class list.
     ///
     /// Preserves `<!DOCTYPE html>`, `lang`, [`Theme`], `color-scheme`, `theme-color`, `description`,
-    /// app `stylesheets`, and app `scripts`. Opt back into individual vendored primitives with
-    /// [`Page::with_htmx`], [`Page::with_sse`], [`Page::with_idiomorph`], [`Page::with_alpine`],
-    /// [`Page::with_basecoat`], [`Page::with_manifest`], and [`Page::with_service_worker`].
+    /// [`Page::head`] markup, app `stylesheets`, and app `scripts`. Opt back into individual
+    /// vendored primitives with [`Page::with_htmx`], [`Page::with_sse`], [`Page::with_idiomorph`],
+    /// [`Page::with_alpine`], [`Page::with_basecoat`], [`Page::with_manifest`], and
+    /// [`Page::with_service_worker`].
     #[must_use]
     pub fn bare(title: impl Into<String>, body: Markup) -> Self {
         Self {
@@ -763,6 +766,7 @@ impl<'a> Page<'a> {
             theme: Theme::System,
             theme_color: None,
             description: None,
+            head: Vec::new(),
             body_class: String::new(),
             stylesheets: &[],
             scripts: &[],
@@ -857,6 +861,43 @@ impl<'a> Page<'a> {
         self
     }
 
+    /// Append markup inside `<head>`, after `<title>` and before stylesheets and scripts.
+    ///
+    /// Use it for page metadata that the builder does not model, such as canonical links, robots
+    /// directives, Open Graph and Twitter Card tags, `hreflang` alternates, preload hints, and
+    /// [`json_ld`] structured data. Each call appends in order, so a layout can add site-wide tags
+    /// and a slab can add its own.
+    ///
+    /// `Page` inserts the markup as is. Build it with [`html!`] so attribute values stay escaped.
+    /// Keep executable `<script>` and `<style>` elements out of it so the page stays free of inline
+    /// code.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use slabs_html::{html, Page};
+    ///
+    /// let url = "https://status.example.com/incidents/42";
+    /// let page = Page::new("Incident 42", html! { main { h1 { "Incident 42" } } })
+    ///     .description("Database failover on 4 December.")
+    ///     .head(html! {
+    ///         meta property="og:type" content="article";
+    ///         meta property="og:title" content="Incident 42";
+    ///         meta property="og:url" content=(url);
+    ///     })
+    ///     .render()
+    ///     .into_string();
+    /// assert!(page.contains(
+    ///     r#"<meta property="og:url" content="https://status.example.com/incidents/42">"#
+    /// ));
+    /// assert!(page.contains(r#"<meta property="og:type" content="article">"#));
+    /// ```
+    #[must_use]
+    pub fn head(mut self, markup: Markup) -> Self {
+        self.head.push(markup);
+        self
+    }
+
     /// Override the `class` attribute on `<body>`.
     #[must_use]
     pub fn body_class(mut self, class: impl Into<String>) -> Self {
@@ -943,6 +984,9 @@ impl<'a> Page<'a> {
                         meta name="apple-mobile-web-app-capable" content="yes";
                     }
                     title { (self.title) }
+                    @for markup in &self.head {
+                        (markup)
+                    }
                     @if include_basecoat {
                         link rel="stylesheet" href="/_slabs/vendor/basecoat.min.css";
                     }
@@ -995,7 +1039,7 @@ impl IntoResponse for Page<'_> {
 ///
 /// Shorthand for [`Page::new`] with [`Theme::System`] (automatic system light/dark theme). Use
 /// [`Page`] directly when customizing `lang`, [`Theme`] (for example
-/// `.theme(ctx.config.default_theme)`), `theme_color`, `description`, or `body_class`.
+/// `.theme(ctx.config.default_theme)`), `theme_color`, `description`, `head`, or `body_class`.
 pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
     Page::new(title, body)
         .stylesheets(stylesheets)
@@ -1608,6 +1652,40 @@ mod tests {
             .unwrap();
         let decoded: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn page_head_appends_markup_inside_head_in_call_order() {
+        let canonical = "https://example.com/a?b=1&c=\"2\"";
+        let page = Page::new("Docs", html! { main { "Body" } })
+            .head(html! { meta property="og:url" content=(canonical); })
+            .head(json_ld(&serde_json::json!({ "@type": "WebPage" })).unwrap())
+            .render()
+            .into_string();
+
+        let head_end = page.find("</head>").unwrap();
+        let title = page.find("<title>Docs</title>").unwrap();
+        let og_url = page
+            .find(r#"<meta property="og:url" content="https://example.com/a?b=1&amp;c=&quot;2&quot;">"#)
+            .unwrap();
+        let ld = page.find(r#"<script type="application/ld+json">"#).unwrap();
+        let first_stylesheet = page.find(r#"<link rel="stylesheet""#).unwrap();
+        assert!(title < og_url && og_url < ld && ld < first_stylesheet && ld < head_end);
+
+        let bare = Page::bare("Plain", html! { main { "Hi" } })
+            .head(html! { link rel="alternate" hreflang="es" href="https://example.com/es"; })
+            .render()
+            .into_string();
+        let alternate = bare
+            .find(r#"<link rel="alternate" hreflang="es" href="https://example.com/es">"#)
+            .unwrap();
+        assert!(alternate < bare.find("</head>").unwrap());
+
+        let without_head = Page::new("Docs", html! { main { "Body" } })
+            .render()
+            .into_string();
+        assert!(!without_head.contains("og:url"));
+        assert!(!without_head.contains("ld+json"));
     }
 
     #[test]
