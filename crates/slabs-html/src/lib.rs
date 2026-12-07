@@ -691,6 +691,40 @@ const VENDOR_ALL: u8 = VENDOR_BASECOAT
     | VENDOR_SERVICE_WORKER
     | VENDOR_MANIFEST;
 
+/// Search engine indexing directives that [`Page::robots`] renders as
+/// `<meta name="robots" content="...">`.
+///
+/// Without a robots tag, crawlers index a page and follow its links. Set one on every public page
+/// so each slab states its intent. [`Robots::as_str`] returns the same directives for an
+/// `X-Robots-Tag` response header on redirects, files, and other non-HTML responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Robots {
+    /// Index the page, follow its links, and allow full-length text, image, and video previews in
+    /// results: `index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1`.
+    Index,
+    /// Keep the page out of results but follow its links: `noindex, follow`. Use it on sign-in
+    /// pages and on filtered or searched listings whose links lead to indexable pages.
+    NoIndex,
+    /// Keep the page out of results and ignore its links: `noindex, nofollow`. Use it on private,
+    /// per-user, and token-bearing pages such as invitations.
+    NoIndexNoFollow,
+}
+
+impl Robots {
+    /// Return the directive list for a `<meta name="robots">` tag or an `X-Robots-Tag` header.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Index => {
+                "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+            }
+            Self::NoIndex => "noindex, follow",
+            Self::NoIndexNoFollow => "noindex, nofollow",
+        }
+    }
+}
+
 /// Typed builder for CSP-friendly HTML5 pages rendered with compile-time [`Markup`].
 ///
 /// Emits zero inline `<style>` or inline `<script>` elements. Defaults to [`Theme::System`]
@@ -721,6 +755,8 @@ pub struct Page<'a> {
     theme: Theme,
     theme_color: Option<String>,
     description: Option<String>,
+    canonical: Option<String>,
+    robots: Option<Robots>,
     head: Vec<Markup>,
     body_class: String,
     stylesheets: &'a [String],
@@ -741,6 +777,8 @@ impl<'a> Page<'a> {
             theme: Theme::System,
             theme_color: None,
             description: None,
+            canonical: None,
+            robots: None,
             head: Vec::new(),
             body_class: "min-h-screen bg-background text-foreground antialiased".to_string(),
             stylesheets: &[],
@@ -753,10 +791,10 @@ impl<'a> Page<'a> {
     /// class list.
     ///
     /// Preserves `<!DOCTYPE html>`, `lang`, [`Theme`], `color-scheme`, `theme-color`, `description`,
-    /// [`Page::head`] markup, app `stylesheets`, and app `scripts`. Opt back into individual
-    /// vendored primitives with [`Page::with_htmx`], [`Page::with_sse`], [`Page::with_idiomorph`],
-    /// [`Page::with_alpine`], [`Page::with_basecoat`], [`Page::with_manifest`], and
-    /// [`Page::with_service_worker`].
+    /// `canonical`, `robots`, [`Page::head`] markup, app `stylesheets`, and app `scripts`. Opt back
+    /// into individual vendored primitives with [`Page::with_htmx`], [`Page::with_sse`],
+    /// [`Page::with_idiomorph`], [`Page::with_alpine`], [`Page::with_basecoat`],
+    /// [`Page::with_manifest`], and [`Page::with_service_worker`].
     #[must_use]
     pub fn bare(title: impl Into<String>, body: Markup) -> Self {
         Self {
@@ -766,6 +804,8 @@ impl<'a> Page<'a> {
             theme: Theme::System,
             theme_color: None,
             description: None,
+            canonical: None,
+            robots: None,
             head: Vec::new(),
             body_class: String::new(),
             stylesheets: &[],
@@ -861,12 +901,33 @@ impl<'a> Page<'a> {
         self
     }
 
-    /// Append markup inside `<head>`, after `<title>` and before stylesheets and scripts.
+    /// Add a `<link rel="canonical" href="...">` tag in `<head>`.
     ///
-    /// Use it for page metadata that the builder does not model, such as canonical links, robots
-    /// directives, Open Graph and Twitter Card tags, `hreflang` alternates, preload hints, and
-    /// [`json_ld`] structured data. Each call appends in order, so a layout can add site-wide tags
-    /// and a slab can add its own.
+    /// Pass the absolute URL of the preferred version of this page, for example
+    /// `format!("{}/books/{id}", ctx.public_base_url(None))`. Leave it unset on pages marked
+    /// [`Robots::NoIndex`] or [`Robots::NoIndexNoFollow`]: a canonical link asks search engines to
+    /// index a URL, and the robots tag asks them not to.
+    #[must_use]
+    pub fn canonical(mut self, url: impl Into<String>) -> Self {
+        self.canonical = Some(url.into());
+        self
+    }
+
+    /// Add a `<meta name="robots" content="...">` tag in `<head>`. See [`Robots`] for the
+    /// directives each variant emits.
+    #[must_use]
+    pub const fn robots(mut self, robots: Robots) -> Self {
+        self.robots = Some(robots);
+        self
+    }
+
+    /// Append markup inside `<head>`, after `<title>` and the canonical link, and before
+    /// stylesheets and scripts.
+    ///
+    /// Use it for page metadata that the builder does not model, such as Open Graph and Twitter
+    /// Card tags, `hreflang` alternates, preload hints, and [`json_ld`] structured data. Use
+    /// [`Page::canonical`] and [`Page::robots`] for those two tags. Each call appends in order, so
+    /// a layout can add site-wide tags and a slab can add its own.
     ///
     /// `Page` inserts the markup as is. Build it with [`html!`] so attribute values stay escaped.
     /// Keep executable `<script>` and `<style>` elements out of it so the page stays free of inline
@@ -875,11 +936,13 @@ impl<'a> Page<'a> {
     /// # Example
     ///
     /// ```rust
-    /// use slabs_html::{html, Page};
+    /// use slabs_html::{html, Page, Robots};
     ///
     /// let url = "https://status.example.com/incidents/42";
     /// let page = Page::new("Incident 42", html! { main { h1 { "Incident 42" } } })
     ///     .description("Database failover on 4 December.")
+    ///     .canonical(url)
+    ///     .robots(Robots::Index)
     ///     .head(html! {
     ///         meta property="og:type" content="article";
     ///         meta property="og:title" content="Incident 42";
@@ -888,7 +951,7 @@ impl<'a> Page<'a> {
     ///     .render()
     ///     .into_string();
     /// assert!(page.contains(
-    ///     r#"<meta property="og:url" content="https://status.example.com/incidents/42">"#
+    ///     r#"<link rel="canonical" href="https://status.example.com/incidents/42">"#
     /// ));
     /// assert!(page.contains(r#"<meta property="og:type" content="article">"#));
     /// ```
@@ -961,6 +1024,9 @@ impl<'a> Page<'a> {
                     @if let Some(ref desc) = self.description {
                         meta name="description" content=(desc);
                     }
+                    @if let Some(robots) = self.robots {
+                        meta name="robots" content=(robots.as_str());
+                    }
                     @if include_manifest {
                         link rel="manifest" href="/manifest.webmanifest";
                     }
@@ -984,6 +1050,9 @@ impl<'a> Page<'a> {
                         meta name="apple-mobile-web-app-capable" content="yes";
                     }
                     title { (self.title) }
+                    @if let Some(ref url) = self.canonical {
+                        link rel="canonical" href=(url);
+                    }
                     @for markup in &self.head {
                         (markup)
                     }
@@ -1039,7 +1108,8 @@ impl IntoResponse for Page<'_> {
 ///
 /// Shorthand for [`Page::new`] with [`Theme::System`] (automatic system light/dark theme). Use
 /// [`Page`] directly when customizing `lang`, [`Theme`] (for example
-/// `.theme(ctx.config.default_theme)`), `theme_color`, `description`, `head`, or `body_class`.
+/// `.theme(ctx.config.default_theme)`), `theme_color`, `description`, `canonical`, `robots`,
+/// `head`, or `body_class`.
 pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
     Page::new(title, body)
         .stylesheets(stylesheets)
@@ -1686,6 +1756,57 @@ mod tests {
             .into_string();
         assert!(!without_head.contains("og:url"));
         assert!(!without_head.contains("ld+json"));
+    }
+
+    #[test]
+    fn page_canonical_and_robots_render_once_inside_head() {
+        let page = Page::new("Book", html! { main { "Body" } })
+            .description("A field guide")
+            .canonical("https://example.com/books/7?ref=a&b=\"c\"")
+            .robots(Robots::Index)
+            .head(html! { meta property="og:type" content="book"; })
+            .render()
+            .into_string();
+
+        let head_end = page.find("</head>").unwrap();
+        let description = page.find(r#"<meta name="description""#).unwrap();
+        let robots = page
+            .find(concat!(
+                r#"<meta name="robots" content="index, follow, max-image-preview:large, "#,
+                r#"max-snippet:-1, max-video-preview:-1">"#
+            ))
+            .unwrap();
+        let title = page.find("<title>Book</title>").unwrap();
+        let canonical = page
+            .find(r#"<link rel="canonical" href="https://example.com/books/7?ref=a&amp;b=&quot;c&quot;">"#)
+            .unwrap();
+        let og_type = page.find(r#"<meta property="og:type""#).unwrap();
+        assert!(description < robots && robots < title);
+        assert!(title < canonical && canonical < og_type && og_type < head_end);
+        assert_eq!(page.matches(r#"rel="canonical""#).count(), 1);
+        assert_eq!(page.matches(r#"name="robots""#).count(), 1);
+
+        let sign_in = Page::bare("Sign in", html! { main { "Form" } })
+            .robots(Robots::NoIndex)
+            .render()
+            .into_string();
+        assert!(sign_in.contains(r#"<meta name="robots" content="noindex, follow">"#));
+        assert!(!sign_in.contains("canonical"));
+
+        let invitation = Page::new("Join", html! { main { "Invite" } })
+            .robots(Robots::NoIndexNoFollow)
+            .render()
+            .into_string();
+        assert!(invitation.contains(r#"<meta name="robots" content="noindex, nofollow">"#));
+
+        let plain = Page::new("Plain", html! { main { "Hi" } })
+            .render()
+            .into_string();
+        assert!(!plain.contains("canonical"));
+        assert!(!plain.contains(r#"name="robots""#));
+
+        assert_eq!(Robots::NoIndex.as_str(), "noindex, follow");
+        assert_eq!(Robots::NoIndexNoFollow.as_str(), "noindex, nofollow");
     }
 
     #[test]

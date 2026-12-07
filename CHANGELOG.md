@@ -8,7 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
-- **`<head>` markup slot on `Page` (`slabs-html`):** `Page::head(markup)` appends Maud markup inside `<head>`, after `<title>` and before stylesheets and scripts. Apps can now add canonical links, robots directives, Open Graph tags, and preload hints without string-patching the rendered document. Each call appends in order, so a layout and a slab can both add tags.
+- **Canonical and robots tags on `Page` (`slabs-html`, `slabs-framework`):** `Page::canonical(url)` renders `<link rel="canonical">` and `Page::robots(Robots)` renders `<meta name="robots">`. `Robots::Index` emits `index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1`, `Robots::NoIndex` emits `noindex, follow`, and `Robots::NoIndexNoFollow` emits `noindex, nofollow`. `Robots::as_str` returns the same directives for an `X-Robots-Tag` header. `Robots` is re-exported from `slabs` and `slabs::prelude`.
+- **`<head>` markup slot on `Page` (`slabs-html`):** `Page::head(markup)` appends Maud markup inside `<head>`, after `<title>` and the canonical link and before stylesheets and scripts. Apps can now add Open Graph tags, `hreflang` alternates, and preload hints without string-patching the rendered document. Each call appends in order, so a layout and a slab can both add tags.
 - **JSON-LD structured data helper (`slabs-html`, `slabs-framework`):** `json_ld(&value)` renders `<script type="application/ld+json">` with the same `<`, `>`, `&`, U+2028, and U+2029 escaping as `json_script`, so user-supplied titles cannot close the tag. It is re-exported from `slabs` and `slabs::prelude`.
 
 ## [0.16.1] - 2026-12-07

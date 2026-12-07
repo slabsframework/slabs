@@ -74,7 +74,7 @@ pub use slabs_db::{
 pub use slabs_html::{
     email_cta, email_layout, email_link, error_summary, field_error, json_ld, json_script,
     read_theme_cookie, redirect_external, resolve_email_url, safe_email_url, safe_return_path,
-    set_theme_cookie, Flash, FlashKind, Page, Theme, THEME_COOKIE_NAME,
+    set_theme_cookie, Flash, FlashKind, Page, Robots, Theme, THEME_COOKIE_NAME,
 };
 pub use slabs_http::{
     build_router, client_ip, client_ip_with_header, read_only_middleware, wants_json, AppCtx,
@@ -106,7 +106,7 @@ pub mod prelude {
         self as html, email_cta, email_layout, email_link, error_summary, field_error,
         html as maud, htmx, json_ld, json_script, read_theme_cookie, redirect_external,
         resolve_email_url, safe_email_url, safe_return_path, set_theme_cookie, Flash, FlashKind,
-        Markup, Page, Theme, THEME_COOKIE_NAME,
+        Markup, Page, Robots, Theme, THEME_COOKIE_NAME,
     };
     pub use slabs_http::{
         client_ip, client_ip_with_header, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef,

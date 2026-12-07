@@ -48,7 +48,12 @@ let page = html::Page::new("Store", body)
 
 ### Head metadata for search and answer engines
 
-`.head(markup)` appends Maud markup inside `<head>`, after `<title>`. Use it for canonical links, robots directives, Open Graph tags, and structured data. `json_ld(&value)?` renders a `<script type="application/ld+json">` block with the same escaping as `json_script`.
+`html::Page` has typed builders for the two tags every public page needs:
+
+- `.canonical(url)` renders `<link rel="canonical" href="...">`. Pass the absolute URL of the preferred version of the page.
+- `.robots(Robots::Index)` renders `<meta name="robots" content="...">`. `Robots::Index` emits `index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1`. `Robots::NoIndex` emits `noindex, follow` for sign-in pages and filtered listings. `Robots::NoIndexNoFollow` emits `noindex, nofollow` for private and token-bearing pages.
+
+`.head(markup)` appends any other Maud markup inside `<head>`, such as Open Graph tags, `hreflang` alternates, and structured data. `json_ld(&value)?` renders a `<script type="application/ld+json">` block with the same escaping as `json_script`.
 
 ```rust
 let canonical = format!("{}/incidents/{}", ctx.public_base_url(None), incident.id);
@@ -62,8 +67,9 @@ let structured_data = serde_json::json!({
 let page = html::Page::new(&incident.title, body)
     .theme(ctx.config.default_theme)
     .description(&excerpt)
+    .canonical(&canonical)
+    .robots(Robots::Index)
     .head(maud! {
-        link rel="canonical" href=(canonical);
         meta property="og:title" content=(incident.title);
         meta property="og:url" content=(canonical);
     })
@@ -73,6 +79,8 @@ let page = html::Page::new(&incident.title, body)
 ```
 
 Each `.head(...)` call appends in order, so a layout can add site-wide tags and a slab can add page tags. Maud escapes attribute values, so a user-supplied title cannot break out of `content="..."`. Browsers never execute JSON-LD blocks, so they need no `script-src` Content Security Policy exception.
+
+Leave `.canonical(...)` unset on pages marked `Robots::NoIndex` or `Robots::NoIndexNoFollow`. A canonical link asks search engines to index a URL, and the robots tag asks them not to. For redirects, files, and other non-HTML responses, send the same directives in an `X-Robots-Tag` header with `HeaderValue::from_static(Robots::NoIndexNoFollow.as_str())`.
 
 ### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
 
