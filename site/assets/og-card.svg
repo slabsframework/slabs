@@ -47,8 +47,8 @@
   </g>
 
   <!-- Top-right badge -->
-  <rect x="920" y="92" width="196" height="38" rx="19" fill="#182042" stroke="#26305E" stroke-width="1.5"/>
-  <text x="1018" y="117" text-anchor="middle" fill="#98A4AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="16" font-weight="600" letter-spacing="0.04em">RUST · MIT LICENSE</text>
+  <rect x="980" y="92" width="136" height="38" rx="19" fill="#182042" stroke="#26305E" stroke-width="1.5"/>
+  <text x="1048" y="117" text-anchor="middle" fill="#98A4AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="16" font-weight="600" letter-spacing="0.04em">MIT LICENSE</text>
 
   <!-- Main Headline -->
   <text x="84" y="236" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif" font-size="52" font-weight="700" letter-spacing="-0.03em">The full-stack Rust web framework</text>
@@ -58,25 +58,26 @@
   <text x="84" y="356" fill="#98A4AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="23" font-weight="400">One file per endpoint. Raw SQL, explicit transactions, compile-time</text>
   <text x="84" y="388" fill="#98A4AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="23" font-weight="400">discovery, and server-rendered HTML in a single binary with zero Node.js.</text>
 
-  <!-- Feature Pills -->
+  <!-- Feature Pills: name libraries without version numbers (no "Axum 0.8" or "Tailwind v4")
+       so the card never goes stale on a dependency upgrade. Pill width = 9 * label chars + 36. -->
   <g font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="15" font-weight="600">
-    <rect x="84" y="424" width="106" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
-    <text x="137" y="446" text-anchor="middle" fill="#E9ECF5">Axum 0.8</text>
+    <rect x="84" y="424" width="72" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
+    <text x="120" y="446" text-anchor="middle" fill="#E9ECF5">Axum</text>
 
-    <rect x="202" y="424" width="128" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
-    <text x="266" y="446" text-anchor="middle" fill="#E9ECF5">SQLite WAL</text>
+    <rect x="168" y="424" width="126" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
+    <text x="231" y="446" text-anchor="middle" fill="#E9ECF5">SQLite WAL</text>
 
-    <rect x="342" y="424" width="104" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
-    <text x="394" y="446" text-anchor="middle" fill="#E9ECF5">Raw SQL</text>
+    <rect x="306" y="424" width="99" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
+    <text x="355.5" y="446" text-anchor="middle" fill="#E9ECF5">Raw SQL</text>
 
-    <rect x="458" y="424" width="142" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
-    <text x="529" y="446" text-anchor="middle" fill="#E9ECF5">Maud + HTMX</text>
+    <rect x="417" y="424" width="135" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
+    <text x="484.5" y="446" text-anchor="middle" fill="#E9ECF5">Maud + HTMX</text>
 
-    <rect x="612" y="424" width="148" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
-    <text x="686" y="446" text-anchor="middle" fill="#E9ECF5">Tailwind v4</text>
+    <rect x="564" y="424" width="144" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
+    <text x="636" y="446" text-anchor="middle" fill="#E9ECF5">Tailwind CSS</text>
 
-    <rect x="772" y="424" width="144" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
-    <text x="844" y="446" text-anchor="middle" fill="#E9ECF5">Zero Node.js</text>
+    <rect x="720" y="424" width="144" height="34" rx="7" fill="#182042" stroke="#26305E" stroke-width="1.2"/>
+    <text x="792" y="446" text-anchor="middle" fill="#E9ECF5">Zero Node.js</text>
   </g>
 
   <!-- Install Command Bar -->
