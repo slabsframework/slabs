@@ -152,7 +152,7 @@ Two `slabs-html` helpers prevent common frontend injection and redirect bugs:
 A single slab can serve both full browser navigations and partial HTMX swaps by checking `htmx::is_htmx(&headers)`:
 
 - On a normal browser request, return the full `html::Page` (or `html::document(...)`) shell with sidebar, navigation bar, and article content.
-- On an HTMX click (`HX-Request: true` with `hx-target="#doc-article"` and `hx-push-url="true"`), return only the `<article>` fragment plus an `htmx::oob_replace` for the sidebar active link or document `<title>`.
+- On an HTMX click (`HX-Request: true` with `hx-target="#doc-article"` and `hx-push-url="true"`), return only the `<article>` fragment plus an `htmx::oob_replace` for the sidebar active link or document `<title>`, or wrap a fragment with `htmx::with_trigger(fragment, "saved")` / `htmx::with_trigger_payload(fragment, "app:toast", &payload)?` to emit a client event alongside the swap.
 
 Direct URLs, browser back/forward buttons, and search engine crawlers work cleanly because every link is a standard `<a href="...">` upgraded with `hx-get`.
 

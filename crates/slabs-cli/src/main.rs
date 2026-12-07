@@ -4752,13 +4752,52 @@ fn is_explainable_read_sql(sql: &str) -> bool {
     starts_with_sql_keyword(body, "SELECT") || starts_with_sql_keyword(body, "WITH")
 }
 
-fn is_full_table_scan(plan_detail: &str) -> bool {
-    plan_detail.contains("SCAN ")
-        && !plan_detail.contains("USING INDEX")
-        && !plan_detail.contains("USING COVERING INDEX")
-        && !plan_detail.contains("USING INTEGER PRIMARY KEY")
-        && !plan_detail.contains("CONSTANT")
-        && !plan_detail.contains("SUBQUERY")
+fn extract_ephemeral_plan_sources(plan_lines: &[String]) -> BTreeSet<String> {
+    let mut ephemeral = BTreeSet::new();
+    for line in plan_lines {
+        for marker in ["MATERIALIZE ", "CO-ROUTINE "] {
+            if let Some((_, rest)) = line.split_once(marker) {
+                if let Some(name) = rest.split_whitespace().next() {
+                    let clean = name
+                        .trim_matches(|c| c == '"' || c == '`' || c == ',' || c == ')')
+                        .to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        ephemeral.insert(clean);
+                    }
+                }
+            }
+        }
+    }
+    ephemeral
+}
+
+fn extract_scanned_table(plan_detail: &str) -> Option<String> {
+    plan_detail
+        .split_once("SCAN ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(|t| {
+            t.trim_matches(|c| c == '"' || c == '`' || c == ',' || c == ')')
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+}
+
+fn is_full_table_scan(plan_detail: &str, ephemeral_sources: &BTreeSet<String>) -> bool {
+    if !plan_detail.contains("SCAN ")
+        || plan_detail.contains("USING INDEX")
+        || plan_detail.contains("USING COVERING INDEX")
+        || plan_detail.contains("USING INTEGER PRIMARY KEY")
+        || plan_detail.contains("CONSTANT")
+        || plan_detail.contains("SUBQUERY")
+    {
+        return false;
+    }
+    if let Some(scanned) = extract_scanned_table(plan_detail) {
+        if ephemeral_sources.contains(&scanned) {
+            return false;
+        }
+    }
+    true
 }
 
 fn suggest_index_hint(plan_detail: &str, sql: &str) -> String {
@@ -5234,8 +5273,9 @@ async fn evaluate_explain_check(
 
                 match db.explain_query_plan(&extracted.sql).await {
                     Ok(plan_lines) => {
+                        let ephemeral_sources = extract_ephemeral_plan_sources(&plan_lines);
                         for detail in plan_lines {
-                            if is_full_table_scan(&detail) {
+                            if is_full_table_scan(&detail, &ephemeral_sources) {
                                 let hint = suggest_index_hint(&detail, &extracted.sql);
                                 report.findings.push(ExplainFinding {
                                     file: file.clone(),
@@ -9854,7 +9894,7 @@ fn build_manifest_from_git_ref(
     ls_cmd
         .arg("-C")
         .arg(app_dir)
-        .args(["ls-tree", "-r", "--name-only", git_ref]);
+        .args(["ls-tree", "-r", "--name-only", "--full-tree", git_ref]);
     if !prefix.is_empty() {
         ls_cmd.arg("--").arg(&prefix);
     }
@@ -9880,19 +9920,19 @@ fn build_manifest_from_git_ref(
         let rel_str = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
         let rel_path = Path::new(rel_str);
 
-        if is_discovered_slab_file(rel_path) {
-            if let Some((feature, stem, _)) = extract_slab_from_path(rel_path) {
-                let show_out = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(app_dir)
-                    .args(["show", &format!("{git_ref}:{trimmed}")])
-                    .output()?;
-                if show_out.status.success() {
-                    let content = String::from_utf8_lossy(&show_out.stdout);
-                    manifest
-                        .slabs
-                        .push(parse_slab_contract(rel_str, &feature, &stem, &content));
-                }
+        if let Some((feature, stem, _)) =
+            extract_slab_from_path(rel_path).filter(|_| is_discovered_slab_file(rel_path))
+        {
+            let show_out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(app_dir)
+                .args(["show", &format!("{git_ref}:{trimmed}")])
+                .output()?;
+            if show_out.status.success() {
+                let content = String::from_utf8_lossy(&show_out.stdout);
+                manifest
+                    .slabs
+                    .push(parse_slab_contract(rel_str, &feature, &stem, &content));
             }
         } else if is_discovered_job_file(rel_path) {
             if let Some(stem) = rel_path.file_stem().and_then(|s| s.to_str()) {
@@ -13013,6 +13053,110 @@ async fn handle(ctx: AppCtx) {
     }
 
     #[tokio::test]
+    async fn explain_check_ignores_materialized_union_and_cte_aliases_but_catches_inner_scans() {
+        let tmp = temp_test_dir("explain_derived");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/account")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"explain_derived\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            r"
+CREATE TABLE organizations (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE organization_members (
+    organization_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (organization_id, user_id)
+);
+CREATE INDEX idx_org_members_user ON organization_members (user_id);
+CREATE TABLE subscribers (
+    id TEXT PRIMARY KEY NOT NULL,
+    organization_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    notes TEXT
+);
+CREATE INDEX idx_subscribers_email ON subscribers (email);
+",
+        )
+        .unwrap();
+
+        let union_indexed = tmp.join("slabs/account/list_indexed_union.rs");
+        fs::write(
+            &union_indexed,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query(
+        "SELECT o.id, o.name
+         FROM (
+             SELECT organization_id FROM organization_members WHERE user_id = ?
+             UNION
+             SELECT organization_id FROM subscribers WHERE email = ?
+         ) rel
+         JOIN organizations o ON o.id = rel.organization_id"
+    );
+}
+"#,
+        )
+        .unwrap();
+
+        let union_unindexed_branch = tmp.join("slabs/account/list_unindexed_union.rs");
+        fs::write(
+            &union_unindexed_branch,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query(
+        "SELECT o.id, o.name
+         FROM (
+             SELECT organization_id FROM organization_members WHERE user_id = ?
+             UNION
+             SELECT organization_id FROM subscribers WHERE notes = ?
+         ) rel
+         JOIN organizations o ON o.id = rel.organization_id"
+    );
+}
+"#,
+        )
+        .unwrap();
+
+        let good_report = evaluate_explain_check(&tmp, &[union_indexed])
+            .await
+            .unwrap();
+        assert_eq!(good_report.queries_checked, 1);
+        assert!(
+            good_report.findings.is_empty(),
+            "indexed UNION derived subquery should not trigger SCAN findings: {:?}",
+            good_report.findings
+        );
+
+        let bad_report = evaluate_explain_check(&tmp, &[union_unindexed_branch])
+            .await
+            .unwrap();
+        assert_eq!(bad_report.queries_checked, 1);
+        assert_eq!(
+            bad_report.findings.len(),
+            1,
+            "inner unindexed branch should still report a SCAN finding: {:?}",
+            bad_report.findings
+        );
+        assert!(
+            bad_report.findings[0]
+                .plan_detail
+                .contains("SCAN subscribers"),
+            "expected SCAN subscribers, got: {}",
+            bad_report.findings[0].plan_detail
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn sql_schema_check_validates_dml_catches_bad_sql_and_honors_allow_annotation() {
         let tmp = temp_test_dir("sql_schema_check");
         fs::create_dir_all(tmp.join("migrations")).unwrap();
@@ -13304,6 +13448,127 @@ mod tests {}
         assert!(rendered.contains("[SECURITY] skip_csrf enabled: false -> true"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_diff_from_git_ref_works_for_subdirectory_apps() {
+        let repo = temp_test_dir("manifest_subdir_git");
+        let app_dir = repo.join("apps/demo");
+        fs::create_dir_all(app_dir.join("slabs/account")).unwrap();
+        fs::create_dir_all(app_dir.join("jobs")).unwrap();
+
+        fs::write(
+            app_dir.join("slabs/account/show_account.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/account", handle).name("account.show")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/account/update_profile.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/account/profile", handle).name("account.update_profile")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("jobs/cleanup.rs"),
+            r#"
+pub fn job() -> JobDef {
+    JobDef::new("cleanup", run)
+}
+async fn run(_ctx: AppCtx) {}
+"#,
+        )
+        .unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "baseline"]);
+
+        // Clean state: diff against HEAD must be empty (not reporting every route as + ADDED).
+        let baseline = build_manifest_from_git_ref(&app_dir, "HEAD").unwrap();
+        assert_eq!(baseline.slabs.len(), 2);
+        assert_eq!(baseline.jobs.len(), 1);
+        let initial_current = build_manifest(&app_dir).unwrap();
+        assert!(diff_manifests(&baseline, &initial_current).is_empty());
+
+        // Mutate one slab (weaken auth) and add another slab.
+        fs::write(
+            app_dir.join("slabs/account/update_profile.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/account/profile", handle)
+        .name("account.update_profile")
+        .public()
+}
+async fn handle(_ctx: AppCtx) {}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/account/delete_account.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/account/delete", handle).name("account.delete")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+
+        let current = build_manifest(&app_dir).unwrap();
+        let diff = diff_manifests(&baseline, &current);
+        assert_eq!(diff.added_slabs.len(), 1);
+        assert_eq!(diff.added_slabs[0].file, "slabs/account/delete_account.rs");
+        assert_eq!(diff.removed_slabs.len(), 0);
+        assert_eq!(diff.changed_slabs.len(), 1);
+        assert_eq!(
+            diff.changed_slabs[0].file,
+            "slabs/account/update_profile.rs"
+        );
+        assert_eq!(diff.changed_slabs[0].security_warnings.len(), 1);
+        assert!(format_manifest_diff(&diff)
+            .contains("[SECURITY] auth weakened: require_session -> public"));
+        assert_eq!(diff.added_jobs.len(), 0);
+
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[tokio::test]
