@@ -38,7 +38,7 @@ slabs doctor
 slabs dev
 ```
 
-`slabs new app` creates a standalone Cargo package that depends on `slabs-framework` and imports its symbols as `slabs::prelude::*`. The generated project includes compile-time route, job, and schedule discovery in `build.rs`, a SQLite WAL database setup, a `Dockerfile` with `cargo-chef` and Litestream, standalone Tailwind CSS v4 compilation without Node.js, eight agent skills in `.agents/skills/` with a `.claude/skills` symlink, and a GitHub Actions CI workflow.
+`slabs new app` creates a standalone Cargo package that depends on `slabs-framework` and imports its symbols as `slabs::prelude::*`. The generated project includes compile-time route, job, and schedule discovery in `build.rs`, a SQLite WAL database setup, a `Dockerfile` with `cargo-chef` and Litestream, standalone Tailwind CSS v4 compilation without Node.js, eight agent skills in `.agents/skills/` with a `.claude/skills` symlink, a GitHub Actions CI workflow that pins every action to a commit hash, and a Dependabot config that proposes new hashes.
 
 ## Version and source
 

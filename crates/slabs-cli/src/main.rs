@@ -2142,6 +2142,36 @@ disallowed-methods = [
 ]
 "#;
 
+// Actions in the CI workflow that `slabs new app` writes, each pinned to a full
+// commit hash so its owner cannot change what runs in a new app's CI. Refresh
+// them before every release, as RELEASING.md describes. rust-toolchain has no
+// release tags, so its pin is the head of its stable branch.
+const CI_USES_CHECKOUT: &str = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0";
+const CI_USES_RUST_TOOLCHAIN: &str =
+    "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable";
+const CI_USES_INSTALL_ACTION: &str =
+    "taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16";
+const CI_USES_UPLOAD_ARTIFACT: &str =
+    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2";
+
+const APP_DEPENDABOT_YML: &str = r#"version: 2
+updates:
+  # Every workflow action is pinned to a commit hash. This opens a pull
+  # request with the new hash and changelog when an action releases.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release before proposing it, so a compromised
+    # release has time to be noticed and pulled.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+"#;
+
 #[cfg(test)]
 fn scaffold_app(name: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     scaffold_app_with_css(name, dir, CssMode::Tailwind)
@@ -2838,11 +2868,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: {CI_USES_CHECKOUT}
+      # This action has no release tags. The pin is the head of its stable
+      # branch, so Dependabot cannot bump it; update it by hand.
+      - uses: {CI_USES_RUST_TOOLCHAIN}
         with:
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@nextest
+      - uses: {CI_USES_INSTALL_ACTION}
+        with:
+          tool: nextest
       - name: Check formatting (crate + slabs/ + jobs/)
         run: |
           cargo fmt --all -- --check
@@ -2864,7 +2898,7 @@ jobs:
           slabs verify ui --time-limit 20s --trace "$BOMBADIL_TRACE"
       - name: Upload Bombadil failure trace
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: {CI_USES_UPLOAD_ARTIFACT}
         with:
           name: bombadil-trace
           path: ${{{{ runner.temp }}}}/bombadil.trace
@@ -2922,6 +2956,7 @@ jobs:
     fs::write(dir.join(".dockerignore"), dockerignore)?;
     fs::write(dir.join("litestream.yml"), litestream_yml)?;
     fs::write(dir.join(".github/workflows/ci.yml"), ci_yml)?;
+    fs::write(dir.join(".github/dependabot.yml"), APP_DEPENDABOT_YML)?;
     fs::write(dir.join("AGENTS.md"), agents_md)?;
     fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
     fs::write(dir.join("tests/bombadil/app.ts"), STARTER_BOMBADIL_SPEC)?;
@@ -13134,6 +13169,7 @@ ENV SLABS_ENV=development
 
         let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(ci.contains("permissions:\n  contents: read"));
+        assert!(app_dir.join(".github/dependabot.yml").is_file());
 
         let agents_md = fs::read_to_string(app_dir.join("AGENTS.md")).unwrap();
         assert!(agents_md.contains(".agents/skills/"));
@@ -13293,14 +13329,82 @@ ENV SLABS_ENV=development
         let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(ci.contains("Build Tailwind CSS v4"));
         assert!(ci.contains("slabs verify ui"));
-        assert!(ci.contains("actions/upload-artifact@v4"));
+        assert_ci_actions_pinned(&ci);
+        assert_dependabot_watches_actions(&app_dir);
 
         let plain_dir = tmp.join("plain_app");
         scaffold_app_with_css("plain_app", &plain_dir, CssMode::Plain).unwrap();
         let plain_ci = fs::read_to_string(plain_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(!plain_ci.contains("Build Tailwind CSS v4"));
         assert!(plain_ci.contains("slabs verify ui"));
+        assert_ci_actions_pinned(&plain_ci);
+        assert_dependabot_watches_actions(&plain_dir);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Asserts that every action in a generated workflow runs from a full
+    /// commit hash, with its version in a trailing comment.
+    fn assert_ci_actions_pinned(ci: &str) {
+        let uses: Vec<&str> = ci
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                line.strip_prefix("- uses: ")
+                    .or_else(|| line.strip_prefix("uses: "))
+            })
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                CI_USES_CHECKOUT,
+                CI_USES_RUST_TOOLCHAIN,
+                CI_USES_INSTALL_ACTION,
+                CI_USES_UPLOAD_ARTIFACT,
+            ]
+        );
+        for action in uses {
+            let (_, pin) = action.split_once('@').unwrap();
+            let (sha, version) = pin.split_once(" # ").unwrap();
+            assert_eq!(sha.len(), 40, "{action}");
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{action}");
+            assert!(!version.is_empty(), "{action}");
+        }
+        assert!(ci.contains("          tool: nextest\n"));
+    }
+
+    fn assert_dependabot_watches_actions(app_dir: &Path) {
+        let dependabot = fs::read_to_string(app_dir.join(".github/dependabot.yml")).unwrap();
+        assert_eq!(dependabot, APP_DEPENDABOT_YML);
+        assert!(dependabot.contains("package-ecosystem: github-actions"));
+        assert!(dependabot.contains("interval: weekly"));
+        assert!(dependabot.contains("default-days: 7"));
+        assert!(dependabot.contains("update-types: [minor, patch]"));
+    }
+
+    #[test]
+    fn development_guide_shows_the_generated_ci_workflow() {
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/src/getting-started/development.md");
+        if !guide.is_file() {
+            // Packaged outside the workspace (for example `cargo publish --verify`).
+            return;
+        }
+        let guide = fs::read_to_string(guide).unwrap();
+        let (_, section) = guide
+            .split_once("## GitHub Actions workflow template")
+            .unwrap();
+        let (_, block) = section.split_once("```yaml\n").unwrap();
+        let (example, _) = block.split_once("```").unwrap();
+
+        let tmp = temp_test_dir("ci_docs");
+        let app_dir = tmp.join("demo_app");
+        scaffold_app("demo_app", &app_dir).unwrap();
+        let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
+        assert_eq!(
+            example, ci,
+            "update the workflow in docs/src/getting-started/development.md"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 

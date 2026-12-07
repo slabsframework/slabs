@@ -52,6 +52,7 @@ my_app/
 ├── .gitignore
 ├── .dockerignore
 └── .github/
+    ├── dependabot.yml
     └── workflows/
         └── ci.yml
 ```
@@ -68,6 +69,7 @@ my_app/
 | `assets/input.css` and `assets/icon.svg` | Hold the Tailwind CSS v4 entry point scanning `../slabs` and the monochrome app icon. Compiled `assets/styles/app.css` stays gitignored. |
 | `public/` | Holds customizable static browser error pages (`404.html`, `422.html`, `500.html`, or any `{status}.html`). Missing files fall back to the built-in pages in `slabs-http`. |
 | `.agents/skills/`, `.claude/skills`, `AGENTS.md`, and `CLAUDE.md` | Provide eight bundled agent skills and root agent instructions for authoring slabs, migrations, reviews, deploys, incident fixes, UI recipes, Bombadil UI verification, and Stateright model checking. |
+| `.github/workflows/ci.yml` and `.github/dependabot.yml` | Run formatting, Clippy, tests, and Bombadil UI checks on every push and pull request. Each action is pinned to a commit hash, and Dependabot proposes new hashes weekly. |
 | `Dockerfile`, `docker-entrypoint.sh`, `litestream.yml`, `.gitignore`, and `.dockerignore` | Configure a multi-stage `cargo-chef` container build with standalone Tailwind CSS v4, non-root privilege drop, Litestream SQLite replication, and clean local and container ignores. |
 
 There is no `routes.rs`, `models/`, `controllers/`, or `services/` directory anywhere in the tree.

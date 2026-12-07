@@ -336,7 +336,7 @@ For production releases, the generated `Dockerfile` downloads the pinned standal
 
 ## GitHub Actions workflow template
 
-`slabs new app` generates a least-privilege `.github/workflows/ci.yml` with `permissions: { contents: read }`:
+`slabs new app` generates a least-privilege `.github/workflows/ci.yml` with `permissions: { contents: read }`. Each action in it runs from a full commit hash, with its version in a trailing comment, so whoever controls an action's repository cannot change what runs in your CI by moving a tag:
 
 ```yaml
 name: CI
@@ -353,11 +353,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # This action has no release tags. The pin is the head of its stable
+      # branch, so Dependabot cannot bump it; update it by hand.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: nextest
       - name: Check formatting (crate + slabs/ + jobs/)
         run: |
           cargo fmt --all -- --check
@@ -387,9 +391,15 @@ jobs:
           slabs verify ui --time-limit 20s --trace "$BOMBADIL_TRACE"
       - name: Upload Bombadil failure trace
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bombadil-trace
           path: ${{ runner.temp }}/bombadil.trace
           if-no-files-found: ignore
+```
+
+It also writes `.github/dependabot.yml`, which checks the pinned actions weekly and opens a pull request with the new hash and changelog when one of them releases. Dependabot waits seven days after each release before proposing it, so a compromised release has time to be noticed and pulled, and it groups minor and patch updates into one pull request. It cannot bump `dtolnay/rust-toolchain`, which publishes no release tags. To update that pin by hand, replace the hash with the head of its `stable` branch:
+
+```bash
+gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha
 ```

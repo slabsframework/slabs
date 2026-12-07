@@ -12,14 +12,22 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
 1. Update `[workspace.package].version` and every internal `slabs-*` version under `[workspace.dependencies]` in `Cargo.toml`.
 2. Update `docs/` (`docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`) and `site/index.html` for the new version, run `sh docs/scripts/sync-crate-docs.sh` to sync `docs/src/` into `crates/slabs/docs/`, and regenerate `crates/slabs/docs/INDEX.md`.
    Also bump the version in the SEO and agent discovery metadata: the JSON-LD `softwareVersion` and `version` fields and the footer in `site/index.html`, "Current release" in `site/llms.txt`, `version` in `site/.well-known/ai-catalog.json`, and the opening paragraph and "Slabs at a glance" table in `docs/src/introduction.md`. Run `git grep -n 'OLD_VERSION' -- site docs/src docs/scripts` to catch stragglers; the only expected hit is the archived-release list in `docs/src/introduction.md`.
-3. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
-4. Run the full verification and dry-run script:
+3. Refresh the actions pinned in the CI workflow that `slabs new app` writes. Every app created from this release starts with these hashes, so they should be current when it ships. For each `CI_USES_*` const in `crates/slabs-cli/src/main.rs`, find the newest tag in the same major version and resolve it to its commit:
+
+   ```bash
+   gh api repos/actions/checkout/git/matching-refs/tags/v4. --paginate --jq '.[].ref'
+   gh api repos/actions/checkout/commits/v4.4.0 --jq .sha
+   ```
+
+   Point `dtolnay/rust-toolchain` at the head of its `stable` branch (`gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha`). Copy the new hashes into the workflow example in `docs/src/getting-started/development.md` and run `sh docs/scripts/sync-crate-docs.sh`; the `development_guide_shows_the_generated_ci_workflow` test fails until the two match.
+4. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
+5. Run the full verification and dry-run script:
 
    ```bash
    mise exec -- sh scripts/publish.sh --dry-run
    ```
 
-5. Commit the version bump, tag the release, and push the tag before `main` so GitHub Pages builds the new versioned docs from the tag:
+6. Commit the version bump, tag the release, and push the tag before `main` so GitHub Pages builds the new versioned docs from the tag:
 
    ```bash
    git commit -am "chore(release): v0.10.0"
