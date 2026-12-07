@@ -247,7 +247,7 @@ let app = SlabsApp::boot(config, &MIGRATOR, collect_slabs(), collect_jobs()).awa
 let app = app.with_schedules(collect_schedules());
 ```
 
-You do not need a custom schedule to purge framework system tables. `SlabsApp::serve` spawns an automatic hourly housekeeping task (`AppCtx::spawn_housekeeping_with_shutdown`) that sweeps expired `slabs_sessions`, `slabs_magic_links`, `slabs_cache`, `slabs_idempotency_keys`, completed `slabs_jobs` older than `SLABS_JOB_RETENTION_DAYS` (default `7`; `0` disables), and stale active `slabs_incidents` (`SLABS_INCIDENT_STALE_DAYS`, default `30`). Call `ctx.run_housekeeping_once().await` directly in tests or maintenance scripts when you need an immediate pass.
+You do not need a custom schedule to purge framework system tables. `SlabsApp::serve` spawns an automatic hourly housekeeping task (`AppCtx::spawn_housekeeping_with_shutdown`) that sweeps expired `slabs_sessions`, `slabs_magic_links`, `slabs_cache`, `slabs_idempotency_keys`, completed `slabs_jobs` older than `SLABS_JOB_RETENTION_DAYS` (default `7`; `0` disables), stale active `slabs_incidents` (`SLABS_INCIDENT_STALE_DAYS`, default `30`), and stale resolved or orphaned `bug_report` blobs in `slabs_blobs` (also gated by `SLABS_INCIDENT_STALE_DAYS`, with a 1-hour grace window for in-flight uploads). Call `ctx.run_housekeeping_once().await` directly in tests or maintenance scripts when you need an immediate pass.
 
 ## Drain jobs synchronously in tests
 

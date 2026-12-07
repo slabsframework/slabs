@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS slabs_blobs (
     scope TEXT,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_slabs_blobs_scope_created ON slabs_blobs(scope, created_at);
 
 CREATE TABLE IF NOT EXISTS slabs_webhooks (
     id TEXT PRIMARY KEY NOT NULL,
@@ -968,6 +969,74 @@ impl Incidents {
         .await?;
         Ok(count)
     }
+
+    /// Partitions attachment `blob_id`s referenced in `slabs_incidents.context_json` into
+    /// `(preserved_blob_ids, stale_resolved_blob_ids)` using `retention_days`.
+    ///
+    /// - `preserved_blob_ids` holds every `blob_id` referenced by an active (`status != 'resolved'`)
+    ///   incident, or by a `resolved` incident whose `last_seen_at` is within `retention_days`.
+    /// - `stale_resolved_blob_ids` holds every `blob_id` referenced by a `resolved` incident older
+    ///   than `retention_days` that is not also in `preserved_blob_ids`.
+    ///
+    /// Passing `0` disables retention pruning and returns empty sets.
+    pub async fn partition_attachment_blobs(
+        &self,
+        retention_days: u64,
+    ) -> SlabResult<(HashSet<String>, HashSet<String>)> {
+        if retention_days == 0 {
+            return Ok((HashSet::new(), HashSet::new()));
+        }
+        let days = i64::try_from(retention_days.min(3650)).unwrap_or(3650);
+        let cutoff_dt = self
+            .clock
+            .now()
+            .checked_sub_signed(chrono::Duration::days(days))
+            .ok_or_else(|| SlabError::internal("incident retention cutoff timestamp overflow"))?;
+        let cutoff = format_utc_micros(cutoff_dt);
+
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT status, last_seen_at, context_json
+             FROM slabs_incidents
+             WHERE context_json LIKE '%blob_id%'",
+        )
+        .fetch_all(self.db.reader())
+        .await?;
+
+        let mut preserved = HashSet::new();
+        let mut stale_resolved = HashSet::new();
+
+        for (status, last_seen_at, context_json) in rows {
+            let blob_ids = extract_attachment_blob_ids(&context_json);
+            if blob_ids.is_empty() {
+                continue;
+            }
+            let is_stale_resolved = status == "resolved" && last_seen_at.as_str() < cutoff.as_str();
+            if is_stale_resolved {
+                stale_resolved.extend(blob_ids);
+            } else {
+                preserved.extend(blob_ids);
+            }
+        }
+
+        stale_resolved.retain(|id| !preserved.contains(id));
+        Ok((preserved, stale_resolved))
+    }
+}
+
+fn extract_attachment_blob_ids(context_json: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(context_json) else {
+        return Vec::new();
+    };
+    let Some(items) = val.get("attachments").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.get("blob_id").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// Target WAL size (~1,000 4 KiB pages) at which the background checkpointer runs `PASSIVE`.

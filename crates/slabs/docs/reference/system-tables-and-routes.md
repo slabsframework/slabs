@@ -14,7 +14,7 @@ This reference lists the twelve framework-owned database tables, the built-in ro
 | `slabs_jobs` | `id` (`job_...`), `job_name`, `queue`, `payload_json`, `status`, `attempts`, `max_attempts`, `run_at`, `locked_until`, `last_error`, `created_at`, `updated_at` | `(status, run_at, created_at)`, `(status, locked_until)`, `(status, updated_at)`, `(created_at DESC)` | `slabs-jobs` |
 | `slabs_cache` | `cache_key` (PRIMARY KEY), `value_text`, `expires_at`, `updated_at` | `(expires_at)` | `slabs-cache` |
 | `slabs_mail_outbox` | `id` (`eml_...`), `from_addr`, `to_addr`, `subject`, `text_body`, `html_body`, `sent_at` | `(sent_at DESC)` | `slabs-mail` |
-| `slabs_blobs` | `id` (`blb_...`), `filename`, `content_type`, `byte_size`, `checksum_sha256`, `storage_key` (UNIQUE), `scope`, `created_at` | Primary key, unique `storage_key` | `slabs-storage` |
+| `slabs_blobs` | `id` (`blb_...`), `filename`, `content_type`, `byte_size`, `checksum_sha256`, `storage_key` (UNIQUE), `scope`, `created_at` | Primary key, unique `storage_key`, `(scope, created_at)` | `slabs-storage` |
 | `slabs_webhooks` | `id` (`whk_...`), `scope_id`, `name`, `url`, `signing_secret`, `subscribed_actions_json`, `active`, `created_at` | `(scope_id, active)` | `slabs-webhooks` |
 | `slabs_webhook_deliveries` | `id`, `webhook_id` (FK `ON DELETE CASCADE`), `action`, `payload_json`, `signature`, `status`, `response_status`, `last_error`, `created_at`, `delivered_at` | `(webhook_id, created_at DESC)` | `slabs-webhooks` |
 | `slabs_idempotency_keys` | `(scope, key)` (composite PRIMARY KEY), `response_json`, `expires_at`, `created_at` | Primary key, `(expires_at)` | `slabs-db` / `slabs-webhooks` |
@@ -23,7 +23,7 @@ This reference lists the twelve framework-owned database tables, the built-in ro
 
 ## Automatic hourly housekeeping
 
-`SlabsApp::serve` spawns `AppCtx::spawn_housekeeping_with_shutdown(&shutdown_rx)` automatically alongside job workers and recurring schedules. Five seconds after startup and every hour (`3600s`) thereafter, it executes `AppCtx::run_housekeeping_once()`, returning a `HousekeepingReport` covering six sweeps:
+`SlabsApp::serve` spawns `AppCtx::spawn_housekeeping_with_shutdown(&shutdown_rx)` automatically alongside job workers and recurring schedules. Five seconds after startup and every hour (`3600s`) thereafter, it executes `AppCtx::run_housekeeping_once()`, returning a `HousekeepingReport` covering seven sweeps:
 
 | Table | Sweep action | Configuration |
 | --- | --- | --- |
@@ -33,6 +33,7 @@ This reference lists the twelve framework-owned database tables, the built-in ro
 | `slabs_idempotency_keys` | Purges expired idempotency keys (`webhooks.purge_expired_idempotency_keys`). | Always active. |
 | `slabs_jobs` | Purges completed (`status = 'done'`) jobs older than retention window (`jobs.purge_completed`). Pending, running, and dead-letter rows are kept. | `SLABS_JOB_RETENTION_DAYS` (default `7`; `0` disables). |
 | `slabs_incidents` | Auto-resolves `open` and `reopened` incidents with no new occurrences in the stale window (`incidents.close_stale`). | `SLABS_INCIDENT_STALE_DAYS` (default `30`; `0` disables). |
+| `slabs_blobs` (`scope = 'bug_report'`) | Deletes stored objects and metadata rows for `bug_report` blobs belonging to `resolved` incidents older than the retention window, plus unreferenced `bug_report` blobs older than a 1-hour grace window (`storage.delete`). Active and recently resolved incident blobs are never deleted. | `SLABS_INCIDENT_STALE_DAYS` (default `30`; `0` disables). |
 
 Individual sweep failures are logged via `tracing::error!` without aborting the remaining sweeps. On `SIGINT` or `SIGTERM`, the housekeeping loop exits cleanly before `Db::checkpoint_and_close()` runs.
 

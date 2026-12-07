@@ -1130,6 +1130,22 @@ impl Storage {
         }
     }
 
+    /// List `(blob_id, created_at)` pairs for all blobs stored under `scope`.
+    ///
+    /// Used by automatic housekeeping to identify stale or orphaned scoped blobs (such as
+    /// `"bug_report"` attachments) without loading blob payloads.
+    pub async fn list_ids_by_scope(&self, scope: &str) -> SlabResult<Vec<(String, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, created_at
+             FROM slabs_blobs
+             WHERE scope = ?",
+        )
+        .bind(scope)
+        .fetch_all(self.db.reader())
+        .await?;
+        Ok(rows)
+    }
+
     /// Delete the `slabs_blobs` row for `blob_id` and remove its backend object on a best-effort basis.
     ///
     /// Validates `storage_key` with [`validate_storage_key`] before touching the filesystem.

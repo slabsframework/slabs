@@ -48,7 +48,7 @@ Available typed builders on `AppConfig`:
 | `with_slow_job_ms(u64)` | `slow_job_ms` | `5000` |
 | `with_incident_notify_email(raw)` | `incident_notify_emails` | Empty (parses one address or comma-/semicolon-separated list; skips invalid entries) |
 | `with_incident_notify_emails(iter)` | `incident_notify_emails` | Empty (validates, lowercases, and deduplicates recipient addresses) |
-| `with_incident_stale_days(u64)` | `incident_stale_days` | `30` (`0` disables auto-close) |
+| `with_incident_stale_days(u64)` | `incident_stale_days` | `30` (`0` disables stale auto-close and `bug_report` blob cleanup) |
 | `with_webhooks_live(bool)` | `webhooks_live` | `false` |
 | `with_webhooks_allow_local(bool)` | `webhooks_allow_local` | `false` |
 | `with_shutdown_timeout_secs(u64)` | `shutdown_timeout_secs` | `15` (bounded HTTP + worker drain on `SIGINT`/`SIGTERM`) |

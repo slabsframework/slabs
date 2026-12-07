@@ -25,7 +25,7 @@ Deduplication and auto-close rules keep the inbox focused on live failures:
 - Repeating an `open` or `reopened` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without creating duplicate rows or sending repeat webhooks or emails.
 - Repeating a `resolved` incident transitions it to `reopened`, clears `resolved_in_sha`, increments `occurrences`, updates `last_seen_at`, and dispatches `incident.reopened` notifications (webhooks and/or email alerts).
 - Querying with `status=active` (the default) returns both `open` and `reopened` rows ordered by `last_seen_at DESC`.
-- Stale auto-close runs as part of `SlabsApp::serve`'s automatic hourly housekeeping task (`AppCtx::run_housekeeping_once`), transitioning any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`.
+- Stale auto-close and attachment cleanup run as part of `SlabsApp::serve`'s automatic hourly housekeeping task (`AppCtx::run_housekeeping_once`), transitioning any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`, and deleting `bug_report`-scoped blobs belonging to stale `resolved` incidents past that retention window (plus unreferenced `bug_report` blobs older than a 1-hour upload grace window). Blobs referenced by active (`open` or `reopened`) incidents or recently resolved incidents are never deleted.
 - Every row in `slabs_incidents` stores `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, and `recent_occurrences_json`. The `/_slabs/incidents` HTTP handlers compute `repro_hint` and `repro_test` dynamically in the JSON response rather than storing them as database columns.
 - Structured `tracing` logs tag HTTP failures, panics, slow routes, and job errors with `slab_file = "<source_file>"` so log aggregation and `slabs_incidents` share the same file key.
 
@@ -58,7 +58,7 @@ This command creates `slabs/support/report_bug.rs` without editing any existing 
 
 - Renders a zero-JS HTML/HTMX multipart form accepting a bug description and up to 3 attachments (`PNG`, `JPEG`, `WebP`, `GIF`, `TXT`, or `LOG`; 5 MiB per file, 10 MiB total, 11 MiB route body cap) with clear inline format and size hints.
 - Verifies uploaded attachment magic bytes server-side (PNG, JPEG, GIF87a/GIF89a, RIFF/WEBP, and valid NUL-free UTF-8 text) before writing to storage, and rate-limits submissions to 5 reports per 15 minutes per IP and per user.
-- Stores uploaded attachments safely with `ctx.storage.put_scoped("bug_report", ...)` so each blob is scoped to bug reports and served with sandboxed headers.
+- Stores uploaded attachments safely with `ctx.storage.put_scoped("bug_report", ...)` so each blob is scoped to bug reports, served with sandboxed headers, and automatically reclaimed after the incident is resolved past `SLABS_INCIDENT_STALE_DAYS`.
 - Captures the authenticated `user_id` on the server, a sanitized `Referer` path, and the `User-Agent` header without trusting client-supplied identity fields.
 - Records a `user_bug_report` incident directly into `ctx.incidents` (automatically triggering configured incident webhooks and `SLABS_INCIDENT_NOTIFY_EMAIL` alerts) with the stored attachment blob IDs attached to the incident payload.
 - Includes co-located `#[cfg(test)] mod tests` verifying authentication, magic-byte verification, video rejection, per-file and total size caps, rate limiting, attachment uploads, and incident persistence.
@@ -81,7 +81,7 @@ Tune slow-operation and stale-incident thresholds with environment variables:
 | --- | --- | --- |
 | `SLABS_SLOW_REQUEST_MS` | `500` | Records a `slow_request` incident when a non-streaming HTTP request meets or exceeds this duration in milliseconds. Excludes `/_slabs/*`, SSE, and WebSocket upgrades. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Records a `slow_job` incident when a background job meets or exceeds this duration in milliseconds. |
-| `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no occurrences for this many days. Set to `0` to disable stale auto-close. |
+| `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no occurrences for this many days and cleans up `bug_report` blobs belonging to resolved incidents older than this window (plus unreferenced `bug_report` blobs older than 1 hour). Set to `0` to disable both. |
 
 ### 2. Assert indexed query plans in co-located tests
 

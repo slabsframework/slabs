@@ -38,7 +38,7 @@ When a container receives `SIGINT` or `SIGTERM`, `SlabsApp::serve` marks the rea
 
 - Deletes expired rows from `slabs_sessions`, `slabs_magic_links`, `slabs_cache`, and `slabs_idempotency_keys`.
 - Purges completed (`status = 'done'`) rows from `slabs_jobs` older than `SLABS_JOB_RETENTION_DAYS` days (default `7`; set `0` to disable pruning while keeping pending, running, and dead-letter rows intact).
-- Auto-resolves stale `open` and `reopened` rows in `slabs_incidents` after `SLABS_INCIDENT_STALE_DAYS` days without new occurrences (default `30`; set `0` to disable).
+- Auto-resolves stale `open` and `reopened` rows in `slabs_incidents` after `SLABS_INCIDENT_STALE_DAYS` days without new occurrences (default `30`; set `0` to disable), and deletes `bug_report`-scoped blobs belonging to stale `resolved` incidents past that window (plus unreferenced `bug_report` blobs older than 1 hour) while preserving active and recently resolved incident attachments.
 
 ## Generate deployment configs with `slabs deploy init`
 

@@ -993,7 +993,7 @@ impl AppCtx {
 
     /// Runs one pass of automatic system-table maintenance, sweeping expired sessions,
     /// expired magic links, expired cache entries, expired webhook idempotency keys,
-    /// old completed jobs, and stale active incidents.
+    /// old completed jobs, stale active incidents, and stale or orphaned `bug_report` blobs.
     ///
     /// Individual sweep failures are logged without aborting the remaining sweeps.
     pub async fn run_housekeeping_once(&self) -> HousekeepingReport {
@@ -1044,6 +1044,15 @@ impl AppCtx {
                     tracing::error!(error = %err, "housekeeping failed to close stale incidents");
                 }
             }
+            match self.cleanup_stale_bug_report_blobs().await {
+                Ok(n) => report.purged_bug_report_blobs = n,
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "housekeeping failed to clean stale bug_report blobs"
+                    );
+                }
+            }
         }
 
         if report.total() > 0 {
@@ -1054,11 +1063,64 @@ impl AppCtx {
                 expired_idempotency_keys = report.expired_idempotency_keys,
                 purged_jobs = report.purged_jobs,
                 closed_stale_incidents = report.closed_stale_incidents,
+                purged_bug_report_blobs = report.purged_bug_report_blobs,
                 "system table housekeeping sweep completed"
             );
         }
 
         report
+    }
+
+    async fn cleanup_stale_bug_report_blobs(&self) -> SlabResult<u64> {
+        const BUG_REPORT_ORPHAN_GRACE_HOURS: i64 = 1;
+
+        let retention_days = self.config.incident_stale_days;
+        if retention_days == 0 {
+            return Ok(0);
+        }
+
+        let blobs = self.storage.list_ids_by_scope("bug_report").await?;
+        if blobs.is_empty() {
+            return Ok(0);
+        }
+
+        let (preserved, stale_resolved) = self
+            .incidents
+            .partition_attachment_blobs(retention_days)
+            .await?;
+
+        let grace_cutoff_dt = self
+            .clock
+            .now()
+            .checked_sub_signed(chrono::Duration::hours(BUG_REPORT_ORPHAN_GRACE_HOURS))
+            .ok_or_else(|| {
+                SlabError::internal("orphan bug_report blob cutoff timestamp overflow")
+            })?;
+        let grace_cutoff = grace_cutoff_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
+
+        let mut deleted = 0u64;
+        for (blob_id, created_at) in blobs {
+            if preserved.contains(&blob_id) {
+                continue;
+            }
+            let eligible =
+                stale_resolved.contains(&blob_id) || created_at.as_str() < grace_cutoff.as_str();
+            if !eligible {
+                continue;
+            }
+            match self.storage.delete(&blob_id).await {
+                Ok(()) => deleted += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        blob_id = %blob_id,
+                        error = %err,
+                        "housekeeping failed to delete stale bug_report blob"
+                    );
+                }
+            }
+        }
+
+        Ok(deleted)
     }
 
     /// Spawn a background housekeeping task that runs 5 seconds after startup and every hour
@@ -1116,6 +1178,8 @@ pub struct HousekeepingReport {
     pub purged_jobs: u64,
     /// Stale active incidents auto-resolved in `slabs_incidents`.
     pub closed_stale_incidents: u64,
+    /// Stale or orphaned `bug_report`-scoped blobs deleted from `slabs_blobs` and object storage.
+    pub purged_bug_report_blobs: u64,
 }
 
 impl HousekeepingReport {
@@ -1128,6 +1192,7 @@ impl HousekeepingReport {
             + self.expired_idempotency_keys
             + self.purged_jobs
             + self.closed_stale_incidents
+            + self.purged_bug_report_blobs
     }
 }
 
@@ -5493,6 +5558,339 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert!(ctx_invalid.mail.list_sent(10).await.unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_cleans_stale_and_orphaned_bug_report_blobs_safely() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_bug_blob_cleanup_{}",
+            slabs_core::id::new("test")
+        ));
+        let config = AppConfig::for_test("housekeep_blobs", storage_dir.clone())
+            .with_incident_stale_days(30);
+        let ctx = AppCtx::connect(config).await.unwrap();
+        ctx.db.init_system_tables().await.unwrap();
+
+        let old_incident_ts =
+            (Utc::now() - chrono::Duration::days(60)).to_rfc3339_opts(SecondsFormat::Micros, true);
+        let recent_incident_ts =
+            (Utc::now() - chrono::Duration::days(5)).to_rfc3339_opts(SecondsFormat::Micros, true);
+        let old_orphan_ts =
+            (Utc::now() - chrono::Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Micros, true);
+
+        let open_blob = ctx
+            .storage
+            .put_scoped("bug_report", "open.png", Some("image/png"), b"open")
+            .await
+            .unwrap();
+        let reopened_blob = ctx
+            .storage
+            .put_scoped("bug_report", "reopened.png", Some("image/png"), b"reopened")
+            .await
+            .unwrap();
+        let recent_resolved_blob = ctx
+            .storage
+            .put_scoped(
+                "bug_report",
+                "recent.png",
+                Some("image/png"),
+                b"recent-resolved",
+            )
+            .await
+            .unwrap();
+        let stale_resolved_blob = ctx
+            .storage
+            .put_scoped(
+                "bug_report",
+                "stale.png",
+                Some("image/png"),
+                b"stale-resolved",
+            )
+            .await
+            .unwrap();
+        let shared_blob = ctx
+            .storage
+            .put_scoped("bug_report", "shared.png", Some("image/png"), b"shared")
+            .await
+            .unwrap();
+        let old_orphan_blob = ctx
+            .storage
+            .put_scoped(
+                "bug_report",
+                "orphan_old.txt",
+                Some("text/plain"),
+                b"orphan",
+            )
+            .await
+            .unwrap();
+        let fresh_orphan_blob = ctx
+            .storage
+            .put_scoped(
+                "bug_report",
+                "orphan_fresh.txt",
+                Some("text/plain"),
+                b"in-flight",
+            )
+            .await
+            .unwrap();
+        let app_blob = ctx
+            .storage
+            .put(
+                "logo.png",
+                Some("image/png"),
+                Bytes::from_static(b"app-upload"),
+            )
+            .await
+            .unwrap();
+
+        // Backdate old orphan and app blob timestamps
+        sqlx::query("UPDATE slabs_blobs SET created_at = ? WHERE id IN (?, ?)")
+            .bind(&old_orphan_ts)
+            .bind(&old_orphan_blob.id)
+            .bind(&app_blob.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        // Active open incident referencing open_blob and shared_blob
+        let (open_inc, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: Some("/dashboard".into()),
+                status_code: None,
+                error_message: "Active open bug".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [
+                        { "blob_id": open_blob.id },
+                        { "blob_id": shared_blob.id }
+                    ]
+                }),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+
+        // Active reopened incident referencing reopened_blob
+        let (reopened_inc, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: Some("/billing".into()),
+                status_code: None,
+                error_message: "Reopened bug".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [{ "blob_id": reopened_blob.id }]
+                }),
+                git_sha: None,
+                custom_fingerprint: Some("reopened-fp".into()),
+            })
+            .await
+            .unwrap();
+        assert!(ctx.incidents.resolve(&reopened_inc.id, None).await.unwrap());
+        let (reopened_again, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: Some("/billing".into()),
+                status_code: None,
+                error_message: "Reopened bug".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [{ "blob_id": reopened_blob.id }]
+                }),
+                git_sha: None,
+                custom_fingerprint: Some("reopened-fp".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reopened_again.status, "reopened");
+
+        // Recently resolved incident (5 days ago, inside 30-day window)
+        let (recent_inc, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: None,
+                status_code: None,
+                error_message: "Recent resolved bug".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [{ "blob_id": recent_resolved_blob.id }]
+                }),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(ctx.incidents.resolve(&recent_inc.id, None).await.unwrap());
+        sqlx::query("UPDATE slabs_incidents SET last_seen_at = ? WHERE id = ?")
+            .bind(&recent_incident_ts)
+            .bind(&recent_inc.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        // Stale resolved incident (60 days ago, past 30-day window) referencing stale_resolved_blob + shared_blob
+        let (stale_inc, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: None,
+                status_code: None,
+                error_message: "Stale resolved bug".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [
+                        { "blob_id": stale_resolved_blob.id },
+                        { "blob_id": shared_blob.id }
+                    ]
+                }),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(ctx.incidents.resolve(&stale_inc.id, None).await.unwrap());
+        sqlx::query("UPDATE slabs_incidents SET last_seen_at = ? WHERE id = ?")
+            .bind(&old_incident_ts)
+            .bind(&stale_inc.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let _ = open_inc;
+
+        let report = ctx.run_housekeeping_once().await;
+        assert_eq!(report.purged_bug_report_blobs, 2);
+        assert_eq!(report.closed_stale_incidents, 0);
+
+        // Deleted blobs: both DB row and stored file on disk are removed
+        for deleted in [&stale_resolved_blob, &old_orphan_blob] {
+            assert!(ctx
+                .storage
+                .get_scoped(&deleted.id, Some("bug_report"))
+                .await
+                .unwrap()
+                .is_none());
+            assert!(
+                !storage_dir.join(&deleted.storage_key).exists(),
+                "expected deleted blob file {} to be removed",
+                deleted.storage_key
+            );
+        }
+
+        // Preserved bug_report blobs: both DB row and stored file remain intact
+        for preserved in [
+            &open_blob,
+            &reopened_blob,
+            &recent_resolved_blob,
+            &shared_blob,
+            &fresh_orphan_blob,
+        ] {
+            assert!(ctx
+                .storage
+                .get_scoped(&preserved.id, Some("bug_report"))
+                .await
+                .unwrap()
+                .is_some());
+            assert!(storage_dir.join(&preserved.storage_key).exists());
+        }
+
+        // Unscoped app blob is untouched
+        assert!(ctx
+            .storage
+            .get_scoped(&app_blob.id, None)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(storage_dir.join(&app_blob.storage_key).exists());
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_skips_bug_report_blob_cleanup_when_stale_days_is_zero() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_bug_blob_disabled_{}",
+            slabs_core::id::new("test")
+        ));
+        let config = AppConfig::for_test("housekeep_blobs_off", storage_dir.clone())
+            .with_incident_stale_days(0);
+        let ctx = AppCtx::connect(config).await.unwrap();
+        ctx.db.init_system_tables().await.unwrap();
+
+        let old_ts = "2020-01-01T00:00:00.000000Z";
+        let stale_blob = ctx
+            .storage
+            .put_scoped("bug_report", "stale.png", Some("image/png"), b"stale")
+            .await
+            .unwrap();
+        let orphan_blob = ctx
+            .storage
+            .put_scoped("bug_report", "orphan.txt", Some("text/plain"), b"orphan")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE slabs_blobs SET created_at = ? WHERE id IN (?, ?)")
+            .bind(old_ts)
+            .bind(&stale_blob.id)
+            .bind(&orphan_blob.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let (inc, _) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: None,
+                status_code: None,
+                error_message: "Old resolved report".into(),
+                detail: None,
+                context_json: json!({
+                    "attachments": [{ "blob_id": stale_blob.id }]
+                }),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(ctx.incidents.resolve(&inc.id, None).await.unwrap());
+        sqlx::query("UPDATE slabs_incidents SET last_seen_at = ? WHERE id = ?")
+            .bind(old_ts)
+            .bind(&inc.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let report = ctx.run_housekeeping_once().await;
+        assert_eq!(report.closed_stale_incidents, 0);
+        assert_eq!(report.purged_bug_report_blobs, 0);
+        assert!(ctx
+            .storage
+            .get_scoped(&stale_blob.id, Some("bug_report"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(ctx
+            .storage
+            .get_scoped(&orphan_blob.id, Some("bug_report"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(storage_dir.join(&stale_blob.storage_key).exists());
+        assert!(storage_dir.join(&orphan_blob.storage_key).exists());
 
         let _ = std::fs::remove_dir_all(&storage_dir);
     }

@@ -131,7 +131,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_RUN_JOB_PAYLOAD` | `{}` | JSON payload passed to `SLABS_RUN_JOB`. |
 | `SLABS_SHUTDOWN_TIMEOUT_SECS` | `15` | Maximum total seconds to drain in-flight HTTP requests and background workers on `SIGINT`/`SIGTERM` (after signaling active SSE/WebSocket streams to close) before checkpointing SQLite and exiting. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Background job latency threshold in milliseconds for recording `slow_job` incidents. |
-| `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days during automatic hourly housekeeping. Set to `0` to disable stale auto-close. |
+| `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days during automatic hourly housekeeping, and deletes `bug_report`-scoped blobs belonging to stale `resolved` incidents past this window (plus unreferenced `bug_report` blobs older than 1 hour). Set to `0` to disable both. |
 | `SLABS_INCIDENT_NOTIFY_EMAIL` | Unset | Email address or comma-/semicolon-separated list of recipient addresses notified via `ctx.mail` on `incident.opened` and `incident.reopened` (covers runtime crashes, slow routes/jobs, and `user_bug_report` incidents). Invalid entries are logged and skipped. |
 | `SLABS_INCIDENT_WEBHOOK_URL` | Unset | Outbound webhook URL notified on `incident.opened`, `incident.reopened`, and `incident.resolved` (`slabs.incident.v1`). |
 | `SLABS_INCIDENT_WEBHOOK_SECRET` | Unset | HMAC-SHA256 signing secret used to emit `X-Slabs-Signature: sha256=<hex>` on incident webhooks. |

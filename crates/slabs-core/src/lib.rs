@@ -59,7 +59,7 @@
 //! - `SLABS_INCIDENT_WEBHOOK_URL`: optional outbound webhook URL notified when a new or re-opened runtime incident is recorded or resolved.
 //! - `SLABS_INCIDENT_WEBHOOK_SECRET`: optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`X-Slabs-Signature: sha256=<hex>`).
 //! - `SLABS_INCIDENT_NOTIFY_EMAIL`: optional email address or comma/semicolon-separated list of addresses notified via `ctx.mail` on `incident.opened` and `incident.reopened`.
-//! - `SLABS_INCIDENT_STALE_DAYS`: number of days after which inactive `"open"` or `"reopened"` runtime incidents are auto-resolved (`0` disables auto-closing). Defaults to `30`.
+//! - `SLABS_INCIDENT_STALE_DAYS`: number of days after which inactive `"open"` or `"reopened"` runtime incidents are auto-resolved and stale resolved `bug_report` blobs are cleaned up (`0` disables both). Defaults to `30`.
 //!
 //! # Invariants
 //!
@@ -835,7 +835,7 @@ pub struct AppConfig {
     /// Optional recipient email addresses notified on `incident.opened` and `incident.reopened` (`SLABS_INCIDENT_NOTIFY_EMAIL`).
     #[serde(default, skip_serializing)]
     pub incident_notify_emails: Vec<String>,
-    /// Days of inactivity before active runtime incidents are auto-resolved (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables auto-closing).
+    /// Days of inactivity before active runtime incidents are auto-resolved and stale resolved `bug_report` blobs are cleaned up (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables both).
     pub incident_stale_days: u64,
     /// Graceful shutdown connection drain timeout in seconds before forcing exit (`SLABS_SHUTDOWN_TIMEOUT_SECS`, default `15`).
     pub shutdown_timeout_secs: u64,
@@ -1374,7 +1374,7 @@ impl AppConfig {
         self
     }
 
-    /// Override how many days inactive incidents stay open before automatic housekeeping closes them (`0` disables auto-closing).
+    /// Override how many days inactive incidents stay open before automatic housekeeping closes them (`0` disables auto-closing and stale `bug_report` blob cleanup).
     #[must_use]
     pub fn with_incident_stale_days(mut self, incident_stale_days: u64) -> Self {
         self.incident_stale_days = incident_stale_days;
