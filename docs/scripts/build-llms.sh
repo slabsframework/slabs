@@ -142,8 +142,8 @@ normalize_book_toml() {
         -e "s|site-url = \"/slabs-docs/\"|site-url = \"$site_url\"|" \
         -e "s|site-url = \"/slabs/docs/\"|site-url = \"$site_url\"|" \
         -e 's|^git-repository-url = .*|git-repository-url = "https://github.com/slabsframework/slabs"|' \
-        -e 's|^title = "Slabs Documentation"$|title = "Docs \& Guides"|' \
-        -e 's|^title = "Documentation"$|title = "Docs \& Guides"|' \
+        -e 's|^title = "Docs \& Guides"$|title = "Slabs Documentation"|' \
+        -e 's|^title = "Documentation"$|title = "Slabs Documentation"|' \
         -e '/^edit-url-template = /d' \
         "$toml_file" > "$toml_file.tmp"
     mv "$toml_file.tmp" "$toml_file"

@@ -1,6 +1,6 @@
 [book]
-title = "Docs & Guides"
-description = "Documentation for Slabs, a batteries-included Rust web framework built for parallel AI agents and humans."
+title = "Slabs Documentation"
+description = "Official documentation for Slabs, an MIT-licensed full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX for parallel AI agents and humans."
 authors = ["Sebastian Sogamoso"]
 language = "en"
 src = "src"
