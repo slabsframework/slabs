@@ -17,6 +17,7 @@ members = [
     "crates/slabs-test",
     "crates/slabs",
     "crates/slabs-cli",
+    "evals/ui",
 ]
 
 [workspace.package]

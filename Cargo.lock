@@ -2541,6 +2541,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "slabs-ui-eval"
+version = "0.15.3"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "ulid",
+ "url",
+]
+
+[[package]]
 name = "slabs-webhooks"
 version = "0.15.3"
 dependencies = [

@@ -1,14 +1,15 @@
 # Evaluate Slabs UI guidance
 
 This harness compares generated UI **behavior** with and without `build-ui` guidance.
-It uses Python 3.10+ standard-library code, Rust, and an installed Chromium browser;
-it does not install or invoke Node, npm, Playwright, or an agent provider. It runs on
-macOS and Linux. Set `CHROME_BIN` if Chrome/Chromium is not found automatically.
-Cargo needs the normal Slabs dependencies available locally or registry access.
+It is a pure-Rust (`publish = false`) workspace crate (`slabs-ui-eval`) using an
+installed Chromium browser; it does not install or invoke Python, Node, npm,
+Playwright, or an agent provider. It runs on macOS and Linux. Set `CHROME_BIN` if
+Chrome/Chromium is not found automatically. Cargo needs the normal Slabs dependencies
+available locally or registry access.
 
 Four deliberately bounded tasks cover a keyboard-operated dialog, server validation,
 responsive navigation, and an SSE list. Trial markup is compiled through `slabs-html`
-and Maud. A local Python server supplies genuine 422/200 form responses and SSE
+and Maud. A local Axum server supplies genuine 422/200 form responses and SSE
 frames. This isolates frontend guidance from unrelated authentication/database work;
 it is not an evaluation of complete Slabs applications or backend correctness.
 
@@ -17,8 +18,8 @@ it is not an evaluation of complete Slabs applications or backend correctness.
 First calibrate the grader against complete implementations and incomplete baselines:
 
 ```sh
-python3 -m unittest discover -s evals/ui -p 'test_*.py'
-python3 evals/ui/run.py calibrate /tmp/slabs-ui-calibration
+cargo test -p slabs-ui-eval
+cargo run -p slabs-ui-eval -- calibrate /tmp/slabs-ui-calibration
 ```
 
 Use a new output directory each run. Calibration succeeds only when all four golden
@@ -30,9 +31,9 @@ Golden code is authored test material, not an agent result.
 Prepare paired trials (one sample means eight isolated trial directories):
 
 ```sh
-python3 evals/ui/run.py prepare /tmp/slabs-ui-trials --samples 3
+cargo run -p slabs-ui-eval -- prepare /tmp/slabs-ui-trials --samples 3
 # Or one task first:
-python3 evals/ui/run.py prepare /tmp/slabs-dialog-trials --task dialog
+cargo run -p slabs-ui-eval -- prepare /tmp/slabs-dialog-trials --task dialog
 ```
 
 For each directory, start a **fresh agent session** with no conversation history and
@@ -59,9 +60,9 @@ models or claiming an effectiveness result.
 After generation, grade each trial independently:
 
 ```sh
-python3 evals/ui/run.py grade /tmp/slabs-dialog-trials/dialog-0-guided
-python3 evals/ui/run.py grade /tmp/slabs-dialog-trials/dialog-0-unguided
-python3 evals/ui/run.py report /tmp/slabs-dialog-trials
+cargo run -p slabs-ui-eval -- grade /tmp/slabs-dialog-trials/dialog-0-guided
+cargo run -p slabs-ui-eval -- grade /tmp/slabs-dialog-trials/dialog-0-unguided
+cargo run -p slabs-ui-eval -- report /tmp/slabs-dialog-trials
 ```
 
 `grade` exits nonzero on failures and writes `result.json`, including every browser
