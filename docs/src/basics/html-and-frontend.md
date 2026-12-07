@@ -44,7 +44,7 @@ let page = html::Page::new("Store", body)
     .render();
 ```
 
-`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, use `email_layout("Order confirmed", body)` to wrap Maud markup in a responsive 600px inline-styled email card with zero external CSS or JavaScript.
+`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, wrap Maud markup in `email_layout("Order confirmed", body)` and render clickable absolute links with `email_cta("View order", &url)` and `email_link("Unsubscribe", &unsub_url)` (which reject relative paths and non-HTTP schemes; use `resolve_email_url(&ctx.public_base_url(None), path)` to upgrade relative paths first).
 
 ### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
 
@@ -145,7 +145,7 @@ Slabs intentionally avoids an implicit default layout that wraps HTML responses 
 Two `slabs-html` helpers prevent common frontend injection and redirect bugs:
 
 - `json_script("boot-data", &payload)?` serializes structured data into `<script type="application/json" id="boot-data">` and escapes `<`, `>`, `&`, U+2028, and U+2029 so user strings cannot break out of the script tag.
-- `htmx::redirect(path)` and `htmx::flash_redirect(...)` verify that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Call `redirect_external(url)` when an endpoint intentionally redirects to another origin.
+- `htmx::redirect(path)` and `htmx::flash_redirect(...)` verify that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Call `safe_return_path(raw, fallback)` to sanitize user-supplied `next` parameters, and `redirect_external(url)` when an endpoint intentionally redirects to another origin.
 
 ## Progressive rendering with `htmx::is_htmx`
 
@@ -212,7 +212,7 @@ Choose the representation that matches the application type rather than duplicat
 
 Slabs defaults to **Baseline Widely Available** features for essential interactions. An application may document a different browser target in `AGENTS.md`. Newer capabilities must use feature detection (`@supports` or JavaScript capability checks) and retain a usable fallback. Browser versions and compatibility data change; review the dated support notes when adopting or updating a recipe.
 
-The bundled `.agents/skills/build-ui/SKILL.md` provides focused recipes for dialogs, accessible form validation, responsive navigation, responsive tables, and HTMX/SSE live updates. Read only the relevant recipe. Examples use Maud and app-owned external CSS/JavaScript, with no npm tooling or mandatory new runtime dependencies. Start from `Page::bare` or disable unused vendor libraries when a page needs less JavaScript.
+The bundled `.agents/skills/build-ui/SKILL.md` provides focused recipes for dialogs, accessible form validation, disclosure popover menus, responsive navigation, responsive tables, and HTMX/SSE live updates. Read only the relevant recipe. Examples use Maud and app-owned external CSS/JavaScript, with no npm tooling or mandatory new runtime dependencies. Start from `Page::bare` or disable unused vendor libraries when a page needs less JavaScript.
 
 Native elements provide a foundation, but the application still owns accessible labels, focus restoration, error associations, and announcements after partial updates. Keep ordinary form submission and navigation usable when enhancement is unavailable. Render server validation errors with stable IDs and associate the input using `aria-describedby` or `aria-errormessage`; an alert alone does not establish that relationship.
 

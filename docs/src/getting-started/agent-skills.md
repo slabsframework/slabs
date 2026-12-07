@@ -82,7 +82,7 @@ Add a new skill only for a repeatable, multi-step procedure with clear verificat
 
 ## Focused UI guidance
 
-`build-ui/SKILL.md` routes to six supporting files: browser support, dialogs, forms, navigation, tables, and live updates. Read the support policy and only the recipes relevant to the change. Each recipe includes Maud markup, browser behavior, HTMX lifecycle considerations, and observable checks. The files are bundled with the CLI for offline use; no Node or npm installer is needed.
+`build-ui/SKILL.md` routes to seven supporting files: browser support, dialogs, forms, menus, navigation, tables, and live updates. Read the support policy and only the recipes relevant to the change. Each recipe includes Maud markup, browser behavior, HTMX lifecycle considerations, and observable checks. The files are bundled with the CLI for offline use; no Node or npm installer is needed.
 
 `slabs skills sync` refreshes the framework-owned reference files as well as skill entrypoints. It preserves additional app-owned files, custom skills, `AGENTS.md`, and existing browser specifications. `slabs skills sync --check` and `slabs doctor` detect missing or stale reference files too. If an app customizes a bundled recipe, copy it to an app-owned filename before syncing.
 

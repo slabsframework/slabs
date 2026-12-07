@@ -89,6 +89,18 @@ impl TestApp {
         slabs: Vec<SlabDef>,
         job_defs: Vec<JobDef>,
     ) -> Self {
+        Self::boot_with_config(app_name, migrator, slabs, job_defs, |cfg| cfg).await
+    }
+
+    /// Boot an isolated test app while customizing its [`AppConfig`] without mutating process-wide
+    /// environment variables (for example, `.with_public_url(...)` or `.with_trust_proxy(true)`).
+    pub async fn boot_with_config(
+        app_name: &str,
+        migrator: &Migrator,
+        slabs: Vec<SlabDef>,
+        job_defs: Vec<JobDef>,
+        configure: impl FnOnce(AppConfig) -> AppConfig,
+    ) -> Self {
         let temp_dir = std::env::temp_dir().join(format!("slabs_test_{}", id::new("dir")));
         std::fs::create_dir_all(&temp_dir).expect("failed to create test storage dir");
         #[cfg(unix)]
@@ -98,7 +110,7 @@ impl TestApp {
                 .expect("failed to set test storage dir permissions");
         }
 
-        let config = AppConfig::for_test(app_name, temp_dir.clone());
+        let config = configure(AppConfig::for_test(app_name, temp_dir.clone()));
         let ctx = AppCtx::connect(config)
             .await
             .expect("failed to connect test AppCtx");
@@ -368,13 +380,24 @@ impl TestApp {
             .expect("failed to run job");
     }
 
-    /// Return up to 100 emails captured by the in-process test mailer.
+    /// Return up to 100 emails captured by the in-process test mailer, ordered newest-first.
     pub async fn sent_emails(&self) -> Vec<SentEmail> {
         self.ctx
             .mail
             .list_sent(100)
             .await
             .expect("failed to list sent emails")
+    }
+
+    /// Return the most recently captured email from the in-process test mailer, if any.
+    pub async fn last_sent_email(&self) -> Option<SentEmail> {
+        self.ctx
+            .mail
+            .list_sent(1)
+            .await
+            .expect("failed to list sent emails")
+            .into_iter()
+            .next()
     }
 
     /// Advance this test app's injectable [`slabs_core::Clock`] by `delta`.
@@ -941,5 +964,46 @@ mod tests {
             redacted,
             r#"<link href="/assets/<HASH>/styles/app.css"><div data-user="usr_<ULID>" data-at="<TIMESTAMP>">HELLO_WORLD_KEEP_ME</div>"#
         );
+    }
+
+    #[tokio::test]
+    async fn boot_with_config_and_last_sent_email_isolate_custom_settings() {
+        let app = TestApp::boot_with_config("cfg_test", &empty_migrator(), vec![], vec![], |cfg| {
+            cfg.with_public_url("https://beaconprobes.com/")
+        })
+        .await;
+
+        assert_eq!(
+            app.ctx.public_url(None, "/confirm?id=sub_1"),
+            "https://beaconprobes.com/confirm?id=sub_1"
+        );
+        assert!(app.last_sent_email().await.is_none());
+
+        app.ctx
+            .mail
+            .send(slabs_mail::Email {
+                from: String::new(),
+                to: "first@example.com".into(),
+                subject: "First".into(),
+                text_body: "one".into(),
+                html_body: None,
+            })
+            .await
+            .unwrap();
+        app.ctx
+            .mail
+            .send(slabs_mail::Email {
+                from: String::new(),
+                to: "second@example.com".into(),
+                subject: "Second".into(),
+                text_body: "two".into(),
+                html_body: None,
+            })
+            .await
+            .unwrap();
+
+        let last = app.last_sent_email().await.expect("last sent email");
+        assert_eq!(last.subject, "Second");
+        assert_eq!(last.to_addr, "second@example.com");
     }
 }

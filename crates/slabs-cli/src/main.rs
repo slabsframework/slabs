@@ -2753,6 +2753,11 @@ const BUNDLED_SKILL_RESOURCES: &[(&str, &str, &str)] = &[
     ),
     (
         "build-ui",
+        "references/menus.md",
+        include_str!("../skills/build-ui/references/menus.md"),
+    ),
+    (
+        "build-ui",
         "references/navigation.md",
         include_str!("../skills/build-ui/references/navigation.md"),
     ),
