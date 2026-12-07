@@ -2432,6 +2432,7 @@ dependencies = [
  "hmac",
  "http",
  "http-body-util",
+ "maud",
  "reqwest",
  "serde",
  "serde_json",

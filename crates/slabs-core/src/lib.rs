@@ -58,6 +58,7 @@
 //! - `SLABS_GIT_SHA`: optional deployment commit SHA attached to recorded runtime incidents.
 //! - `SLABS_INCIDENT_WEBHOOK_URL`: optional outbound webhook URL notified when a new or re-opened runtime incident is recorded or resolved.
 //! - `SLABS_INCIDENT_WEBHOOK_SECRET`: optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`X-Slabs-Signature: sha256=<hex>`).
+//! - `SLABS_INCIDENT_NOTIFY_EMAIL`: optional email address or comma/semicolon-separated list of addresses notified via `ctx.mail` on `incident.opened` and `incident.reopened`.
 //! - `SLABS_INCIDENT_STALE_DAYS`: number of days after which inactive `"open"` or `"reopened"` runtime incidents are auto-resolved (`0` disables auto-closing). Defaults to `30`.
 //!
 //! # Invariants
@@ -484,20 +485,7 @@ impl Validate {
     /// Rejects ASCII control characters, whitespace, values longer than 254 bytes, and
     /// requires a non-empty local part before `@` and a domain containing `.` after `@`.
     pub fn email(&mut self, field: impl Into<String>, value: &str) -> &mut Self {
-        let trimmed = value.trim();
-        let valid = !trimmed.is_empty()
-            && trimmed.len() <= 254
-            && !has_ascii_control(value)
-            && !trimmed.chars().any(char::is_whitespace)
-            && trimmed.split_once('@').is_some_and(|(local, domain)| {
-                !local.is_empty()
-                    && !domain.is_empty()
-                    && !domain.contains('@')
-                    && domain.contains('.')
-                    && !domain.starts_with('.')
-                    && !domain.ends_with('.')
-            });
-        if !valid {
+        if !is_valid_email_address(value) {
             self.push(field, "must be a valid email address");
         }
         self
@@ -575,6 +563,23 @@ impl Validate {
 
 fn has_ascii_control(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn is_valid_email_address(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 254
+        && !has_ascii_control(value)
+        && !trimmed.chars().any(char::is_whitespace)
+        && trimmed.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !domain.contains("..")
+        })
 }
 
 fn parse_bool_env(key: &str) -> Option<bool> {
@@ -827,6 +832,9 @@ pub struct AppConfig {
     /// Optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`SLABS_INCIDENT_WEBHOOK_SECRET`).
     #[serde(default, skip_serializing)]
     pub incident_webhook_secret: Option<String>,
+    /// Optional recipient email addresses notified on `incident.opened` and `incident.reopened` (`SLABS_INCIDENT_NOTIFY_EMAIL`).
+    #[serde(default, skip_serializing)]
+    pub incident_notify_emails: Vec<String>,
     /// Days of inactivity before active runtime incidents are auto-resolved (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables auto-closing).
     pub incident_stale_days: u64,
     /// Graceful shutdown connection drain timeout in seconds before forcing exit (`SLABS_SHUTDOWN_TIMEOUT_SECS`, default `15`).
@@ -849,6 +857,11 @@ impl fmt::Debug for AppConfig {
             self.incident_webhook_url.as_ref().map(|_| "[CONFIGURED]");
         let redacted_incident_webhook_secret =
             self.incident_webhook_secret.as_ref().map(|_| "[REDACTED]");
+        let redacted_incident_notify_emails = if self.incident_notify_emails.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[CONFIGURED ({})]", self.incident_notify_emails.len())
+        };
         let redacted_previous_keys = if self.previous_secret_keys.is_empty() {
             "[]".to_string()
         } else {
@@ -882,6 +895,7 @@ impl fmt::Debug for AppConfig {
             .field("git_sha", &self.git_sha)
             .field("incident_webhook_url", &redacted_incident_webhook_url)
             .field("incident_webhook_secret", &redacted_incident_webhook_secret)
+            .field("incident_notify_emails", &redacted_incident_notify_emails)
             .field("incident_stale_days", &self.incident_stale_days)
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
             .field("default_theme", &self.default_theme)
@@ -908,6 +922,7 @@ impl AppConfig {
         "SLABS_EPHEMERAL_SEEDED",
         "SLABS_EPHEMERAL_URL",
         "SLABS_GIT_SHA",
+        "SLABS_INCIDENT_NOTIFY_EMAIL",
         "SLABS_INCIDENT_STALE_DAYS",
         "SLABS_INCIDENT_WEBHOOK_SECRET",
         "SLABS_INCIDENT_WEBHOOK_URL",
@@ -1062,6 +1077,10 @@ impl AppConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
+        let incident_notify_emails = std::env::var("SLABS_INCIDENT_NOTIFY_EMAIL")
+            .ok()
+            .map_or_else(Vec::new, |raw| Self::parse_incident_notify_emails(&raw));
+
         let unknown_env_vars = Self::unknown_slabs_env_vars();
         if !unknown_env_vars.is_empty() {
             tracing::warn!(
@@ -1135,6 +1154,7 @@ impl AppConfig {
             git_sha,
             incident_webhook_url,
             incident_webhook_secret,
+            incident_notify_emails,
             incident_stale_days: std::env::var("SLABS_INCIDENT_STALE_DAYS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1190,6 +1210,7 @@ impl AppConfig {
             git_sha: None,
             incident_webhook_url: None,
             incident_webhook_secret: None,
+            incident_notify_emails: Vec::new(),
             incident_stale_days: 30,
             shutdown_timeout_secs: 15,
             default_theme: Theme::System,
@@ -1296,6 +1317,63 @@ impl AppConfig {
         self
     }
 
+    /// Parse, validate, lowercase, and deduplicate a comma- or semicolon-separated list of
+    /// incident notification email addresses (`SLABS_INCIDENT_NOTIFY_EMAIL`).
+    ///
+    /// Invalid entries are logged via `tracing::warn!` and skipped.
+    #[must_use]
+    pub fn parse_incident_notify_emails(raw: &str) -> Vec<String> {
+        let mut recipients = Vec::new();
+        for part in raw.split([',', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !is_valid_email_address(trimmed) {
+                tracing::warn!(
+                    entry = ?trimmed,
+                    "skipping invalid email address in SLABS_INCIDENT_NOTIFY_EMAIL"
+                );
+                continue;
+            }
+            let normalized = trimmed.to_ascii_lowercase();
+            if !recipients.contains(&normalized) {
+                recipients.push(normalized);
+            }
+        }
+        recipients
+    }
+
+    /// Set incident notification recipient email address(es) from a single address or a comma-/semicolon-separated list.
+    ///
+    /// Addresses are validated, lowercased, and deduplicated; invalid entries are logged and skipped.
+    #[must_use]
+    pub fn with_incident_notify_email(mut self, raw: impl AsRef<str>) -> Self {
+        self.incident_notify_emails = Self::parse_incident_notify_emails(raw.as_ref());
+        self
+    }
+
+    /// Set incident notification recipient email addresses from an iterator.
+    ///
+    /// Each entry is validated, lowercased, and deduplicated; invalid entries are logged and skipped.
+    #[must_use]
+    pub fn with_incident_notify_emails<I, S>(mut self, emails: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut recipients = Vec::new();
+        for entry in emails {
+            for parsed in Self::parse_incident_notify_emails(entry.as_ref()) {
+                if !recipients.contains(&parsed) {
+                    recipients.push(parsed);
+                }
+            }
+        }
+        self.incident_notify_emails = recipients;
+        self
+    }
+
     /// Override how many days inactive incidents stay open before automatic housekeeping closes them (`0` disables auto-closing).
     #[must_use]
     pub fn with_incident_stale_days(mut self, incident_stale_days: u64) -> Self {
@@ -1362,6 +1440,13 @@ impl AppConfig {
             if !valid {
                 return Err(SlabError::internal(format!(
                     "invalid SLABS_PUBLIC_URL value `{raw_public_url}`: must start with http:// or https:// with a non-empty host"
+                )));
+            }
+        }
+        for addr in &self.incident_notify_emails {
+            if !is_valid_email_address(addr) {
+                return Err(SlabError::internal(format!(
+                    "invalid SLABS_INCIDENT_NOTIFY_EMAIL address `{addr}`"
                 )));
             }
         }
@@ -2621,5 +2706,55 @@ mod tests {
             .with_public_url("   ");
         assert!(cleared.public_url.is_none());
         cleared.validate().unwrap();
+    }
+
+    #[test]
+    fn incident_notify_email_parsing_builders_validation_and_debug() {
+        assert!(AppConfig::KNOWN_SLABS_ENV_VARS.contains(&"SLABS_INCIDENT_NOTIFY_EMAIL"));
+
+        let parsed = AppConfig::parse_incident_notify_emails(
+            " Ops@Example.com, invalid-addr; oncall@example.com ; OPS@example.com , bad@host, a@b..com, , sec@example.org ",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "ops@example.com".to_string(),
+                "oncall@example.com".to_string(),
+                "sec@example.org".to_string(),
+            ]
+        );
+
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
+            .with_incident_notify_email("Alerts@Example.com; ops@example.com, bad-entry");
+        assert_eq!(
+            cfg.incident_notify_emails,
+            vec!["alerts@example.com", "ops@example.com"]
+        );
+        cfg.validate().unwrap();
+
+        let debug_repr = format!("{cfg:?}");
+        assert!(debug_repr.contains("incident_notify_emails: \"[CONFIGURED (2)]\""));
+        assert!(!debug_repr.contains("alerts@example.com"));
+        assert!(!debug_repr.contains("ops@example.com"));
+
+        let cfg_iter = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
+            .with_incident_notify_emails([
+                "A@Example.com",
+                "b@example.com",
+                "a@example.com",
+                "nope",
+            ]);
+        assert_eq!(
+            cfg_iter.incident_notify_emails,
+            vec!["a@example.com", "b@example.com"]
+        );
+        cfg_iter.validate().unwrap();
+
+        let mut invalid_direct = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
+        invalid_direct.incident_notify_emails = vec!["bad\r\nheader@example.com".into()];
+        assert!(invalid_direct.validate().is_err());
+
+        let empty_cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
+        assert!(format!("{empty_cfg:?}").contains("incident_notify_emails: \"[]\""));
     }
 }

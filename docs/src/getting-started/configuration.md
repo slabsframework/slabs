@@ -2,7 +2,7 @@
 
 Slabs splits configuration into two buckets without adding YAML, TOML, or JSON config files:
 
-1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, `SLABS_INCIDENT_NOTIFY_EMAIL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`.** Set defaults with `AppConfig::with_*` builders so code review, autocomplete, and the Rust compiler verify your settings.
 
 ## Configure application policy in `src/main.rs`
@@ -46,6 +46,8 @@ Available typed builders on `AppConfig`:
 | `with_job_retention_days(u64)` | `job_retention_days` | `7` (`0` disables pruning) |
 | `with_slow_request_ms(u64)` | `slow_request_ms` | `500` |
 | `with_slow_job_ms(u64)` | `slow_job_ms` | `5000` |
+| `with_incident_notify_email(raw)` | `incident_notify_emails` | Empty (parses one address or comma-/semicolon-separated list; skips invalid entries) |
+| `with_incident_notify_emails(iter)` | `incident_notify_emails` | Empty (validates, lowercases, and deduplicates recipient addresses) |
 | `with_incident_stale_days(u64)` | `incident_stale_days` | `30` (`0` disables auto-close) |
 | `with_webhooks_live(bool)` | `webhooks_live` | `false` |
 | `with_webhooks_allow_local(bool)` | `webhooks_allow_local` | `false` |

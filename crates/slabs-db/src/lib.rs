@@ -70,8 +70,10 @@ use sqlx::{
     Sqlite, SqlitePool, Transaction,
 };
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use sqlx::QueryBuilder;
@@ -574,11 +576,24 @@ pub struct IncidentInput {
     pub custom_fingerprint: Option<String>,
 }
 
+type IncidentTransitionCallback = Arc<dyn Fn(IncidentRecord, IncidentOutcome) + Send + Sync>;
+
 /// Deduplicated runtime incident store backed by the `slabs_incidents` system table.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Incidents {
     db: Db,
     clock: slabs_core::Clock,
+    on_transition: Option<IncidentTransitionCallback>,
+}
+
+impl fmt::Debug for Incidents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Incidents")
+            .field("db", &self.db)
+            .field("clock", &self.clock)
+            .field("has_on_transition", &self.on_transition.is_some())
+            .finish()
+    }
 }
 
 impl Incidents {
@@ -588,6 +603,7 @@ impl Incidents {
         Self {
             db,
             clock: slabs_core::Clock::system(),
+            on_transition: None,
         }
     }
 
@@ -595,6 +611,20 @@ impl Incidents {
     #[must_use]
     pub fn with_clock(mut self, clock: slabs_core::Clock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Attaches a fast, non-blocking callback invoked after [`Incidents::record_with_outcome`]
+    /// (or [`Incidents::record`]) commits an [`IncidentOutcome::Opened`] or
+    /// [`IncidentOutcome::Reopened`] transition.
+    ///
+    /// Never called for [`IncidentOutcome::Incremented`] occurrences on already-active incidents.
+    #[must_use]
+    pub fn with_on_transition<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(IncidentRecord, IncidentOutcome) + Send + Sync + 'static,
+    {
+        self.on_transition = Some(Arc::new(callback));
         self
     }
 
@@ -780,6 +810,11 @@ impl Incidents {
         };
 
         tx.commit().await?;
+        if matches!(outcome, IncidentOutcome::Opened | IncidentOutcome::Reopened) {
+            if let Some(ref callback) = self.on_transition {
+                callback(record.clone(), outcome);
+            }
+        }
         Ok((record, outcome))
     }
 

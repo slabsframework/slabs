@@ -78,7 +78,7 @@ use slabs_core::{
 };
 use slabs_db::{AuditLog, Db, IncidentInput, IncidentOutcome, IncidentRecord, Incidents};
 use slabs_jobs::{JobRecord, Jobs};
-use slabs_mail::{MailTransport, Mailer};
+use slabs_mail::{Email, MailTransport, Mailer};
 use slabs_realtime::{Realtime, ScopedRealtime};
 use slabs_storage::{S3Config, ScopedStorage, Storage, StorageBackend};
 use slabs_webhooks::{ScopedWebhooks, Webhooks};
@@ -804,7 +804,26 @@ impl AppCtx {
         let assets = Assets::from_dir(&config.assets_dir);
         let rate_limit = RateLimiter::new();
         let audit = AuditLog::new(db.clone()).with_clock(clock.clone());
-        let incidents = Incidents::new(db.clone()).with_clock(clock.clone());
+        let notify_config = IncidentNotifierConfig {
+            app_name: config.app_name.clone(),
+            env: config.env,
+            webhook_url: config.incident_webhook_url.clone(),
+            webhook_secret: config.incident_webhook_secret.clone(),
+            webhooks_allow_local: config.webhooks_allow_local,
+            notify_emails: config.incident_notify_emails.clone(),
+        };
+        let notify_mail = mail.clone();
+        let incidents = Incidents::new(db.clone())
+            .with_clock(clock.clone())
+            .with_on_transition(move |record, outcome| {
+                let event = match outcome {
+                    IncidentOutcome::Opened => "incident.opened",
+                    IncidentOutcome::Reopened => "incident.reopened",
+                    IncidentOutcome::Incremented => return,
+                };
+                spawn_incident_webhook_from_config(&notify_config, event, &record);
+                spawn_incident_email_notifications(&notify_config, &notify_mail, event, &record);
+            });
 
         Ok(Self {
             config,
@@ -1869,6 +1888,16 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+#[derive(Clone)]
+struct IncidentNotifierConfig {
+    app_name: String,
+    env: AppEnv,
+    webhook_url: Option<String>,
+    webhook_secret: Option<String>,
+    webhooks_allow_local: bool,
+    notify_emails: Vec<String>,
+}
+
 fn incident_webhook_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -1887,41 +1916,52 @@ fn sign_incident_webhook(secret: &str, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-fn spawn_incident_webhook(ctx: &AppCtx, event: &'static str, record: &IncidentRecord) {
-    let Some(raw_url) = ctx.config.incident_webhook_url.as_deref() else {
+fn spawn_incident_webhook_from_config(
+    cfg: &IncidentNotifierConfig,
+    event: &'static str,
+    record: &IncidentRecord,
+) {
+    let Some(raw_url) = cfg.webhook_url.as_deref() else {
         return;
     };
-    let validated_url =
-        match Webhooks::validate_url_with_policy(raw_url, ctx.config.webhooks_allow_local) {
-            Ok(url) => url,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "skipped incident webhook notification because URL failed SSRF validation"
-                );
-                return;
-            }
-        };
+    let validated_url = match Webhooks::validate_url_with_policy(raw_url, cfg.webhooks_allow_local)
+    {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "skipped incident webhook notification because URL failed SSRF validation"
+            );
+            return;
+        }
+    };
 
     let payload = json!({
         "protocol": INCIDENT_PROTOCOL_VERSION,
         "event": event,
         "sent_at": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
-        "app": ctx.config.app_name,
-        "env": ctx.config.env.as_str(),
+        "app": cfg.app_name,
+        "env": cfg.env.as_str(),
         "incident": record,
     });
     let Ok(body_bytes) = serde_json::to_vec(&payload) else {
         tracing::warn!("failed to serialize incident webhook payload");
         return;
     };
-    let signature = ctx
-        .config
-        .incident_webhook_secret
+    let signature = cfg
+        .webhook_secret
         .as_deref()
         .map(|secret| sign_incident_webhook(secret, &body_bytes));
 
-    tokio::spawn(async move {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!(
+            incident_id = %record.id,
+            event,
+            "skipped incident webhook notification because no Tokio runtime is active"
+        );
+        return;
+    };
+    handle.spawn(async move {
         let client = incident_webhook_client();
         let mut req = client
             .post(&validated_url)
@@ -1938,22 +1978,234 @@ fn spawn_incident_webhook(ctx: &AppCtx, event: &'static str, record: &IncidentRe
     });
 }
 
-async fn record_and_notify_incident(ctx: &AppCtx, input: IncidentInput) -> Option<IncidentRecord> {
-    let (record, outcome) = match ctx.incidents.record_with_outcome(input).await {
-        Ok(res) => res,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to persist runtime incident");
-            return None;
+fn spawn_incident_webhook(ctx: &AppCtx, event: &'static str, record: &IncidentRecord) {
+    let cfg = IncidentNotifierConfig {
+        app_name: ctx.config.app_name.clone(),
+        env: ctx.config.env,
+        webhook_url: ctx.config.incident_webhook_url.clone(),
+        webhook_secret: ctx.config.incident_webhook_secret.clone(),
+        webhooks_allow_local: ctx.config.webhooks_allow_local,
+        notify_emails: Vec::new(),
+    };
+    spawn_incident_webhook_from_config(&cfg, event, record);
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn sanitize_email_header_line(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&trimmed, max_chars)
+}
+
+fn format_incident_email(
+    app_name: &str,
+    env: AppEnv,
+    event: &str,
+    record: &IncidentRecord,
+) -> (String, String, String) {
+    let safe_app = sanitize_email_header_line(app_name, 48);
+    let safe_kind = sanitize_email_header_line(&record.kind, 32);
+    let short_err = sanitize_email_header_line(&record.error_message, 90);
+    let env_str = env.as_str();
+    let subject = format!("[{safe_app} ({env_str})] {event} ({safe_kind}): {short_err}");
+
+    let route_display = record.route_pattern.as_deref().unwrap_or("(none)");
+    let sha_display = record.git_sha.as_deref().unwrap_or("(unset)");
+    let detail_excerpt = record
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 600));
+    let inspect_cmd = format!("slabs incidents show {}", record.id);
+
+    let mut text_body = format!(
+        "{app_name} — {event} ({status})\n\n\
+         Incident ID: {id}\n\
+         Kind: {kind}\n\
+         Event: {event}\n\
+         Status: {status}\n\
+         Environment: {env_str}\n\
+         Source file: {source_file}\n\
+         Route: {route_display}\n\
+         Git SHA: {sha_display}\n\
+         Occurrences: {occurrences}\n\
+         Error: {error_message}\n",
+        status = record.status,
+        id = record.id,
+        kind = record.kind,
+        source_file = record.source_file,
+        occurrences = record.occurrences,
+        error_message = record.error_message,
+    );
+    if let Some(ref excerpt) = detail_excerpt {
+        let _ = write!(text_body, "\nDetail:\n{excerpt}\n");
+    }
+    let _ = write!(text_body, "\nInspect:\n{inspect_cmd}\n");
+
+    let badge_style = if event == "incident.reopened" {
+        "display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#fef3c7;color:#92400e;"
+    } else if matches!(record.kind.as_str(), "http_5xx" | "panic" | "job_dead") {
+        "display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#fee2e2;color:#991b1b;"
+    } else {
+        "display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#e4e4e7;color:#27272a;"
+    };
+
+    let body_markup = maud::html! {
+        p style="margin:0 0 12px;" {
+            span style=(badge_style) { (event) " · " (record.kind) }
+        }
+        h1 style="margin:0 0 12px;font-size:18px;line-height:1.35;color:#18181b;" {
+            (record.error_message)
+        }
+        table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;margin:16px 0;font-size:13px;" {
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Incident ID" }
+                td style="padding:6px 0;color:#18181b;word-break:break-all;" {
+                    code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" { (record.id) }
+                }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Event / Status" }
+                td style="padding:6px 0;color:#18181b;" { (event) " (" (record.status) ")" }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Kind" }
+                td style="padding:6px 0;color:#18181b;" {
+                    code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" { (record.kind) }
+                }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Environment" }
+                td style="padding:6px 0;color:#18181b;" { (app_name) " (" (env_str) ")" }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Source file" }
+                td style="padding:6px 0;color:#18181b;word-break:break-all;" {
+                    code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" { (record.source_file) }
+                }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Route" }
+                td style="padding:6px 0;color:#18181b;word-break:break-all;" {
+                    code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" { (route_display) }
+                }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Git SHA" }
+                td style="padding:6px 0;color:#18181b;word-break:break-all;" {
+                    code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;" { (sha_display) }
+                }
+            }
+            tr {
+                td style="padding:6px 10px 6px 0;color:#71717a;white-space:nowrap;vertical-align:top;" { "Occurrences" }
+                td style="padding:6px 0;color:#18181b;" { (record.occurrences) }
+            }
+        }
+        @if let Some(ref excerpt) = detail_excerpt {
+            p style="margin:16px 0 6px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:#71717a;" {
+                "Detail"
+            }
+            pre style="margin:0 0 16px;padding:12px;background:#f4f4f5;border:1px solid #e4e4e7;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word;color:#18181b;" {
+                (excerpt)
+            }
+        }
+        p style="margin:16px 0 6px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:#71717a;" {
+            "Inspect with Slabs CLI"
+        }
+        pre style="margin:0;padding:10px 12px;background:#18181b;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#fafafa;white-space:pre-wrap;word-break:break-all;" {
+            (inspect_cmd)
         }
     };
 
-    match outcome {
-        IncidentOutcome::Opened => spawn_incident_webhook(ctx, "incident.opened", &record),
-        IncidentOutcome::Reopened => spawn_incident_webhook(ctx, "incident.reopened", &record),
-        IncidentOutcome::Incremented => {}
+    let html_body = slabs_html::email_layout(&subject, body_markup).into_string();
+    (subject, text_body, html_body)
+}
+
+fn spawn_incident_email_notifications(
+    cfg: &IncidentNotifierConfig,
+    mail: &Mailer,
+    event: &'static str,
+    record: &IncidentRecord,
+) {
+    if cfg.notify_emails.is_empty() {
+        return;
+    }
+    let recipients: Vec<String> = cfg
+        .notify_emails
+        .iter()
+        .flat_map(|entry| AppConfig::parse_incident_notify_emails(entry))
+        .fold(Vec::new(), |mut acc, addr| {
+            if !acc.contains(&addr) {
+                acc.push(addr);
+            }
+            acc
+        });
+    if recipients.is_empty() {
+        return;
     }
 
-    Some(record)
+    let (subject, text_body, html_body) =
+        format_incident_email(&cfg.app_name, cfg.env, event, record);
+
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!(
+            incident_id = %record.id,
+            event,
+            "skipped incident email notification because no Tokio runtime is active"
+        );
+        return;
+    };
+    let mail = mail.clone();
+    let incident_id = record.id.clone();
+    handle.spawn(async move {
+        for to in recipients {
+            let email = Email {
+                from: String::new(),
+                to: to.clone(),
+                subject: subject.clone(),
+                text_body: text_body.clone(),
+                html_body: Some(html_body.clone()),
+            };
+            if let Err(err) = mail.send(email).await {
+                tracing::warn!(
+                    incident_id = %incident_id,
+                    recipient = %to,
+                    event,
+                    error = %err,
+                    "incident email notification failed"
+                );
+            }
+        }
+    });
+}
+
+async fn record_and_notify_incident(ctx: &AppCtx, input: IncidentInput) -> Option<IncidentRecord> {
+    match ctx.incidents.record_with_outcome(input).await {
+        Ok((record, _outcome)) => Some(record),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to persist runtime incident");
+            None
+        }
+    }
 }
 
 async fn record_poison_pill_job_incident(ctx: &AppCtx, job: &JobRecord, msg: &str) {
@@ -5057,5 +5309,191 @@ mod tests {
         assert!(beta.webhooks.list_deliveries(&hook.id, 10).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incident_notify_email_dispatches_on_open_reopen_and_user_bug_report() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_incident_email_{}",
+            slabs_core::id::new("d")
+        ));
+        let mut cfg = AppConfig::for_test("campfire", storage_dir.clone())
+            .with_incident_notify_email(
+                "Ops@Example.com, invalid-addr; oncall@example.com; ops@example.com",
+            );
+        cfg.git_sha = Some("deadbeef42".into());
+        let ctx = test_ctx(cfg).await;
+
+        let input = IncidentInput {
+            kind: "http_5xx".into(),
+            source_file: "slabs/orders/create.rs".into(),
+            route_pattern: Some("/api/orders".into()),
+            status_code: Some(500),
+            error_message: "payment <gateway>\ntimeout".into(),
+            detail: Some("POST /api/orders returned 500 in 120ms".into()),
+            context_json: json!({ "request_id": "req_1" }),
+            git_sha: Some("deadbeef42".into()),
+            custom_fingerprint: None,
+        };
+
+        // 1. Opened -> notifies both valid deduplicated recipients
+        let rec = record_and_notify_incident(&ctx, input.clone())
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if ctx.mail.list_sent(20).await.unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sent_after_open = ctx.mail.list_sent(20).await.unwrap();
+        assert_eq!(sent_after_open.len(), 2);
+
+        let mut open_recipients: Vec<&str> =
+            sent_after_open.iter().map(|m| m.to_addr.as_str()).collect();
+        open_recipients.sort_unstable();
+        assert_eq!(
+            open_recipients,
+            vec!["oncall@example.com", "ops@example.com"]
+        );
+
+        let first = &sent_after_open[0];
+        assert!(first.subject.contains("incident.opened"));
+        assert!(first.subject.contains("http_5xx"));
+        assert!(!first.subject.contains('\n'));
+        assert!(first.text_body.contains(&rec.id));
+        assert!(first.text_body.contains("http_5xx"));
+        assert!(first.text_body.contains("slabs/orders/create.rs"));
+        assert!(first.text_body.contains("/api/orders"));
+        assert!(first.text_body.contains("deadbeef42"));
+        assert!(first.text_body.contains("test"));
+        assert!(first
+            .text_body
+            .contains("POST /api/orders returned 500 in 120ms"));
+        assert!(first
+            .text_body
+            .contains(&format!("slabs incidents show {}", rec.id)));
+        let html = first.html_body.as_deref().unwrap();
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains(&rec.id));
+        assert!(html.contains("payment &lt;gateway&gt;\ntimeout"));
+        assert!(html.contains(&format!("slabs incidents show {}", rec.id)));
+
+        // 2. Duplicate hit while open -> must NOT send repeat emails
+        let _ = record_and_notify_incident(&ctx, input.clone())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert_eq!(ctx.mail.list_sent(20).await.unwrap().len(), 2);
+
+        // 3. Resolve -> must NOT send an email
+        assert!(ctx
+            .incidents
+            .resolve(&rec.id, Some("sha_fix"))
+            .await
+            .unwrap());
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert_eq!(ctx.mail.list_sent(20).await.unwrap().len(), 2);
+
+        // 4. Recurrence after resolve -> incident.reopened sends email to both recipients
+        let reopened = record_and_notify_incident(&ctx, input).await.unwrap();
+        assert_eq!(reopened.status, "reopened");
+        for _ in 0..40 {
+            if ctx.mail.list_sent(20).await.unwrap().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sent_after_reopen = ctx.mail.list_sent(20).await.unwrap();
+        assert_eq!(sent_after_reopen.len(), 4);
+        assert!(sent_after_reopen
+            .iter()
+            .any(|m| m.subject.contains("incident.reopened") && m.text_body.contains("reopened")));
+
+        // 5. Direct ctx.incidents.record(...) for user_bug_report triggers notification
+        let (bug, is_new) = ctx
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: Some("/settings".into()),
+                status_code: None,
+                error_message: "Save button frozen".into(),
+                detail: Some("Clicking Save does nothing on iOS Safari.".into()),
+                context_json: json!({ "reporter_user_id": "usr_1" }),
+                git_sha: Some("deadbeef42".into()),
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(is_new);
+        for _ in 0..40 {
+            if ctx.mail.list_sent(20).await.unwrap().len() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sent_after_bug = ctx.mail.list_sent(20).await.unwrap();
+        assert_eq!(sent_after_bug.len(), 6);
+        assert!(sent_after_bug.iter().any(|m| {
+            m.subject.contains("user_bug_report")
+                && m.text_body.contains(&bug.id)
+                && m.text_body
+                    .contains(&format!("slabs incidents show {}", bug.id))
+        }));
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn incident_notify_email_unset_or_only_invalid_sends_no_email() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_incident_email_none_{}",
+            slabs_core::id::new("d")
+        ));
+
+        let ctx_unset = test_ctx(AppConfig::for_test("demo", storage_dir.clone())).await;
+        let _ = ctx_unset
+            .incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".into(),
+                source_file: "slabs/support/report_bug.rs".into(),
+                route_pattern: None,
+                status_code: None,
+                error_message: "Unset config test".into(),
+                detail: None,
+                context_json: json!({}),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(ctx_unset.mail.list_sent(10).await.unwrap().is_empty());
+
+        let ctx_invalid = test_ctx(
+            AppConfig::for_test("demo", storage_dir.clone())
+                .with_incident_notify_email("not-an-email, @missing, bad@localhost"),
+        )
+        .await;
+        let _ = ctx_invalid
+            .incidents
+            .record(IncidentInput {
+                kind: "http_5xx".into(),
+                source_file: "slabs/a/b.rs".into(),
+                route_pattern: Some("/a".into()),
+                status_code: Some(500),
+                error_message: "Invalid recipients only".into(),
+                detail: None,
+                context_json: json!({}),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(ctx_invalid.mail.list_sent(10).await.unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 }

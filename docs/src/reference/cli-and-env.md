@@ -66,7 +66,7 @@ The local verification commands operate directly on the repository without exter
 
 Slabs splits configuration into two buckets without adding YAML or TOML config files:
 
-1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, `SLABS_INCIDENT_NOTIFY_EMAIL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`** using `AppConfig::with_*` builders on top of `AppConfig::from_env(...)` (while still letting operators override individual values with env vars during incidents):
 
 ```rust
@@ -78,7 +78,7 @@ let config = slabs::AppConfig::from_env("campfire")
     .with_trust_proxy(true);
 ```
 
-Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_notify_email`, `with_incident_notify_emails`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
 
 ### Unknown `SLABS_*` environment variable detection
 
@@ -132,6 +132,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_SHUTDOWN_TIMEOUT_SECS` | `15` | Maximum total seconds to drain in-flight HTTP requests and background workers on `SIGINT`/`SIGTERM` (after signaling active SSE/WebSocket streams to close) before checkpointing SQLite and exiting. |
 | `SLABS_SLOW_JOB_MS` | `5000` | Background job latency threshold in milliseconds for recording `slow_job` incidents. |
 | `SLABS_INCIDENT_STALE_DAYS` | `30` | Auto-resolves `open` and `reopened` incidents with no new occurrences after this many days during automatic hourly housekeeping. Set to `0` to disable stale auto-close. |
+| `SLABS_INCIDENT_NOTIFY_EMAIL` | Unset | Email address or comma-/semicolon-separated list of recipient addresses notified via `ctx.mail` on `incident.opened` and `incident.reopened` (covers runtime crashes, slow routes/jobs, and `user_bug_report` incidents). Invalid entries are logged and skipped. |
 | `SLABS_INCIDENT_WEBHOOK_URL` | Unset | Outbound webhook URL notified on `incident.opened`, `incident.reopened`, and `incident.resolved` (`slabs.incident.v1`). |
 | `SLABS_INCIDENT_WEBHOOK_SECRET` | Unset | HMAC-SHA256 signing secret used to emit `X-Slabs-Signature: sha256=<hex>` on incident webhooks. |
 

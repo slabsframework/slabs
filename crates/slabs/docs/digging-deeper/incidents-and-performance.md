@@ -22,8 +22,8 @@ Each incident hashes its `kind`, `source_file`, route, and normalized error into
 
 Deduplication and auto-close rules keep the inbox focused on live failures:
 
-- Repeating an `open` or `reopened` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without creating duplicate rows or sending repeat webhooks.
-- Repeating a `resolved` incident transitions it to `reopened`, clears `resolved_in_sha`, increments `occurrences`, updates `last_seen_at`, and emits an `incident.reopened` webhook.
+- Repeating an `open` or `reopened` incident increments `occurrences`, updates `last_seen_at`, and appends to `recent_occurrences_json` without creating duplicate rows or sending repeat webhooks or emails.
+- Repeating a `resolved` incident transitions it to `reopened`, clears `resolved_in_sha`, increments `occurrences`, updates `last_seen_at`, and dispatches `incident.reopened` notifications (webhooks and/or email alerts).
 - Querying with `status=active` (the default) returns both `open` and `reopened` rows ordered by `last_seen_at DESC`.
 - Stale auto-close runs as part of `SlabsApp::serve`'s automatic hourly housekeeping task (`AppCtx::run_housekeeping_once`), transitioning any `open` or `reopened` incident with no new hits for `SLABS_INCIDENT_STALE_DAYS` days (default `30`; set `0` to disable) to `resolved`.
 - Every row in `slabs_incidents` stores `source_file`, `route_pattern`, `git_sha`, `context_json`, `detail`, and `recent_occurrences_json`. The `/_slabs/incidents` HTTP handlers compute `repro_hint` and `repro_test` dynamically in the JSON response rather than storing them as database columns.
@@ -60,7 +60,7 @@ This command creates `slabs/support/report_bug.rs` without editing any existing 
 - Verifies uploaded attachment magic bytes server-side (PNG, JPEG, GIF87a/GIF89a, RIFF/WEBP, and valid NUL-free UTF-8 text) before writing to storage, and rate-limits submissions to 5 reports per 15 minutes per IP and per user.
 - Stores uploaded attachments safely with `ctx.storage.put_scoped("bug_report", ...)` so each blob is scoped to bug reports and served with sandboxed headers.
 - Captures the authenticated `user_id` on the server, a sanitized `Referer` path, and the `User-Agent` header without trusting client-supplied identity fields.
-- Records a `user_bug_report` incident directly into `ctx.incidents` with the stored attachment blob IDs attached to the incident payload.
+- Records a `user_bug_report` incident directly into `ctx.incidents` (automatically triggering configured incident webhooks and `SLABS_INCIDENT_NOTIFY_EMAIL` alerts) with the stored attachment blob IDs attached to the incident payload.
 - Includes co-located `#[cfg(test)] mod tests` verifying authentication, magic-byte verification, video rejection, per-file and total size caps, rate limiting, attachment uploads, and incident persistence.
 
 ## Measure per-route performance and catch query scans
@@ -161,7 +161,20 @@ Slabs sends an SSRF-validated `POST` request only on state transitions (`inciden
 
 Downstream receivers can key external issues by the deterministic `fingerprint` field so Linear, Jira, or GitHub Issues update the same ticket when an incident reopens or resolves.
 
-### 3. CLI commands and `skills/fix-incident/SKILL.md`
+### 3. Built-in email alerts (`SLABS_INCIDENT_NOTIFY_EMAIL`)
+
+Send responsive HTML and plaintext incident alerts through `ctx.mail` (using your configured Resend, SMTP, or local outbox transport) by setting `SLABS_INCIDENT_NOTIFY_EMAIL` to a single address or a comma-/semicolon-separated list:
+
+```bash
+export SLABS_INCIDENT_NOTIFY_EMAIL="ops@example.com,oncall@example.com"
+```
+
+- Addresses are trimmed, lowercased, deduplicated, and validated; invalid entries are logged with a warning and skipped.
+- Alerts dispatch asynchronously without blocking or failing the originating request on `incident.opened` and `incident.reopened` across all incident sources (`http_5xx`, `panic`, `job_dead`, `slow_request`, `slow_job`, and app-recorded `user_bug_report` incidents).
+- Duplicate hits on already-active incidents do not send repeat emails.
+- Each alert includes the incident ID, kind, event/status, source file, route pattern, error message, detail excerpt, git SHA, environment, and a ready-to-run `slabs incidents show <id>` command.
+
+### 4. CLI commands and `skills/fix-incident/SKILL.md`
 
 Engineers, CI scripts, and coding agents can inspect and resolve incidents from the terminal using `SLABS_URL` and `SLABS_METRICS_TOKEN` (or `--url` and `--token`):
 
