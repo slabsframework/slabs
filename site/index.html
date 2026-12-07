@@ -79,7 +79,7 @@
         "applicationCategory": "DeveloperApplication",
         "applicationSubCategory": "Web Framework",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.18.0",
+        "softwareVersion": "0.18.1",
         "url": "https://slabsframework.github.io/slabs/",
         "downloadUrl": "https://crates.io/crates/slabs-framework",
         "installUrl": "https://crates.io/crates/slabs-cli",
@@ -110,7 +110,7 @@
         "programmingLanguage": "Rust",
         "runtimePlatform": "Rust 1.94+",
         "license": "https://opensource.org/licenses/MIT",
-        "version": "0.18.0",
+        "version": "0.18.1",
         "author": {
           "@id": "https://slabsframework.github.io/slabs/#author"
         }
@@ -585,11 +585,11 @@
         app.<span class="hl-func">post_json_with_cookie</span>(
             &amp;<span class="hl-keyword">crate</span>::routes::cards::<span class="hl-func">create_card</span>(<span class="hl-string">"brd_1"</span>),
             &amp;cookie,
-            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.18.0"</span> }),
+            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.18.1"</span> }),
         )
         .<span class="hl-keyword">await</span>
         .<span class="hl-func">assert_created</span>()
-        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.18.0"</span>);
+        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.18.1"</span>);
 
         <span class="hl-comment">// Catch accidental full table scans inside co-located tests</span>
         <span class="hl-keyword">let</span> plan = app.ctx.db
@@ -1066,7 +1066,7 @@
         <img class="footer-mark" src="assets/slabs-mark.svg" alt="Slabs mark" width="30" height="30">
         <div>
           <p class="footer-brand-title">Slabs</p>
-          <p class="footer-brand-meta">Full-stack Rust web framework (v0.18.0). Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
+          <p class="footer-brand-meta">Full-stack Rust web framework (v0.18.1). Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
         </div>
       </div>
 

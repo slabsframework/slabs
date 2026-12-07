@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-07
+
 ### Security
 
 - **Password checks hold their slot until the hash finishes (`slabs-auth`):** `Auth` runs at most one Argon2 hash per CPU, and at least 2, so a burst of logins cannot use unbounded memory. A request gave its slot back as soon as its handler stopped, while the hash kept running on the blocking pool. A client that sent a login and disconnected right away could start more hashes than the limit, and each one holds a 19 MiB buffer. At 30 login attempts per IP every 5 minutes, one address could hold about 570 MiB. The slot now moves into the blocking task and frees only when the hash returns. The API does not change.

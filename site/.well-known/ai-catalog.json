@@ -6,7 +6,7 @@
   "homepage": "https://slabsframework.github.io/slabs/",
   "repository": "https://github.com/slabsframework/slabs",
   "license": "MIT",
-  "version": "0.18.0",
+  "version": "0.18.1",
   "resources": [
     {
       "type": "llms-txt",
