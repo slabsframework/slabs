@@ -4752,13 +4752,52 @@ fn is_explainable_read_sql(sql: &str) -> bool {
     starts_with_sql_keyword(body, "SELECT") || starts_with_sql_keyword(body, "WITH")
 }
 
-fn is_full_table_scan(plan_detail: &str) -> bool {
-    plan_detail.contains("SCAN ")
-        && !plan_detail.contains("USING INDEX")
-        && !plan_detail.contains("USING COVERING INDEX")
-        && !plan_detail.contains("USING INTEGER PRIMARY KEY")
-        && !plan_detail.contains("CONSTANT")
-        && !plan_detail.contains("SUBQUERY")
+fn extract_ephemeral_plan_sources(plan_lines: &[String]) -> BTreeSet<String> {
+    let mut ephemeral = BTreeSet::new();
+    for line in plan_lines {
+        for marker in ["MATERIALIZE ", "CO-ROUTINE "] {
+            if let Some((_, rest)) = line.split_once(marker) {
+                if let Some(name) = rest.split_whitespace().next() {
+                    let clean = name
+                        .trim_matches(|c| c == '"' || c == '`' || c == ',' || c == ')')
+                        .to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        ephemeral.insert(clean);
+                    }
+                }
+            }
+        }
+    }
+    ephemeral
+}
+
+fn extract_scanned_table(plan_detail: &str) -> Option<String> {
+    plan_detail
+        .split_once("SCAN ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(|t| {
+            t.trim_matches(|c| c == '"' || c == '`' || c == ',' || c == ')')
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+}
+
+fn is_full_table_scan(plan_detail: &str, ephemeral_sources: &BTreeSet<String>) -> bool {
+    if !plan_detail.contains("SCAN ")
+        || plan_detail.contains("USING INDEX")
+        || plan_detail.contains("USING COVERING INDEX")
+        || plan_detail.contains("USING INTEGER PRIMARY KEY")
+        || plan_detail.contains("CONSTANT")
+        || plan_detail.contains("SUBQUERY")
+    {
+        return false;
+    }
+    if let Some(scanned) = extract_scanned_table(plan_detail) {
+        if ephemeral_sources.contains(&scanned) {
+            return false;
+        }
+    }
+    true
 }
 
 fn suggest_index_hint(plan_detail: &str, sql: &str) -> String {
@@ -5234,8 +5273,9 @@ async fn evaluate_explain_check(
 
                 match db.explain_query_plan(&extracted.sql).await {
                     Ok(plan_lines) => {
+                        let ephemeral_sources = extract_ephemeral_plan_sources(&plan_lines);
                         for detail in plan_lines {
-                            if is_full_table_scan(&detail) {
+                            if is_full_table_scan(&detail, &ephemeral_sources) {
                                 let hint = suggest_index_hint(&detail, &extracted.sql);
                                 report.findings.push(ExplainFinding {
                                     file: file.clone(),
@@ -13008,6 +13048,110 @@ async fn handle(ctx: AppCtx) {
 
         // Indexed file passes strict mode cleanly
         assert!(run_explain_check(&tmp, &[good_file], true).await.is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn explain_check_ignores_materialized_union_and_cte_aliases_but_catches_inner_scans() {
+        let tmp = temp_test_dir("explain_derived");
+        fs::create_dir_all(tmp.join("migrations")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/account")).unwrap();
+
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"explain_derived\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("migrations/0001_init.sql"),
+            r"
+CREATE TABLE organizations (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE organization_members (
+    organization_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (organization_id, user_id)
+);
+CREATE INDEX idx_org_members_user ON organization_members (user_id);
+CREATE TABLE subscribers (
+    id TEXT PRIMARY KEY NOT NULL,
+    organization_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    notes TEXT
+);
+CREATE INDEX idx_subscribers_email ON subscribers (email);
+",
+        )
+        .unwrap();
+
+        let union_indexed = tmp.join("slabs/account/list_indexed_union.rs");
+        fs::write(
+            &union_indexed,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query(
+        "SELECT o.id, o.name
+         FROM (
+             SELECT organization_id FROM organization_members WHERE user_id = ?
+             UNION
+             SELECT organization_id FROM subscribers WHERE email = ?
+         ) rel
+         JOIN organizations o ON o.id = rel.organization_id"
+    );
+}
+"#,
+        )
+        .unwrap();
+
+        let union_unindexed_branch = tmp.join("slabs/account/list_unindexed_union.rs");
+        fs::write(
+            &union_unindexed_branch,
+            r#"
+async fn handle(ctx: AppCtx) {
+    let _ = sqlx::query(
+        "SELECT o.id, o.name
+         FROM (
+             SELECT organization_id FROM organization_members WHERE user_id = ?
+             UNION
+             SELECT organization_id FROM subscribers WHERE notes = ?
+         ) rel
+         JOIN organizations o ON o.id = rel.organization_id"
+    );
+}
+"#,
+        )
+        .unwrap();
+
+        let good_report = evaluate_explain_check(&tmp, &[union_indexed])
+            .await
+            .unwrap();
+        assert_eq!(good_report.queries_checked, 1);
+        assert!(
+            good_report.findings.is_empty(),
+            "indexed UNION derived subquery should not trigger SCAN findings: {:?}",
+            good_report.findings
+        );
+
+        let bad_report = evaluate_explain_check(&tmp, &[union_unindexed_branch])
+            .await
+            .unwrap();
+        assert_eq!(bad_report.queries_checked, 1);
+        assert_eq!(
+            bad_report.findings.len(),
+            1,
+            "inner unindexed branch should still report a SCAN finding: {:?}",
+            bad_report.findings
+        );
+        assert!(
+            bad_report.findings[0]
+                .plan_detail
+                .contains("SCAN subscribers"),
+            "expected SCAN subscribers, got: {}",
+            bad_report.findings[0].plan_detail
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
