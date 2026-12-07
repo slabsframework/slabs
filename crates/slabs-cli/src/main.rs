@@ -2393,10 +2393,15 @@ pub fn slab() -> SlabDef {{
 
 async fn handle(State(ctx): State<AppCtx>) -> impl IntoResponse {{
     let icon_url = ctx.assets.url("icon.svg");
+    let png_icon_url = ctx.assets.url("icon-512.png");
     let body = json!({{
+        "id": "/",
         "name": "{name}",
         "short_name": "{name}",
+        // Replace with one sentence about what the app does. Install prompts show it.
+        "description": "{name}, built with Slabs.",
         "start_url": "/",
+        "scope": "/",
         "display": "standalone",
         "background_color": "#1a1b26",
         "theme_color": "#D34516",
@@ -2406,6 +2411,12 @@ async fn handle(State(ctx): State<AppCtx>) -> impl IntoResponse {{
                 "sizes": "any",
                 "type": "image/svg+xml",
                 "purpose": "any maskable"
+            }},
+            {{
+                "src": png_icon_url,
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any"
             }}
         ]
     }})
@@ -2430,7 +2441,17 @@ mod tests {{
         let app = crate::test_app().await;
         let res = app.get("/manifest.webmanifest").await;
         assert_eq!(res.status, StatusCode::OK);
-        assert!(res.text().contains("\"display\":\"standalone\""));
+        let manifest: serde_json::Value = serde_json::from_str(&res.text()).unwrap();
+        assert_eq!(manifest["id"], "/");
+        assert_eq!(manifest["scope"], "/");
+        assert_eq!(manifest["display"], "standalone");
+        assert!(manifest["description"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty()));
+        let icons = manifest["icons"].as_array().unwrap();
+        assert!(icons
+            .iter()
+            .any(|icon| icon["type"] == "image/png" && icon["sizes"] == "512x512"));
     }}
 }}
 "##
@@ -2888,6 +2909,7 @@ jobs:
         }
     }
     fs::write(dir.join("assets/icon.svg"), icon_svg)?;
+    fs::write(dir.join("assets/icon-512.png"), STARTER_ICON_PNG)?;
     fs::create_dir_all(dir.join("public"))?;
     fs::write(dir.join("public/404.html"), ERROR_PAGE_404)?;
     fs::write(dir.join("public/422.html"), ERROR_PAGE_422)?;
@@ -12286,6 +12308,8 @@ slabs check --slab <feature>/<action> --explain
    ```
 ";
 
+/// 512x512 PNG of the Slabs mark on the starter background color, for the web app manifest.
+const STARTER_ICON_PNG: &[u8] = include_bytes!("../templates/icon-512.png");
 const STARTER_BOMBADIL_SPEC: &str = include_str!("../templates/bombadil-app.ts");
 const UI_CHECKS: &str = include_str!("../templates/ui-checks.js");
 
@@ -13099,6 +13123,8 @@ ENV SLABS_ENV=development
         assert!(sw.contains("try {"));
         assert!(sw.contains("resolved.origin === self.location.origin"));
 
+        let png_icon = fs::read(app_dir.join("assets/icon-512.png")).unwrap();
+        assert!(png_icon.starts_with(b"\x89PNG\r\n\x1a\n"));
         let icon = fs::read_to_string(app_dir.join("assets/icon.svg")).unwrap();
         assert!(icon.contains("slabs-mark-cuts"));
         assert!(icon.contains("slabs-mark-s"));

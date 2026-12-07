@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 
 - **Test requests send `Sec-Fetch-Site: same-origin` (`slabs-test`):** `TestApp::request`, every `TestApp` helper, and `TestClient` add the header when a request sets neither `Sec-Fetch-Site` nor `Origin`, so existing cookie-authenticated tests keep passing under the stricter CSRF check. Tests that set either header themselves are unchanged.
+- **Starter web app manifest (`slabs-cli`):** `slabs new app` now writes a manifest with `id`, `scope`, and a placeholder `description`, and adds a 512x512 PNG icon (`assets/icon-512.png`) next to the SVG icon for platforms that cannot use SVG. Existing apps keep their manifest.
 - **`verify-ui` skill covers the SEO check (`skills/verify-ui`):** The skill lists the new crawl step and how to fix each conflict. Run `slabs skills sync` after upgrading.
 - **Review checklist requires action tokens on destructive slabs (`skills/review-slab`, `skills/build-ui`):** The `review-slab` skill now asks for `verify_action_token` on slabs that delete accounts or organizations, remove members, change roles, or transfer ownership. The `build-ui` dialog recipe renders the token in its confirmation forms. Run `slabs skills sync` after upgrading.
 
