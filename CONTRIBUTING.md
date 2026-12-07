@@ -68,7 +68,7 @@ cargo deny check
 - **SQL and transaction invariants:** Use parameterized `sqlx::query` / `sqlx::query_as` only. Run read-only queries on `ctx.db.reader()` and multi-step writes inside `ctx.db.begin().await?` (`BEGIN IMMEDIATE`).
 - **Fail closed and redact secrets:** Unsafe configuration in `staging` and `production` must fail at boot (`AppConfig::validate()`). Custom `Debug` implementations on types holding keys, tokens, or credentials must redact secret values.
 - **Formatting:** Use default `rustfmt` with no custom `rustfmt.toml`.
-- **Dependencies:** Only add permissive open-source crates (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0). Keep the dependency tree lean and avoid requiring Node.js or external runtime daemons.
+- **Dependencies:** Only add permissive open-source crates (MIT, Apache-2.0, BSD, 0BSD, ISC, Zlib, Unicode-3.0). Keep the dependency tree lean and avoid requiring Node.js or external runtime daemons.
 - **Docs and skills parity:** When a PR changes a public API, CLI flag, environment variable, system table, or `slabs check` rule, update the matching rustdoc comments, `skills/*/SKILL.md` (plus `SKILL_*` constants in `slabs-cli`), `docs/src/` (and `crates/slabs/docs/`), and `site/index.html` if homepage examples are affected.
 
 ## Pull request checklist

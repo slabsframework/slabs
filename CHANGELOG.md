@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security
+
+- **serde_json 1.0.157 or later (RUSTSEC-2026-0649, RUSTSEC-2026-0650):** serde_json before 1.0.157 can overflow the stack while parsing untrusted JSON, and can skip validation when it deserializes a `RawValue` from a map. Slabs parses JSON request bodies, so a crafted request could crash an app. Every Slabs crate and the `Cargo.toml` that `slabs new app` writes now require 1.0.157. Existing apps should run `cargo update -p serde_json`.
+- **Bundled SQLite 3.54 (RUSTSEC-2026-0459, CVE-2026-119375):** SQLite before 3.54.0 can return leftover process memory when it opens a database file next to a `-wal` file with a different page size. Only someone who can place both files where the app opens them can use it. sqlx 0.9 already accepts the fixed `libsqlite3-sys` 0.39 and later, so the fix needs no Slabs release: run `cargo update -p libsqlite3-sys`. This repository's lockfile now uses 0.40.0.
+
+### Changed
+
+- **License policy allows 0BSD (`deny.toml`):** `quoted_printable`, which lettre uses for email bodies, is licensed under 0BSD, which asks for less than MIT. `cargo deny check` rejected it only because the allow list did not name it.
+
 ## [0.17.0] - 2026-12-07
 
 ### Security
