@@ -2175,8 +2175,8 @@ const CI_USES_BUILD_PUSH: &str =
 // its SHA-256 before it runs, so a replaced release asset fails the build
 // instead of running. Change a version and its hashes together, as
 // RELEASING.md describes. Tailwind CSS publishes sha256sums.txt with each
-// release. Litestream v0.3.13 publishes no checksums, so its hashes are the
-// files its release has served since 2023.
+// release. Litestream v0.3.13 publishes no checksums; its hashes match the ones
+// unrelated projects have recorded for the same archives since January 2025.
 const TAILWIND_VERSION: &str = "v4.1.4";
 const TAILWIND_SHA256_LINUX_X64: &str =
     "0fa8bbb8beca7242f6455bf01bbe35d3083878f6308ec4a4cec30aed16bca46d";

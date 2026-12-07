@@ -36,7 +36,7 @@ The release workflow publishes with crates.io trusted publishing, so the reposit
    gh api repos/antithesishq/bombadil/releases/tags/v0.8.1 --jq '.assets[] | "\(.name) \(.digest)"'
    ```
 
-   Litestream publishes no checksums, so download its `linux-amd64` and `linux-arm64` archives and run `sha256sum` on each. Copy the new values into the workflow example in `docs/src/getting-started/development.md` too, and update the version wherever the docs name it (`git grep -n OLD_VERSION -- docs/src`).
+   Litestream 0.3 publishes no checksums. The v0.3.13 hashes match the ones unrelated projects have recorded for the same archives since January 2025, which `gh search code <hash>` lists. Litestream 0.5 and later publish `checksums.txt` and GitHub records a digest for each asset, so take the hashes from there once Slabs moves to 0.5. That move replaces Litestream's backup storage format, so plan it on its own rather than as part of a routine refresh. Copy the new values into the workflow example in `docs/src/getting-started/development.md` too, and update the version wherever the docs name it (`git grep -n OLD_VERSION -- docs/src`).
 
    Refresh `CARGO_CHEF_IMAGE` too, to the newest `<cargo-chef>-rust-<rust>-slim-bookworm` tag whose Rust version is at least the workspace `rust-version`:
 
@@ -44,7 +44,7 @@ The release workflow publishes with crates.io trusted publishing, so the reposit
    curl -fsS 'https://hub.docker.com/v2/repositories/lukemathwalker/cargo-chef/tags?name=slim-bookworm&ordering=last_updated&page_size=25' | jq -r '.results[].name'
    ```
 
-   Then update the tag in `docs/src/getting-started/deployment.md`; the `deployment_guide_names_the_pinned_cargo_chef_image` test fails until it matches.
+   Then update the tag in `docs/src/getting-started/deployment.md`; the `deployment_guide_names_the_pinned_cargo_chef_image` test fails until it matches. The reference apps' Dockerfiles use the same tag, so set it there too when you upgrade them for the release.
 4. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
 5. Run the full verification and dry-run script:
 
