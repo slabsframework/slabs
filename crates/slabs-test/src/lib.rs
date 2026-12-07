@@ -49,7 +49,7 @@
 
 use axum::{
     body::Body,
-    http::{header, Method, Request, StatusCode},
+    http::{header, HeaderName, HeaderValue, Method, Request, StatusCode},
     Router,
 };
 use bytes::Bytes;
@@ -62,6 +62,7 @@ use slabs_http::{build_router, AppCtx, JobDef, JobRegistry, SlabDef};
 use slabs_jobs::JobRecord;
 use slabs_mail::SentEmail;
 use sqlx::migrate::Migrator;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -127,6 +128,17 @@ impl TestApp {
             router,
             jobs,
             temp_dir,
+        }
+    }
+
+    /// Create a stateful [`TestClient`] that carries `Set-Cookie` updates (including removals)
+    /// and optional default headers (such as `Host`) across requests.
+    #[must_use]
+    pub fn client(&self) -> TestClient<'_> {
+        TestClient {
+            app: self,
+            cookies: BTreeMap::new(),
+            default_headers: Vec::new(),
         }
     }
 
@@ -630,6 +642,203 @@ impl Drop for TestApp {
     }
 }
 
+fn parse_set_cookie(raw: &str) -> Option<(String, Option<String>)> {
+    let mut parts = raw.split(';');
+    let pair = parts.next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let value = value.trim();
+    let expired = parts.any(|attr| {
+        attr.trim().split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("max-age")
+                && v.trim().parse::<i64>().is_ok_and(|secs| secs <= 0)
+        })
+    });
+    if value.is_empty() || expired {
+        Some((name.to_owned(), None))
+    } else {
+        Some((name.to_owned(), Some(value.to_owned())))
+    }
+}
+
+/// Stateful browser-like HTTP client over [`TestApp`] that tracks cookies and optional default
+/// headers across requests.
+///
+/// Created via [`TestApp::client`]. Automatically persists `Set-Cookie` headers and removes
+/// cookies cleared with an empty value or `Max-Age=0`.
+#[derive(Debug)]
+pub struct TestClient<'a> {
+    app: &'a TestApp,
+    cookies: BTreeMap<String, String>,
+    default_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl TestClient<'_> {
+    /// Seed a cookie on this client before issuing requests (builder style).
+    #[must_use]
+    pub fn with_cookie(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.cookies.insert(name.into(), value.into());
+        self
+    }
+
+    /// Insert or overwrite a cookie on this client.
+    pub fn set_cookie(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.cookies.insert(name.into(), value.into());
+    }
+
+    /// Attach a default request header sent on every request from this client (for example
+    /// `"host"` when testing subdomain-scoped tenants).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` or `value` is not a valid HTTP header name/value.
+    #[must_use]
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).expect("invalid header name");
+        let header_value = HeaderValue::from_str(value).expect("invalid header value");
+        self.default_headers.push((header_name, header_value));
+        self
+    }
+
+    /// Read the current stored value of cookie `name`, if present.
+    #[must_use]
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.cookies.get(name).map(String::as_str)
+    }
+
+    /// Format all stored cookies as an HTTP `Cookie` header value (`"a=1; b=2"`).
+    #[must_use]
+    pub fn cookie_header(&self) -> String {
+        self.cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Remove all stored cookies from this client.
+    pub fn clear_cookies(&mut self) {
+        self.cookies.clear();
+    }
+
+    fn apply_response_cookies(&mut self, headers: &http::HeaderMap) {
+        for value in headers.get_all(header::SET_COOKIE) {
+            if let Ok(raw) = value.to_str() {
+                if let Some((name, val)) = parse_set_cookie(raw) {
+                    match val {
+                        Some(v) => {
+                            self.cookies.insert(name, v);
+                        }
+                        None => {
+                            self.cookies.remove(&name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send a raw HTTP [`Request`] with this client's default headers and cookie jar, then merge
+    /// any returned `Set-Cookie` headers back into the jar.
+    pub async fn request(&mut self, mut req: Request<Body>) -> TestResponse {
+        for (name, value) in &self.default_headers {
+            if !req.headers().contains_key(name) {
+                req.headers_mut().insert(name.clone(), value.clone());
+            }
+        }
+        if !self.cookies.is_empty() && !req.headers().contains_key(header::COOKIE) {
+            let hdr = self.cookie_header();
+            req.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&hdr).expect("valid cookie header"),
+            );
+        }
+        let response = self.app.request(req).await;
+        self.apply_response_cookies(&response.headers);
+        response
+    }
+
+    /// Send a `GET` request to `uri`.
+    pub async fn get(&mut self, uri: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        self.request(req).await
+    }
+
+    /// Send a `POST` request with a JSON body to `uri`.
+    pub async fn post_json<T: Serialize>(&mut self, uri: &str, body: &T) -> TestResponse {
+        let payload = serde_json::to_vec(body).unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .unwrap();
+        self.request(req).await
+    }
+
+    /// Send a `PATCH` request with a JSON body to `uri`.
+    pub async fn patch_json<T: Serialize>(&mut self, uri: &str, body: &T) -> TestResponse {
+        let payload = serde_json::to_vec(body).unwrap();
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .unwrap();
+        self.request(req).await
+    }
+
+    /// Send a `DELETE` request to `uri`.
+    pub async fn delete(&mut self, uri: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        self.request(req).await
+    }
+
+    /// Send a `POST` request with an empty body to `uri`.
+    pub async fn post_empty(&mut self, uri: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        self.request(req).await
+    }
+
+    /// Send an HTMX `POST` request (`HX-Request: true`) with a URL-encoded form body.
+    pub async fn post_form(&mut self, uri: &str, form_body: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("hx-request", "true")
+            .body(Body::from(form_body.to_string()))
+            .unwrap();
+        self.request(req).await
+    }
+
+    /// Send a plain browser `POST` request (no `HX-Request` header) with a URL-encoded form body.
+    pub async fn post_plain_form(&mut self, uri: &str, form_body: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form_body.to_string()))
+            .unwrap();
+        self.request(req).await
+    }
+}
+
 /// Captured HTTP response returned by [`TestApp`] request methods.
 #[derive(Debug)]
 pub struct TestResponse {
@@ -662,25 +871,68 @@ impl TestResponse {
     /// from `Set-Cookie` headers, if present.
     ///
     /// Pass the returned string to [`TestApp`] `*_with_cookie` methods to keep the session active.
+    #[must_use]
     pub fn session_cookie(&self) -> Option<String> {
         let mut found: Option<String> = None;
         for value in self.headers.get_all(header::SET_COOKIE) {
             if let Ok(s) = value.to_str() {
-                if let Some(pair) = s.split(';').next() {
-                    if let Some(val) = pair
-                        .strip_prefix("slabs_session=")
-                        .or_else(|| pair.strip_prefix("__Host-slabs_session="))
-                    {
-                        if val.is_empty() {
-                            found = None;
-                        } else {
-                            found = Some(pair.to_string());
-                        }
+                if let Some((name, val)) = parse_set_cookie(s) {
+                    if name == "slabs_session" || name == "__Host-slabs_session" {
+                        found = val.map(|v| format!("{name}={v}"));
                     }
                 }
             }
         }
         found
+    }
+
+    /// Extract the last non-empty `{name}=...` cookie pair from `Set-Cookie` headers, if present.
+    ///
+    /// Returns `None` if `name` was not set or was cleared (empty value or `Max-Age=0`).
+    #[must_use]
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        self.cookie_value(name).map(|v| format!("{name}={v}"))
+    }
+
+    /// Extract the last non-empty value for cookie `name` from `Set-Cookie` headers, if present.
+    #[must_use]
+    pub fn cookie_value(&self, name: &str) -> Option<String> {
+        let mut found: Option<String> = None;
+        for value in self.headers.get_all(header::SET_COOKIE) {
+            if let Ok(s) = value.to_str() {
+                if let Some((cookie_name, val)) = parse_set_cookie(s) {
+                    if cookie_name == name {
+                        found = val;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Combine all active (non-removed) cookies from this response's `Set-Cookie` headers into a
+    /// single HTTP `Cookie` header string (`"a=1; b=2"`).
+    #[must_use]
+    pub fn cookies(&self) -> String {
+        let mut jar = BTreeMap::new();
+        for value in self.headers.get_all(header::SET_COOKIE) {
+            if let Ok(s) = value.to_str() {
+                if let Some((name, val)) = parse_set_cookie(s) {
+                    match val {
+                        Some(v) => {
+                            jar.insert(name, v);
+                        }
+                        None => {
+                            jar.remove(&name);
+                        }
+                    }
+                }
+            }
+        }
+        jar.into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Assert that the response status equals `expected`, returning `&self` for chaining.
@@ -1005,5 +1257,87 @@ mod tests {
         let last = app.last_sent_email().await.expect("last sent email");
         assert_eq!(last.subject, "Second");
         assert_eq!(last.to_addr, "second@example.com");
+    }
+
+    async fn set_tenant_cookies(
+        State(ctx): State<AppCtx>,
+        jar: CookieJar,
+    ) -> SlabResult<(CookieJar, String)> {
+        let (_, session_cookie) = ctx.auth.create_session("usr_1", "admin", 7).await?;
+        let tenant_cookie =
+            ctx.auth
+                .sign_cookie("active_org", "org_alpha", Duration::from_secs(3600))?;
+        Ok((jar.add(session_cookie).add(tenant_cookie), "ok".to_string()))
+    }
+
+    async fn clear_tenant_cookie(
+        State(ctx): State<AppCtx>,
+        jar: CookieJar,
+    ) -> SlabResult<(CookieJar, String)> {
+        Ok((
+            jar.add(ctx.auth.clear_cookie("active_org")),
+            "cleared".to_string(),
+        ))
+    }
+
+    async fn inspect_tenant(
+        State(ctx): State<AppCtx>,
+        headers: HeaderMap,
+        jar: CookieJar,
+    ) -> SlabResult<String> {
+        let session = ctx.auth.require_session(&jar).await?;
+        let org = ctx
+            .auth
+            .verify_cookie(&jar, "active_org")
+            .unwrap_or_else(|| "none".to_string());
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none");
+        Ok(format!("{}:{org}:{host}", session.user_id))
+    }
+
+    #[tokio::test]
+    async fn test_client_tracks_multi_cookie_updates_removals_and_default_headers() {
+        let app = TestApp::boot(
+            "client_test",
+            &empty_migrator(),
+            vec![
+                SlabDef::post("/enter", set_tenant_cookies)
+                    .name("tenant.enter")
+                    .public(),
+                SlabDef::post("/leave", clear_tenant_cookie)
+                    .name("tenant.leave")
+                    .public(),
+                SlabDef::get("/inspect", inspect_tenant).name("tenant.inspect"),
+            ],
+            vec![],
+        )
+        .await;
+
+        let mut client = app.client().with_header("host", "alpha.example.test");
+        let entered = client.post_empty("/enter").await;
+        entered.assert_ok();
+        assert!(entered.session_cookie().is_some());
+        assert!(entered.cookie("active_org").is_some());
+        assert!(entered.cookies().contains("slabs_session="));
+        assert!(entered.cookies().contains("active_org="));
+
+        client
+            .get("/inspect")
+            .await
+            .assert_ok()
+            .assert_contains("usr_1:org_alpha:alpha.example.test");
+
+        let left = client.post_empty("/leave").await;
+        left.assert_ok();
+        assert!(left.cookie("active_org").is_none());
+        assert!(client.cookie("active_org").is_none());
+
+        client
+            .get("/inspect")
+            .await
+            .assert_ok()
+            .assert_contains("usr_1:none:alpha.example.test");
     }
 }
