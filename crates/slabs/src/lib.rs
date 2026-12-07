@@ -1,4 +1,8 @@
-//! Batteries-included Transaction Script web framework in Rust.
+//! Full-stack Rust web framework built on Axum 0.8, `SQLx`, `SQLite` WAL, Maud, and HTMX.
+//!
+//! Slabs (`slabs-framework`) organizes every HTTP endpoint and background job into one
+//! self-contained Transaction Script file with compile-time discovery and zero Node.js
+//! (separate from Tokio's low-level `slab` memory data structure crate).
 //!
 //! # What this crate owns
 //!

@@ -28,8 +28,8 @@ license = "MIT"
 repository = "https://github.com/slabsframework/slabs"
 homepage = "https://slabsframework.github.io/slabs/"
 readme = "README.md"
-keywords = ["web", "framework", "axum", "sqlx", "htmx"]
-categories = ["web-programming::http-server"]
+keywords = ["web-framework", "axum", "sqlx", "sqlite", "htmx"]
+categories = ["web-programming", "web-programming::http-server"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

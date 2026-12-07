@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Batteries-included, agent-first Transaction Script web framework in Rust"
+description = "Full-stack Rust web framework on Axum, SQLx, SQLite WAL, Maud, and HTMX for parallel AI agents and humans"
 
 [lib]
 name = "slabs"
