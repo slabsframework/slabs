@@ -1174,8 +1174,8 @@ async fn handle(
         }},
     )
     .theme(ctx.config.default_theme)
-    .stylesheets(&ctx.assets.stylesheet_urls())
-    .scripts(&ctx.assets.behavior_urls());
+    .stylesheets(ctx.assets.stylesheet_urls_slice())
+    .scripts(ctx.assets.behavior_urls_slice());
 
     Ok(page.into_response())
 }}
@@ -13155,6 +13155,8 @@ ENV SLABS_ENV=development
             render_html_slab_template("pages", "show_items", HttpMethod::Get, "/items"),
         )
         .unwrap();
+        let show_items = fs::read_to_string(app_dir.join("slabs/pages/show_items.rs")).unwrap();
+        assert!(show_items.contains(".stylesheets(ctx.assets.stylesheet_urls_slice())"));
         fs::write(
             app_dir.join("slabs/pages/create_item_form.rs"),
             render_html_slab_template("pages", "create_item_form", HttpMethod::Post, "/items"),
