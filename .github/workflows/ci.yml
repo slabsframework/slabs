@@ -32,6 +32,12 @@ jobs:
       - name: Verify bundled crate docs match docs/src
         run: sh docs/scripts/sync-crate-docs.sh --check
 
+      - name: Verify bundled UI guidance
+        run: sh scripts/sync-cli-skills.sh --check
+
+      - name: Test UI evaluation harness
+        run: python3 -m unittest discover -s evals/ui -p 'test_*.py'
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

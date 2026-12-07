@@ -149,6 +149,12 @@ slabs verify ui --env DEMO_MODE=true
 
 `slabs verify ui` automatically rebuilds Tailwind CSS if `assets/input.css` is newer than `assets/styles/app.css`, discovers `tests/bombadil/app.ts` (or the first `*.ts` spec under `tests/bombadil/`), checks universal LTL invariants (zero uncaught browser errors, zero HTTP 4xx/5xx asset failures, zero server error pages, visible `<main>` content, zero horizontal overflow, consistent `data-theme`/`html.dark` state, and zero raw JSON leaks), cleans up the ephemeral sandbox on exit, and preserves the `.trace` file on violation for `bombadil browser inspect <trace>`. Pass `--url http://127.0.0.1:3000` to verify an already-running dev server.
 
+New specifications also check that visible dialogs have names and that explicitly declared `aria-errormessage` references resolve while their fields are marked invalid. These are deliberately narrow checks: native validation and `aria-describedby` remain valid alternatives, and passing does not certify accessibility.
+
+`slabs new app` and `slabs verify init` create `tests/bombadil/ui-checks.js`, an app-owned browser module exposing `auditDocument`, `dialogState`, `associatedErrorState`, `layoutState`, and `motionState`. Use these in targeted browser tests after real keyboard input, HTMX replacements, viewport/text-size changes, and reduced-motion emulation. A synthetic `KeyboardEvent` does not exercise browser default keyboard behavior. The `verify-ui` skill specifies the scenarios and expected observations.
+
+Existing apps keep their custom specifications and helpers during `slabs skills sync`. Review and merge the new checks into those specs; `slabs verify init --force` replaces `app.ts` but preserves an existing `ui-checks.js`.
+
 ## Formal state-machine verification with `slabs verify model`
 
 Pair Bombadil's UI property testing with exhaustive pure-Rust backend state-machine verification using [Stateright](https://docs.rs/stateright) (zero external runtimes; runs automatically inside `slabs check` / `cargo nextest run` as well as directly via `slabs verify model`):

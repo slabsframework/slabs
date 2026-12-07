@@ -12,13 +12,14 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 ## Agent skills in this repository
 
-Seven procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
+Eight procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
 
 - [`skills/add-slab/SKILL.md`](skills/add-slab/SKILL.md): end-to-end procedure for authoring and testing a new slab.
 - [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): expand-and-contract schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
 - [`skills/review-slab/SKILL.md`](skills/review-slab/SKILL.md): audit checklist for Slabs-specific database, security, and formatting pitfalls.
 - [`skills/deploy-app/SKILL.md`](skills/deploy-app/SKILL.md): production pre-flight checks, zero-downtime deployment, and rollback checklist for Kamal 2, Fly.io, and VPS hosts.
 - [`skills/fix-incident/SKILL.md`](skills/fix-incident/SKILL.md): closed-loop triage, reproduction, query-plan inspection, and fix workflow for runtime errors and slow routes.
+- [`skills/build-ui/SKILL.md`](skills/build-ui/SKILL.md): task-specific Maud, native CSS, HTMX, accessibility, and browser-support recipes.
 - [`skills/verify-ui/SKILL.md`](skills/verify-ui/SKILL.md): autonomous browser UI property-based testing workflow with Bombadil (`slabs verify ui`).
 - [`skills/verify-model/SKILL.md`](skills/verify-model/SKILL.md): exhaustive backend state-machine and concurrency model checking with Stateright (`slabs verify model`).
 
@@ -54,6 +55,8 @@ Seven procedural skills live in `skills/` for multi-step Slabs workflows (`slabs
 2. **Safe Markdown rendering.** Render user-authored Markdown with `html::render_markdown(&text)` (`pulldown-cmark` with raw HTML and unsafe URL schemes stripped so neither XSS nor `hx-*`/`x-init` attributes can be injected).
 3. **Standard vendored libraries.** `html::document` loads vendored MIT assets from `/_slabs/vendor/`: Basecoat UI (shadcn tokens and component classes for HTML), HTMX 2, HTMX SSE, Idiomorph (`hx-ext="morph"`), and Alpine.js 3, plus `@view-transition { navigation: auto; }`. Use native `<dialog>` and `popover` for modals and popovers.
 4. **Tailwind CSS v4.** Compile utility CSS with the standalone `tailwindcss` binary via `slabs css` (or `slabs dev` for live watch). Keep Tailwind utility classes inside `slabs/` so `@source "../slabs"` in `assets/input.css` scans them.
+
+5. **Browser support and progressive enhancement.** Essential interactions use Baseline Widely Available features unless the app declares a different support policy. Newer capabilities require feature detection and a usable fallback. Read `skills/build-ui/SKILL.md` and only the recipes needed for UI work; preserve keyboard access, focus restoration, associated form errors, and reduced motion. Load only the vendor assets each page needs with `html::Page::bare` or the individual `with_*` switches.
 
 ## Testing, formatting, and lint policy
 

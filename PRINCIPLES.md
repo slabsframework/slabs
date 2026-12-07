@@ -97,6 +97,8 @@ Slabs renders HTML on the server and ships zero Node.js or npm tooling:
 - **Native browser capabilities:** Modals use `<dialog>`, menus use `popover`, page transitions use `@view-transition { navigation: auto; }`, and real-time updates stream over Server-Sent Events and WebSockets (`slabs-realtime` with `Presence` tracking).
 - **Standalone CSS compilation:** `slabs css` and `slabs dev` invoke the single standalone `tailwindcss` v4 binary against `@source "../slabs"`, with zero npm packages.
 
+Browser support is explicit: essential interactions use Baseline Widely Available features unless the application documents another target. Newer capabilities enhance a working baseline with feature detection and a usable fallback. UI recipes in `build-ui` pair Maud examples with keyboard, focus, validation, reduced-motion, and HTMX lifecycle checks. Browser support data is dated and reviewed when recipes change; it is not inferred from an API being available in the development browser.
+
 ## 8. Single binary, boring infrastructure, zero-downtime deploys, and fast rollbacks
 
 A Slabs application compiles to one native binary with static assets content-hashed under `/assets/{hash}/{*path}` and SQL migrations embedded via `sqlx::migrate!("./migrations")`.

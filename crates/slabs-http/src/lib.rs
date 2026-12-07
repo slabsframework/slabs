@@ -111,6 +111,8 @@ const HOUSEKEEPING_INTERVAL_SECS: u64 = 3600;
 const LATENCY_BUCKETS_MS: [u64; 8] = [10, 25, 50, 100, 250, 500, 1000, 2500];
 const BASECOAT_CSS: &str = concat!(
     "@view-transition { navigation: auto; }\n",
+    "@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } ",
+    "::view-transition-group(*) { animation: none; } }\n",
     include_str!("../assets/vendor/basecoat.min.css"),
     "\n",
     include_str!("../assets/vendor/basecoat-system-dark.css")

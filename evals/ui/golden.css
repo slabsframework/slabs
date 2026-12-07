@@ -1,0 +1,9 @@
+html { font-family: system-ui, sans-serif; }
+body { margin: 0; padding: 1rem; }
+main { max-inline-size: 60rem; margin-inline: auto; }
+button, input { font: inherit; max-inline-size: 100%; box-sizing: border-box; }
+nav { display: flex; flex-wrap: wrap; gap: 1rem; }
+[hidden] { display: none !important; }
+a { overflow-wrap: anywhere; }
+dialog { max-inline-size: min(30rem, 85vw); }
+:focus-visible { outline: 3px solid Highlight; outline-offset: 3px; }

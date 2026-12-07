@@ -1822,7 +1822,7 @@ pub mod redact {
         const PREFIXES: &[&str] = &[
             "slb_",
             "whsec_",
-            "sk_live_",
+            "sk_live_", // slabs:allow-secret: redaction prefix only, not a credential
             "sk_test_",
             "ghp_",
             "github_pat_",

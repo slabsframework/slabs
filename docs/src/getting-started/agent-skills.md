@@ -1,6 +1,6 @@
 # Use Slabs agent skills in your workflow
 
-Pair always-on repository rules in `AGENTS.md` and `CLAUDE.md` with the seven procedural skills in `skills/`. Every new project created by `slabs new app` writes canonical copies of all seven skills to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` (with a copy fallback on Windows) so Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot discover the exact same skill files with zero duplication.
+Pair always-on repository rules in `AGENTS.md` and `CLAUDE.md` with the eight procedural skills in `skills/`. Every new project created by `slabs new app` writes canonical copies of all eight skills to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` (with a copy fallback on Windows) so Claude Code, Codex, Antigravity, Pi, Cursor, and Copilot discover the exact same skill files with zero duplication.
 
 ## Why static rules live in `AGENTS.md` and `CLAUDE.md`
 
@@ -19,9 +19,9 @@ This keeps one source of truth across coding tools with no duplicated instructio
 
 Multi-step procedures do not belong in `AGENTS.md`. Putting long checklists into the root file inflates every session prompt even when an agent is doing unrelated work. Move repeatable workflows into focused `SKILL.md` files that agents load on demand.
 
-## The seven Slabs agent skills
+## The eight Slabs agent skills
 
-The [Slabs repository](https://github.com/slabsframework/slabs) ships seven skills under `skills/` following the open Agent Skills specification (`SKILL.md` with YAML frontmatter). A workspace unit test asserts that the copies bundled by `slabs new app` match `skills/*/SKILL.md` byte for byte on every release:
+The [Slabs repository](https://github.com/slabsframework/slabs) ships eight skills under `skills/` following the open Agent Skills specification (`SKILL.md` with YAML frontmatter). A workspace unit test asserts that the copies bundled by `slabs new app` match `skills/*/SKILL.md` and the bundled UI reference files byte for byte on every release:
 
 | Skill file | When to use it | What it enforces |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ The [Slabs repository](https://github.com/slabsframework/slabs) ships seven skil
 | `skills/review-slab/SKILL.md` | Auditing a pull request or completed feature before merging. | Consult `slabs docs read authentication` and `slabs docs read sqlite-wal`, check for stray MVC folders or `src/lib.rs` route/schedule edits, leading `_` prefixes on helper files, duplicated security invariants or multi-step write state machines across sibling API and HTML slabs (prefer one slab or `_helpers.rs`), Axum 0.8 syntax, `ctx.db.reader()` vs `BEGIN IMMEDIATE`, parameterized binds, `fts5_query` escaping, atomic job enqueues instead of in-tx `ctx.mail.send`, explicit line-1 auth guards or `.public()`, `possible-idor` ownership scoping, rate limits, `html::render_markdown`, `BlobMeta::into_safe_response` or `into_safe_stream_response`, `json_script`, `fingerprint` checks on optimistic updates, co-located tests, `tests/bombadil/*.ts` UI coverage (`slabs verify ui`), `slabs skills sync --check`, `slabs manifest --diff origin/main --fail-on-auth-downgrade`, and `slabs check`. |
 | `skills/deploy-app/SKILL.md` | Shipping a release, verifying production health after rollout, or rolling back on Kamal 2, Fly.io, or a Linux VPS. | Check `slabs docs read deployment`, run `slabs doctor` and `slabs check --no-docs`, generate single-writer SQLite configs with `slabs deploy init --target kamal\|fly\|vps`, verify `SLABS_ENV=production`, a 32-byte `SLABS_SECRET_KEY`, and zero unknown `SLABS_*` env vars, confirm expand-and-contract migrations, take a pre-deploy SQLite or Litestream backup, tag Docker images with an immutable git SHA (the `Dockerfile` compiles minified Tailwind CSS `v4.1.4` automatically), respect SQLite single-writer rollout limits and `PRAGMA wal_checkpoint(TRUNCATE)` drain, verify post-deploy health via `/health/ready`, `/_slabs/metrics` (`Authorization: Bearer $SLABS_METRICS_TOKEN`), and `slabs incidents list`, and keep rollback commands ready. |
 | `skills/fix-incident/SKILL.md` | Triaging and fixing active (`open` or `reopened`) runtime errors, slow routes, slow jobs, or user bug reports from `slabs_incidents`. | Check `slabs docs read incidents-and-performance`, pull `slabs incidents list --json` and `slabs incidents perf --json`, inspect `slabs incidents show <id>` (including its `repro_test` skeleton and `recent_occurrences_json`), read only the reported `source_file` and `schema.sql`, write a failing co-located test (using `Db::explain_query_plan` for slow queries), fix the bug, run `slabs check`, and resolve with `slabs incidents resolve <id> --sha <sha>`. See [Track incidents, bug reports, and performance](../digging-deeper/incidents-and-performance.md). |
+| `skills/build-ui/SKILL.md` | Building or updating HTML, CSS, forms, navigation, tables, or live UI. | Load only the relevant offline recipes for Maud and HTMX, honor the browser-support policy, use native elements and minimal assets, and verify accessibility and dynamic updates. |
 | `skills/verify-ui/SKILL.md` | Running autonomous browser UI property-based verification after UI, HTMX, SSE, layout, or client-behavior changes. | Scaffold `tests/bombadil/app.ts` with `slabs verify init`, run `slabs verify ui` against an isolated ephemeral sandbox using the standalone `bombadil` binary (zero Node.js), inspect any violation trace with `bombadil browser inspect`, and promote failures into co-located regression tests without weakening properties. |
 | `skills/verify-model/SKILL.md` | Exhaustively model checking backend state machines, optimistic locks, `BEGIN IMMEDIATE` TOCTOU races, transactional idempotency, or fractional list ordering with Stateright. | Add `stateright = "0.31"` under `[dev-dependencies]`, model exact SQL transaction boundaries in `tests/formal_<domain>.rs` with `Property::always` + `Property::sometimes` + `unique_state_count()` floors and a negative counterexample test, run `slabs verify model`, and promote any counterexample into a co-located SQLite test without weakening invariants. |
 
@@ -37,7 +38,7 @@ The [Slabs repository](https://github.com/slabsframework/slabs) ships seven skil
 
 1. Keep `AGENTS.md` at your application root with your commands, schema notes, and architecture rules.
 2. Add `CLAUDE.md` at your application root containing `@AGENTS.md`.
-3. Run `slabs skills sync` after creating or upgrading an existing app to install or refresh all seven framework-owned skills in `.agents/skills/` and keep `.claude/skills -> ../.agents/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`, `tests/formal_*.rs`) or custom skills under `.agents/skills/`:
+3. Run `slabs skills sync` after creating or upgrading an existing app to install or refresh all eight framework-owned skills in `.agents/skills/` and keep `.claude/skills -> ../.agents/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`, `tests/formal_*.rs`) or custom skills under `.agents/skills/`:
 
 ```bash
 # Refresh framework-owned skills in place
@@ -47,7 +48,7 @@ slabs skills sync
 slabs skills sync --check
 ```
 
-`slabs doctor` also checks whether all seven bundled skills are present and current, warns if `tests/bombadil/*.ts` is missing, and reports any discovered `tests/formal_*.rs` Stateright models.
+`slabs doctor` also checks whether all eight bundled skills are present and current, warns if `tests/bombadil/*.ts` is missing, and reports any discovered `tests/formal_*.rs` Stateright models.
 
 ## Version-matched offline documentation
 
@@ -78,3 +79,11 @@ To make offline documentation discoverable without manual prompting:
 ## Keep skills focused as your app grows
 
 Add a new skill only for a repeatable, multi-step procedure with clear verification commands (such as adding a billing webhook or rotating keys). Keep each `SKILL.md` short, concrete, and scoped to one task. Move one-line rules that apply to every edit back into `AGENTS.md`.
+
+## Focused UI guidance
+
+`build-ui/SKILL.md` routes to six supporting files: browser support, dialogs, forms, navigation, tables, and live updates. Read the support policy and only the recipes relevant to the change. Each recipe includes Maud markup, browser behavior, HTMX lifecycle considerations, and observable checks. The files are bundled with the CLI for offline use; no Node or npm installer is needed.
+
+`slabs skills sync` refreshes the framework-owned reference files as well as skill entrypoints. It preserves additional app-owned files, custom skills, `AGENTS.md`, and existing browser specifications. `slabs skills sync --check` and `slabs doctor` detect missing or stale reference files too. If an app customizes a bundled recipe, copy it to an app-owned filename before syncing.
+
+The framework's `evals/ui/` harness compares guided and unguided implementations on isolated Maud tasks, using browser behavior rather than source-text resemblance to grade results. Calibration against known working and broken implementations checks the graders before agent trials. Scores measure the covered scenarios, not complete accessibility or browser compatibility.

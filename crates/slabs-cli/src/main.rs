@@ -2665,7 +2665,8 @@ jobs:
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
 - Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
-- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `verify-model`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `verify-model`, `build-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
+- Browser support: essential interactions use Baseline Widely Available features. Newer capabilities require feature detection and a usable fallback; honor an explicit application browser policy. Read `.agents/skills/build-ui/SKILL.md` for UI recipes and verify keyboard, focus, form errors, and reduced motion.
 - Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, `slabs verify model` (when formal models exist), and `slabs verify ui` (after UI changes) before finishing changes.
 "
     );
@@ -2704,6 +2705,7 @@ jobs:
     fs::write(dir.join("AGENTS.md"), agents_md)?;
     fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
     fs::write(dir.join("tests/bombadil/app.ts"), STARTER_BOMBADIL_SPEC)?;
+    fs::write(dir.join("tests/bombadil/ui-checks.js"), UI_CHECKS)?;
     write_bundled_skills(dir)?;
 
     Ok(())
@@ -2717,14 +2719,67 @@ const BUNDLED_SKILLS: &[(&str, &str)] = &[
     ("fix-incident", SKILL_FIX_INCIDENT),
     ("verify-ui", SKILL_VERIFY_UI),
     ("verify-model", SKILL_VERIFY_MODEL),
+    ("build-ui", include_str!("../skills/build-ui/SKILL.md")),
 ];
 
-fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    for (skill_name, contents) in BUNDLED_SKILLS {
-        let skill_dir = dir.join(".agents/skills").join(skill_name);
-        fs::create_dir_all(&skill_dir)?;
-        fs::write(skill_dir.join("SKILL.md"), contents)?;
+// Keep resources inside the CLI package so published binaries work offline.
+const BUNDLED_SKILL_RESOURCES: &[(&str, &str, &str)] = &[
+    (
+        "build-ui",
+        "references/browser-support.md",
+        include_str!("../skills/build-ui/references/browser-support.md"),
+    ),
+    (
+        "build-ui",
+        "references/dialogs.md",
+        include_str!("../skills/build-ui/references/dialogs.md"),
+    ),
+    (
+        "build-ui",
+        "references/forms.md",
+        include_str!("../skills/build-ui/references/forms.md"),
+    ),
+    (
+        "build-ui",
+        "references/navigation.md",
+        include_str!("../skills/build-ui/references/navigation.md"),
+    ),
+    (
+        "build-ui",
+        "references/tables.md",
+        include_str!("../skills/build-ui/references/tables.md"),
+    ),
+    (
+        "build-ui",
+        "references/live-updates.md",
+        include_str!("../skills/build-ui/references/live-updates.md"),
+    ),
+];
+
+fn bundled_skill_files() -> impl Iterator<Item = (String, &'static str)> {
+    BUNDLED_SKILLS
+        .iter()
+        .map(|(name, contents)| (format!("{name}/SKILL.md"), *contents))
+        .chain(
+            BUNDLED_SKILL_RESOURCES
+                .iter()
+                .map(|(name, path, contents)| (format!("{name}/{path}"), *contents)),
+        )
+}
+
+fn write_skill_files(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    for (relative, contents) in bundled_skill_files() {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, contents)?;
     }
+    Ok(())
+}
+
+fn write_bundled_skills(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    write_skill_files(&dir.join(".agents/skills"))?;
 
     ensure_claude_skills_link(dir)?;
     Ok(())
@@ -2746,11 +2801,7 @@ fn ensure_claude_skills_link(dir: &Path) -> Result<(), Box<dyn std::error::Error
                 fs::remove_file(&claude_skills)?;
             } else if meta.is_dir() {
                 // Keep existing concrete directory synced if the user replaced the symlink.
-                for (skill_name, contents) in BUNDLED_SKILLS {
-                    let claude_skill_dir = claude_skills.join(skill_name);
-                    fs::create_dir_all(&claude_skill_dir)?;
-                    fs::write(claude_skill_dir.join("SKILL.md"), contents)?;
-                }
+                write_skill_files(&claude_skills)?;
                 return Ok(());
             } else {
                 fs::remove_file(&claude_skills)?;
@@ -2761,11 +2812,7 @@ fn ensure_claude_skills_link(dir: &Path) -> Result<(), Box<dyn std::error::Error
 
     #[cfg(not(unix))]
     {
-        for (skill_name, contents) in BUNDLED_SKILLS {
-            let claude_skill_dir = claude_skills.join(skill_name);
-            fs::create_dir_all(&claude_skill_dir)?;
-            fs::write(claude_skill_dir.join("SKILL.md"), contents)?;
-        }
+        write_skill_files(&claude_skills)?;
     }
 
     Ok(())
@@ -2798,6 +2845,16 @@ fn audit_bundled_skills(app_dir: &Path) -> SkillsAudit {
         }
     }
 
+    for (name, relative, expected) in BUNDLED_SKILL_RESOURCES {
+        let path = app_dir.join(".agents/skills").join(name).join(relative);
+        match fs::read_to_string(path) {
+            Ok(actual) if actual == *expected => {}
+            Ok(_) if !audit.stale.contains(name) => audit.stale.push(name),
+            Err(_) if !audit.missing.contains(name) => audit.missing.push(name),
+            _ => {}
+        }
+    }
+
     let claude_skills = app_dir.join(".claude/skills");
     #[cfg(unix)]
     {
@@ -2807,9 +2864,9 @@ fn audit_bundled_skills(app_dir: &Path) -> SkillsAudit {
                     == Some(Path::new("../.agents/skills"))
             } else {
                 m.is_dir()
-                    && BUNDLED_SKILLS.iter().all(|(name, expected)| {
-                        fs::read_to_string(claude_skills.join(name).join("SKILL.md"))
-                            .is_ok_and(|c| c == *expected)
+                    && bundled_skill_files().all(|(relative, expected)| {
+                        fs::read_to_string(claude_skills.join(relative))
+                            .is_ok_and(|c| c == expected)
                     })
             }
         });
@@ -2819,9 +2876,8 @@ fn audit_bundled_skills(app_dir: &Path) -> SkillsAudit {
     }
     #[cfg(not(unix))]
     {
-        let synced = BUNDLED_SKILLS.iter().all(|(name, expected)| {
-            fs::read_to_string(claude_skills.join(name).join("SKILL.md"))
-                .is_ok_and(|c| c == *expected)
+        let synced = bundled_skill_files().all(|(relative, expected)| {
+            fs::read_to_string(claude_skills.join(relative)).is_ok_and(|c| c == expected)
         });
         if !synced {
             audit.claude_link_missing = true;
@@ -2863,21 +2919,21 @@ fn run_skills_sync(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error
     let mut updated = 0usize;
     let mut unchanged = 0usize;
 
-    for (skill_name, expected) in BUNDLED_SKILLS {
-        let skill_dir = app_dir.join(".agents/skills").join(skill_name);
-        let path = skill_dir.join("SKILL.md");
+    for (relative, expected) in bundled_skill_files() {
+        let path = app_dir.join(".agents/skills").join(relative);
+        let skill_dir = path.parent().ok_or("skill file has no parent directory")?;
         match fs::read_to_string(&path) {
-            Ok(actual) if actual == *expected => {
+            Ok(actual) if actual == expected => {
                 unchanged += 1;
             }
             Ok(_) => {
-                fs::create_dir_all(&skill_dir)?;
+                fs::create_dir_all(skill_dir)?;
                 fs::write(&path, expected)?;
                 updated += 1;
                 println!("Updated skill: {}", path.display());
             }
             Err(_) => {
-                fs::create_dir_all(&skill_dir)?;
+                fs::create_dir_all(skill_dir)?;
                 fs::write(&path, expected)?;
                 created += 1;
                 println!("Created skill: {}", path.display());
@@ -2887,7 +2943,7 @@ fn run_skills_sync(app_dir: &Path, check: bool) -> Result<(), Box<dyn std::error
 
     ensure_claude_skills_link(app_dir)?;
     println!(
-        "Synced {} bundled Slabs skills ({created} created, {updated} updated, {unchanged} unchanged). App-owned specs and custom skills were left untouched.",
+        "Synced {} bundled Slabs skills ({created} files created, {updated} updated, {unchanged} unchanged). App-owned specs and custom skills were left untouched.",
         BUNDLED_SKILLS.len()
     );
     Ok(())
@@ -8293,6 +8349,11 @@ fn scaffold_bombadil_spec(
         .into());
     }
     fs::write(&spec_path, STARTER_BOMBADIL_SPEC)?;
+    // This helper becomes app-owned after scaffolding, just like the specification.
+    let helpers = bombadil_dir.join("ui-checks.js");
+    if !helpers.exists() {
+        fs::write(helpers, UI_CHECKS)?;
+    }
 
     let skill_dir = app_dir.join(".agents/skills/verify-ui");
     let skill_path = skill_dir.join("SKILL.md");
@@ -10845,7 +10906,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - State-changing HTML form endpoints rely on Slabs Fetch Metadata CSRF checks and do not disable origin protections.
 - User-authored Markdown is rendered with `html::render_markdown(&text)` rather than `PreEscaped(`. Any legitimate `PreEscaped(` outside `#[cfg(test)]` has a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
 - Blob download slabs set safe `Content-Disposition` headers for untrusted uploads and do not serve user HTML or SVG inline under the app origin.
-- No hardcoded secrets (`sk_live_`, `re_` API keys, PEM `-----BEGIN ` headers, or `dev-only-change-me-in-production`) exist anywhere in source or config files.
+- No hardcoded secrets (Stripe live keys, Resend API keys, PEM private keys, or production placeholder secrets) exist anywhere in source or config files.
 - `Cargo.toml` enforces `unsafe_code = "forbid"`, and no `unsafe {`, `unsafe fn`, or `#![allow(unsafe_code)]` appears in the codebase.
 - Shared form edits that risk overwriting concurrent updates use an opt-in Optimistic Offline Lock (`version INTEGER NOT NULL DEFAULT 1`, `WHERE id = ? AND version = ?`, returning `SlabError::conflict(...)` `409 Conflict` when `rows_affected() == 0`) or a `fingerprint` check. Skip optimistic locks on append-only rows, hot counters, and CRDT collaborative documents.
 
@@ -11072,206 +11133,10 @@ slabs check --slab <feature>/<action> --explain
    ```
 ";
 
-const STARTER_BOMBADIL_SPEC: &str = r#"// Bombadil UI property-based testing specification for this Slabs app.
-//
-// Zero Node.js runtime required: run with `slabs verify ui`.
+const STARTER_BOMBADIL_SPEC: &str = include_str!("../templates/bombadil-app.ts");
+const UI_CHECKS: &str = include_str!("../templates/ui-checks.js");
 
-import { always } from "@antithesishq/bombadil";
-import { extract } from "@antithesishq/bombadil/browser";
-
-export {
-  back,
-  clicks,
-  forward,
-  inputs,
-  reload,
-  scroll,
-  waitOnce,
-} from "@antithesishq/bombadil/browser/defaults/actions";
-
-export {
-  noConsoleErrors,
-  noHttpErrorCodes,
-  noUncaughtExceptions,
-} from "@antithesishq/bombadil/browser/defaults/properties";
-
-// Enforce zero unhandled promise rejections from application or library code,
-// excluding Chromium's stackless `:0:0` engine-internal cross-document
-// `@view-transition` abort in headless browsers.
-const appUnhandledPromiseRejections = extract((state) =>
-  state.errors.uncaughtExceptions
-    .filter((e) => {
-      if (!(e.text || "").startsWith("Uncaught (in promise)")) return false;
-      const detail = String(
-        e.remote_object?.description ?? e.remote_object?.value ?? e.text ?? "",
-      );
-      const isBrowserViewTransitionAbort =
-        e.line === 0 &&
-        e.column === 0 &&
-        (!e.stacktrace || e.stacktrace.length === 0) &&
-        detail.includes("ViewTransition opt-in disabled");
-      return !isBrowserViewTransitionAbort;
-    })
-    .map((e) =>
-      `${e.text ?? ""} ${e.remote_object?.description ?? e.remote_object?.value ?? ""}`.trim(),
-    ),
-);
-
-export const noUnhandledPromiseRejections = always(
-  () => appUnhandledPromiseRejections.current.length === 0,
-);
-
-const SERVER_ERROR_PATTERNS = [
-  "internal server error",
-  "500 internal",
-  "panicked at",
-  "rust_backtrace",
-  "application error",
-  "service unavailable",
-];
-
-const pageSnapshot = extract((state) => {
-  const doc = state.document;
-  const win = state.window;
-  const html = doc.documentElement;
-  const body = doc.body;
-  const visibleText = body ? body.innerText || "" : "";
-  const main = doc.querySelector("main");
-  const mainRect = main ? main.getBoundingClientRect() : null;
-  const mainText = main ? (main as HTMLElement).innerText || "" : "";
-
-  return {
-    pathname: win.location.pathname || "/",
-    title: doc.title || "",
-    dataTheme: html ? html.getAttribute("data-theme") : null,
-    hasDarkClass: html ? html.classList.contains("dark") : false,
-    visibleText,
-    scrollWidth: html ? html.scrollWidth : 0,
-    innerWidth: win.innerWidth || 0,
-    hasMain: Boolean(main),
-    mainVisible: Boolean(mainRect && mainRect.width > 0 && mainRect.height > 0),
-    mainTextLength: mainText.trim().length,
-  };
-});
-
-export const noServerErrorPages = always(() => {
-  const s = pageSnapshot.current;
-  const lowerBody = s.visibleText.toLowerCase();
-  const lowerTitle = s.title.toLowerCase();
-  return !SERVER_ERROR_PATTERNS.some(
-    (pat) => lowerBody.includes(pat) || lowerTitle.includes(pat),
-  );
-});
-
-export const nonEmptyDocumentTitle = always(() => {
-  return pageSnapshot.current.title.trim().length > 0;
-});
-
-export const mainContentVisible = always(() => {
-  const s = pageSnapshot.current;
-  if (!s.hasMain) return true;
-  return s.mainVisible && s.mainTextLength > 0;
-});
-
-export const noHorizontalOverflow = always(() => {
-  const s = pageSnapshot.current;
-  if (s.innerWidth <= 0) return true;
-  return s.scrollWidth <= s.innerWidth + 2;
-});
-
-export const noRawJsonLeakedIntoDom = always(() => {
-  const text = pageSnapshot.current.visibleText;
-  return !/\{"[a-z_]+":/.test(text);
-});
-
-export const validThemeState = always(() => {
-  const s = pageSnapshot.current;
-  if (s.dataTheme === "dark") return s.hasDarkClass;
-  if (s.dataTheme === "light") return !s.hasDarkClass;
-  return true;
-});
-
-// --- App-specific invariants & targeted action generators ---
-// Add domain-specific LTL properties below (for example: unauthenticated pages
-// never render admin links or secrets, key dialogs open cleanly, and interactive
-// controls keep their expected state across HTMX swaps and history navigation).
-"#;
-
-const SKILL_VERIFY_UI: &str = r"---
-name: verify-ui
-description: Autonomous browser UI property-based testing with Bombadil against an ephemeral Slabs app. Use after UI, HTMX, SSE, layout, or client-behavior changes.
----
-
-# Verify UI with Bombadil
-
-Run autonomous browser exploration with [Bombadil](https://github.com/antithesishq/bombadil) against an isolated ephemeral instance of your Slabs app. No Node.js runtime is required; Bombadil ships as a standalone Rust binary.
-
-## 1. Scaffold or customize your specification
-
-`slabs new app` scaffolds `tests/bombadil/app.ts` automatically. For existing apps that do not yet have a spec under `tests/bombadil/`, scaffold one with:
-
-```bash
-slabs verify init
-```
-
-This creates `tests/bombadil/app.ts` with universal Slabs UI invariants:
-
-- Zero uncaught browser exceptions, unhandled promise rejections, `console.error` logs, or HTTP 4xx/5xx asset errors.
-- Zero server panic or 500 error pages.
-- Visible `<main>` content and non-empty document title on every page.
-- Zero horizontal layout overflow.
-- Consistent `data-theme` / `html.dark` theme state.
-- Zero raw JSON payloads leaked into visible DOM text.
-
-Edit `tests/bombadil/app.ts` to add app-specific invariants (for example: unauthenticated routes must never render admin controls, live SSE containers must format events rather than dumping JSON, and dialogs/popovers must stay navigable).
-
-## 2. Run autonomous UI verification
-
-```bash
-slabs verify ui
-```
-
-`slabs verify ui` automatically:
-
-1. Compiles Tailwind CSS if `assets/input.css` is newer than `assets/styles/app.css` (or missing).
-2. Boots an isolated ephemeral instance of your app (temporary SQLite database, migrations, optional `seeds.sql`, and free loopback port).
-3. Waits for `GET /health/ready` to return HTTP 200.
-4. Runs headless Bombadil against `tests/bombadil/*.ts` for `--time-limit` (default `25s`).
-5. Cleans up the ephemeral process and temporary directory on exit.
-
-Useful flags:
-
-```bash
-# Longer exploration window
-slabs verify ui --time-limit 45s
-
-# Target a specific specification file
-slabs verify ui --spec tests/bombadil/beacon.ts
-
-# Pass extra environment variables to the ephemeral app (repeatable)
-slabs verify ui --env DEMO_MODE=true
-
-# Test an already-running local dev server instead of booting an ephemeral sandbox
-slabs verify ui --url http://127.0.0.1:3000
-
-# Save the trace file even on success
-slabs verify ui --trace /tmp/ui.trace
-```
-
-## 3. Triage a violation
-
-When Bombadil finds a violation, `slabs verify ui` exits non-zero and preserves the `.trace` file:
-
-```bash
-bombadil trace <trace_path>
-bombadil browser inspect <trace_path>
-```
-
-1. Read the sequence of clicks, scrolls, and navigations leading to the violated property.
-2. Add a co-located regression test in the owning `slabs/<feature>/<action>.rs` file.
-3. Fix the root cause and re-run both `slabs check --no-docs` and `slabs verify ui`.
-4. Never weaken a property to silence a real UI failure.
-";
+const SKILL_VERIFY_UI: &str = include_str!("../skills/verify-ui/SKILL.md");
 
 const SKILL_VERIFY_MODEL: &str = r#"---
 name: verify-model
@@ -12143,6 +12008,60 @@ ENV SLABS_ENV=development
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn bundled_ui_resources_match_repository_and_survive_sync() {
+        let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        if skills_dir.is_dir() {
+            for (name, relative, contents) in BUNDLED_SKILL_RESOURCES {
+                assert_eq!(
+                    fs::read_to_string(skills_dir.join(name).join(relative)).unwrap(),
+                    *contents
+                );
+            }
+        }
+        let tmp = temp_test_dir("skill_resources");
+        write_bundled_skills(&tmp).unwrap();
+        let references = tmp.join(".agents/skills/build-ui/references");
+        fs::write(references.join("dialogs.md"), "outdated").unwrap();
+        fs::remove_file(references.join("forms.md")).unwrap();
+        fs::write(references.join("app-owned.md"), "keep me").unwrap();
+        let spec = tmp.join("tests/bombadil/app.ts");
+        fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        fs::write(&spec, "custom browser properties").unwrap();
+        let audit = audit_bundled_skills(&tmp);
+        assert!(audit.stale.contains(&"build-ui"));
+        assert!(audit.missing.contains(&"build-ui"));
+        run_skills_sync(&tmp, false).unwrap();
+        assert!(audit_bundled_skills(&tmp).is_clean());
+        assert_eq!(
+            fs::read_to_string(references.join("app-owned.md")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(
+            fs::read_to_string(spec).unwrap(),
+            "custom browser properties"
+        );
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skills_sync_audits_resources_in_concrete_claude_directory() {
+        let tmp = temp_test_dir("skill_resource_copy");
+        fs::create_dir_all(tmp.join(".claude/skills")).unwrap();
+        write_bundled_skills(&tmp).unwrap();
+        let reference = tmp.join(".claude/skills/build-ui/references/dialogs.md");
+        fs::write(&reference, "outdated").unwrap();
+        assert!(audit_bundled_skills(&tmp).claude_link_missing);
+        run_skills_sync(&tmp, false).unwrap();
+        assert!(audit_bundled_skills(&tmp).is_clean());
+        assert_eq!(
+            fs::read_to_string(reference).unwrap(),
+            fs::read_to_string(tmp.join(".agents/skills/build-ui/references/dialogs.md")).unwrap()
+        );
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -14755,9 +14674,16 @@ async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok((
         assert!(contents.contains("noServerErrorPages"));
         assert!(tmp.join(".agents/skills/verify-ui/SKILL.md").is_file());
 
-        // Refuses overwrite without --force, overwrites with --force.
+        let helpers = tmp.join("tests/bombadil/ui-checks.js");
+        assert_eq!(fs::read_to_string(&helpers).unwrap(), UI_CHECKS);
+        fs::write(&helpers, "// application-specific browser helpers\n").unwrap();
+        // Force replaces the spec but preserves app-owned helpers.
         assert!(scaffold_bombadil_spec(&tmp, false).is_err());
         assert!(scaffold_bombadil_spec(&tmp, true).is_ok());
+        assert_eq!(
+            fs::read_to_string(helpers).unwrap(),
+            "// application-specific browser helpers\n"
+        );
 
         // Prefers app.ts by default, and respects explicit --spec override.
         assert_eq!(resolve_bombadil_spec(&tmp, None).unwrap(), created);
