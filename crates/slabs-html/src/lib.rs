@@ -20,7 +20,7 @@
 //!
 //! - [`htmx::redirect`] triggers a full same-origin navigation via `HX-Redirect` (sanitized against open redirects).
 //! - [`redirect_external`] emits an explicit `303 See Other` redirect to an `http://` or `https://` URL.
-//! - [`htmx::with_trigger`] attaches an `HX-Trigger` client event header to a fragment.
+//! - [`htmx::with_trigger`] and [`htmx::with_trigger_payload`] attach `HX-Trigger` client event headers to fragments (plain event names or JSON event payloads).
 //! - [`htmx::oob`], [`htmx::oob_replace`], and [`htmx::oob_delete`] wrap sanitized out-of-band DOM swaps.
 //! - [`htmx::is_htmx`] and [`htmx::wants_json`] inspect `HX-Request` and `Accept` headers.
 //!
@@ -253,7 +253,7 @@ pub mod htmx {
     use super::{
         header, html, is_safe_relative_path, Auth, Cookie, CookieJar, Deserialize, Flash,
         FlashKind, HeaderMap, HeaderValue, IntoResponse, Markup, PreEscaped, Response, SameSite,
-        Serialize, StatusCode, Utc, FLASH_COOKIE_NAME, URL_SAFE_NO_PAD,
+        Serialize, SlabError, SlabResult, StatusCode, Utc, FLASH_COOKIE_NAME, URL_SAFE_NO_PAD,
     };
     use base64::Engine as _;
 
@@ -398,6 +398,57 @@ pub mod htmx {
             headers.insert("hx-trigger", val);
         }
         (StatusCode::OK, headers, markup).into_response()
+    }
+
+    /// Return a `200 OK` HTML fragment with a JSON `HX-Trigger` client event header carrying `payload`.
+    ///
+    /// Serializes `{ "<event>": <payload> }` into the `HX-Trigger` header so client listeners
+    /// receive structured event details (such as toast notifications) via `event.detail`.
+    /// Non-ASCII characters are escaped as `\uXXXX` JSON escapes so the header value is always
+    /// valid visible ASCII.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlabError::Internal`] if `event` is empty, `payload` fails to serialize to JSON,
+    /// or the serialized value cannot form a valid HTTP header.
+    pub fn with_trigger_payload<T: Serialize + ?Sized>(
+        markup: Markup,
+        event: &str,
+        payload: &T,
+    ) -> SlabResult<Response> {
+        if event.trim().is_empty() {
+            return Err(SlabError::internal("HX-Trigger event name cannot be empty"));
+        }
+        let value = serde_json::to_value(payload).map_err(|err| {
+            SlabError::internal(format!("failed to serialize HX-Trigger payload: {err}"))
+        })?;
+        let mut envelope = serde_json::Map::with_capacity(1);
+        envelope.insert(event.to_string(), value);
+        let raw_json = serde_json::Value::Object(envelope).to_string();
+        let ascii_json = escape_non_ascii_json(&raw_json);
+        let header_value = HeaderValue::from_str(&ascii_json).map_err(|err| {
+            SlabError::internal(format!("invalid HX-Trigger header value: {err}"))
+        })?;
+        let mut headers = HeaderMap::new();
+        headers.insert("hx-trigger", header_value);
+        Ok((StatusCode::OK, headers, markup).into_response())
+    }
+
+    fn escape_non_ascii_json(input: &str) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            if ch.is_ascii() {
+                out.push(ch);
+            } else {
+                let mut units = [0u16; 2];
+                for unit in ch.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+        out
     }
 
     /// Wrap `inner` in an HTMX out-of-band swap container (`hx-swap-oob`).
@@ -1723,5 +1774,37 @@ mod tests {
         let link = email_link("Unsubscribe", "https://beaconprobes.com/unsub?id=1").into_string();
         assert!(link.contains("href=\"https://beaconprobes.com/unsub?id=1\""));
         assert_eq!(email_link("Bad", "javascript:alert(1)").into_string(), "");
+    }
+
+    #[test]
+    fn htmx_with_trigger_payload_serializes_json_and_escapes_unicode_for_headers() {
+        let resp = htmx::with_trigger_payload(
+            html! { p { "Updated" } },
+            "app:toast",
+            &serde_json::json!({
+                "kind": "success",
+                "message": "Saved Café Ops 🚀",
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_header = resp
+            .headers()
+            .get("hx-trigger")
+            .and_then(|v| v.to_str().ok())
+            .expect("HX-Trigger header should be present and ASCII");
+        assert!(raw_header.is_ascii());
+
+        let parsed: serde_json::Value = serde_json::from_str(raw_header).unwrap();
+        assert_eq!(parsed["app:toast"]["kind"], "success");
+        assert_eq!(parsed["app:toast"]["message"], "Saved Café Ops 🚀");
+
+        assert!(htmx::with_trigger_payload(
+            html! { p { "Bad" } },
+            "   ",
+            &serde_json::json!({ "ok": true }),
+        )
+        .is_err());
     }
 }
