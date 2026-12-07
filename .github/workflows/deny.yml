@@ -1,0 +1,39 @@
+name: Dependency audit
+
+# Checks Cargo.lock against the RustSec advisory database and deny.toml's
+# license, ban, and source rules. It runs weekly as well, because a new
+# advisory can make an unchanged lockfile fail.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "site/**"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "site/**"
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # This action has no release tags. The pin is the head of its stable
+      # branch, so Dependabot cannot bump it; update it by hand.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny
+
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny check

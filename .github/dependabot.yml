@@ -14,3 +14,18 @@ updates:
       github-actions:
         patterns: ["*"]
         update-types: [minor, patch]
+  # Rust dependencies. lockfile-only keeps updates inside the ranges in
+  # Cargo.toml, which Cargo treats as compatible. Dependabot would label a
+  # breaking 0.x bump such as axum 0.8 to 0.9 "minor" and group it with
+  # routine updates, so breaking upgrades stay manual.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    versioning-strategy: lockfile-only
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
