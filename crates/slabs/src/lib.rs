@@ -68,7 +68,8 @@ pub use slabs_db::{
     Pagination, WalCheckpointStats,
 };
 pub use slabs_html::{
-    email_layout, error_summary, field_error, json_script, read_theme_cookie, redirect_external,
+    email_cta, email_layout, email_link, error_summary, field_error, json_script,
+    read_theme_cookie, redirect_external, resolve_email_url, safe_email_url, safe_return_path,
     set_theme_cookie, Flash, FlashKind, Page, Theme, THEME_COOKIE_NAME,
 };
 pub use slabs_http::{
@@ -96,9 +97,10 @@ pub mod prelude {
         Incidents, Pagination, QueryBuilder,
     };
     pub use slabs_html::{
-        self as html, email_layout, error_summary, field_error, html as maud, htmx, json_script,
-        read_theme_cookie, redirect_external, set_theme_cookie, Flash, FlashKind, Markup, Page,
-        Theme, THEME_COOKIE_NAME,
+        self as html, email_cta, email_layout, email_link, error_summary, field_error,
+        html as maud, htmx, json_script, read_theme_cookie, redirect_external, resolve_email_url,
+        safe_email_url, safe_return_path, set_theme_cookie, Flash, FlashKind, Markup, Page, Theme,
+        THEME_COOKIE_NAME,
     };
     pub use slabs_http::{
         client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ReadOnlyMode, ScheduleDef,

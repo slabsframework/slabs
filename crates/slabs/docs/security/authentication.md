@@ -168,7 +168,7 @@ Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `sl
 - Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
 - For explicit double-submit form tokens, call `html::csrf_token(&ctx.auth, &session.id)` when rendering and `html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?` on submission.
-- `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. For deliberate external URLs, call `redirect_external(url)` explicitly.
+- `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
 - `json_script("boot-data", &payload)?` renders `<script type="application/json">` with `<`, `>`, `&`, U+2028, and U+2029 escaped so user data cannot break out of the script tag.
 - `BlobMeta::into_safe_response(bytes, allow_inline_passive)` and `BlobMeta::into_safe_stream_response(body, allow_inline_passive)` set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Length` (on streamed responses), and force `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
 
@@ -220,7 +220,7 @@ When you need signing or verification without a database handle (such as in unit
 
 `ctx.auth` also provides three purpose-bound primitives that rotate cleanly across `SLABS_PREVIOUS_SECRET_KEYS`:
 
-- **Signed URLs:** `ctx.auth.sign_url("/downloads/blb_123", Duration::from_secs(300))?` appends `expires=<unix>&sig=<hmac>` (preserving existing query parameters and `#fragment`). Verify the full incoming URI with `ctx.auth.verify_signed_url(&uri.to_string())`.
+- **Signed URLs:** `ctx.auth.sign_url("/downloads/blb_123", Duration::from_secs(300))?` appends `expires=<unix>&sig=<hmac>` (preserving existing query parameters and `#fragment`), and `ctx.auth.sign_absolute_url(&ctx.public_base_url(Some(&headers)), "/downloads/blb_123", Duration::from_secs(300))?` produces a full clickable URL for emails. Verify an incoming Axum `Uri` with `ctx.auth.verify_signed_uri(&uri)` or a raw string (relative or absolute) with `ctx.auth.verify_signed_url(&url)`.
 - **Signed cookies:** `ctx.auth.sign_cookie("prefs", "compact", Duration::from_secs(86_400))?` creates an `HttpOnly`, `SameSite=Lax` cookie bound to its own cookie name so it cannot be transplanted to another cookie. Read and verify with `ctx.auth.verify_cookie(&jar, "prefs")`.
 - **Authenticated encryption (AES-256-GCM):** `ctx.auth.encrypt_str("oauth_token", &access_token)?` encrypts sensitive database columns (OAuth tokens, TOTP seeds, third-party API keys) with a SHA-256 purpose-derived key and a random 12-byte nonce (`v1.<base64url>`). Decrypt with `ctx.auth.decrypt_str("oauth_token", &stored)?`.
 

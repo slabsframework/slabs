@@ -165,6 +165,21 @@ fn is_safe_relative_path(path: &str) -> bool {
         && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+/// Sanitize a user-supplied post-action return target (such as a `next` or `return_to` query/form
+/// field) against open redirects and header injection.
+///
+/// Returns the trimmed `raw` slice when it starts with a single `/`, contains no backslashes,
+/// whitespace, or ASCII control characters; otherwise returns `fallback`.
+#[must_use]
+pub fn safe_return_path<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if is_safe_relative_path(trimmed) && !trimmed.chars().any(char::is_whitespace) {
+        trimmed
+    } else {
+        fallback
+    }
+}
+
 /// Emit an explicit `303 See Other` redirect to an external `http://` or `https://` URL.
 ///
 /// Rejects non-HTTP(S) schemes (such as `javascript:`, `data:`, or relative paths) and any URL
@@ -973,6 +988,85 @@ pub fn email_layout(title: &str, body: Markup) -> Markup {
     }
 }
 
+/// Validate that `url` is a clickable absolute `http://` or `https://` URL safe for outbound
+/// emails.
+///
+/// Rejects relative paths (`/foo`), protocol-relative URLs (`//evil.example`), non-HTTP schemes
+/// (`javascript:`, `data:`), empty hosts, whitespace, and control characters.
+#[must_use]
+pub fn safe_email_url(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Resolve `url` into a full clickable `http://` or `https://` email URL.
+///
+/// Passes through valid absolute URLs unchanged, upgrades single-leading-`/` relative paths
+/// against `base_url`, and returns `None` for unsafe schemes (`javascript:`, `data:`),
+/// protocol-relative URLs (`//...`), or an invalid `base_url`.
+#[must_use]
+pub fn resolve_email_url(base_url: &str, url: &str) -> Option<String> {
+    if let Some(abs) = safe_email_url(url) {
+        return Some(abs.to_owned());
+    }
+    let trimmed = url.trim();
+    if is_safe_relative_path(trimmed) && !trimmed.chars().any(char::is_whitespace) {
+        let base = safe_email_url(base_url.trim().trim_end_matches('/'))?;
+        return Some(format!("{base}{trimmed}"));
+    }
+    None
+}
+
+/// Render an inline-styled primary button and copy-paste fallback URL for HTML emails wrapped in
+/// [`email_layout`].
+///
+/// Returns empty markup when `label` is blank or `url` is not a valid absolute `http://` /
+/// `https://` URL (preventing broken relative links or unsafe schemes in email clients).
+#[must_use]
+pub fn email_cta(label: &str, url: &str) -> Markup {
+    let label = label.trim();
+    let Some(href) = safe_email_url(url).filter(|_| !label.is_empty()) else {
+        return html! {};
+    };
+    html! {
+        p style="margin:20px 0;" {
+            a
+                href=(href)
+                style="display:inline-block;padding:10px 18px;background:#18181b;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;"
+            {
+                (label)
+            }
+        }
+        p style="margin:0 0 12px;font-size:12px;color:#71717a;word-break:break-all;" {
+            "Or copy and paste this link: "
+            a href=(href) style="color:#3f3f46;" { (href) }
+        }
+    }
+}
+
+/// Render a subtle underlined footer or secondary link for HTML emails wrapped in
+/// [`email_layout`].
+///
+/// Returns empty markup when `label` is blank or `url` is not a valid absolute `http://` /
+/// `https://` URL.
+#[must_use]
+pub fn email_link(label: &str, url: &str) -> Markup {
+    let label = label.trim();
+    let Some(href) = safe_email_url(url).filter(|_| !label.is_empty()) else {
+        return html! {};
+    };
+    html! {
+        a href=(href) style="color:#71717a;text-decoration:underline;" { (label) }
+    }
+}
+
 /// Generate a domain-separated, expiring HMAC-signed CSRF token bound to `scope`.
 ///
 /// Uses 16 cryptographically random bytes (`OsRng`, 32 lowercase hex chars), embeds a 4-hour
@@ -1575,5 +1669,59 @@ mod tests {
             read_theme_cookie(&auth, &tampered, Theme::System),
             Theme::System
         );
+    }
+
+    #[test]
+    fn safe_return_path_allows_local_paths_and_blocks_open_redirects() {
+        assert_eq!(
+            safe_return_path("/monitors?page=2", "/"),
+            "/monitors?page=2"
+        );
+        assert_eq!(safe_return_path("  /dashboard  ", "/"), "/dashboard");
+        assert_eq!(safe_return_path("https://evil.example/phish", "/"), "/");
+        assert_eq!(safe_return_path("//evil.example/phish", "/"), "/");
+        assert_eq!(safe_return_path("/\\evil.example", "/"), "/");
+        assert_eq!(safe_return_path("/foo\r\nSet-Cookie: a=b", "/"), "/");
+        assert_eq!(safe_return_path("/foo bar", "/"), "/");
+        assert_eq!(safe_return_path("", "/dashboard"), "/dashboard");
+    }
+
+    #[test]
+    fn email_url_helpers_require_absolute_http_urls_and_upgrade_relative_paths() {
+        assert_eq!(
+            safe_email_url("https://beaconprobes.com/confirm?id=1"),
+            Some("https://beaconprobes.com/confirm?id=1")
+        );
+        assert_eq!(safe_email_url("/confirm?id=1"), None);
+        assert_eq!(safe_email_url("//evil.example/confirm"), None);
+        assert_eq!(safe_email_url("javascript:alert(1)"), None);
+        assert_eq!(safe_email_url("https://"), None);
+
+        assert_eq!(
+            resolve_email_url("https://beaconprobes.com/", "/incidents/inc_1").as_deref(),
+            Some("https://beaconprobes.com/incidents/inc_1")
+        );
+        assert_eq!(
+            resolve_email_url("https://beaconprobes.com", "https://other.example/x").as_deref(),
+            Some("https://other.example/x")
+        );
+        assert_eq!(
+            resolve_email_url("https://beaconprobes.com", "//evil.example"),
+            None
+        );
+        assert_eq!(
+            resolve_email_url("https://beaconprobes.com", "javascript:alert(1)"),
+            None
+        );
+
+        let cta =
+            email_cta("View incident", "https://beaconprobes.com/incidents/inc_1").into_string();
+        assert!(cta.contains("href=\"https://beaconprobes.com/incidents/inc_1\""));
+        assert!(cta.contains("View incident"));
+        assert_eq!(email_cta("Relative", "/incidents/inc_1").into_string(), "");
+
+        let link = email_link("Unsubscribe", "https://beaconprobes.com/unsub?id=1").into_string();
+        assert!(link.contains("href=\"https://beaconprobes.com/unsub?id=1\""));
+        assert_eq!(email_link("Bad", "javascript:alert(1)").into_string(), "");
     }
 }

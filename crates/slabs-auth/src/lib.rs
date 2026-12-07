@@ -616,12 +616,48 @@ impl Auth {
         })
     }
 
-    /// Verify a URL produced by [`Auth::sign_url`], checking the HMAC signature (including
-    /// rotated previous keys) and ensuring `expires` is still in the future.
-    #[must_use]
-    pub fn verify_signed_url(&self, uri: &str) -> bool {
-        let base = uri.split('#').next().unwrap_or(uri);
-        let Some((unsigned, sig)) = base.rsplit_once("&sig=") else {
+    /// Sign a relative path and prepend `base_url` (an `http://` or `https://` origin) to produce
+    /// a full clickable signed URL suitable for emails and external callbacks.
+    ///
+    /// The HMAC signature covers the relative `path_and_query` so incoming HTTP requests (whose
+    /// request target is origin-form) verify cleanly with [`Auth::verify_signed_url`] or
+    /// [`Auth::verify_signed_uri`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlabError::BadRequest`] if `base_url` is not a valid `http://` or `https://`
+    /// origin, or if `path_and_query` is invalid.
+    pub fn sign_absolute_url(
+        &self,
+        base_url: &str,
+        path_and_query: &str,
+        ttl: StdDuration,
+    ) -> SlabResult<String> {
+        let trimmed_base = base_url.trim().trim_end_matches('/');
+        let rest = trimmed_base
+            .strip_prefix("https://")
+            .or_else(|| trimmed_base.strip_prefix("http://"))
+            .filter(|after| {
+                !after.is_empty() && !after.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
+            .ok_or_else(|| {
+                SlabError::bad_request(
+                    "base URL must start with http:// or https:// and include a host",
+                )
+            })?;
+        let _ = rest;
+        let trimmed_path = path_and_query.trim();
+        let normalized_path = if trimmed_path.starts_with('/') {
+            trimmed_path.to_owned()
+        } else {
+            format!("/{trimmed_path}")
+        };
+        let signed = self.sign_url(&normalized_path, ttl)?;
+        Ok(format!("{trimmed_base}{signed}"))
+    }
+
+    fn verify_signed_target(&self, target: &str) -> bool {
+        let Some((unsigned, sig)) = target.rsplit_once("&sig=") else {
             return false;
         };
         if sig.is_empty() || sig.contains('&') {
@@ -638,6 +674,41 @@ impl Auth {
             return false;
         };
         exp > self.clock.now().timestamp()
+    }
+
+    /// Verify a URL produced by [`Auth::sign_url`] or [`Auth::sign_absolute_url`], checking the
+    /// HMAC signature (including rotated previous keys) and ensuring `expires` is still in the
+    /// future.
+    ///
+    /// When passed an absolute `http://` or `https://` URL whose signature was computed over the
+    /// relative path and query, the scheme and authority are stripped before verification so both
+    /// full email links and origin-form HTTP request URIs verify consistently.
+    #[must_use]
+    pub fn verify_signed_url(&self, uri: &str) -> bool {
+        let base = uri.split('#').next().unwrap_or(uri);
+        if self.verify_signed_target(base) {
+            return true;
+        }
+        if let Some(after_scheme) = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"))
+        {
+            if let Some(slash_idx) = after_scheme.find('/') {
+                let path_and_query = &after_scheme[slash_idx..];
+                return self.verify_signed_target(path_and_query);
+            }
+        }
+        false
+    }
+
+    /// Verify an Axum / `http` [`http::Uri`] produced by [`Auth::sign_url`] or
+    /// [`Auth::sign_absolute_url`], using its `path_and_query` component.
+    #[must_use]
+    pub fn verify_signed_uri(&self, uri: &http::Uri) -> bool {
+        let target = uri
+            .path_and_query()
+            .map_or_else(|| uri.path(), http::uri::PathAndQuery::as_str);
+        self.verify_signed_url(target)
     }
 
     /// Build a tamper-evident, expiring `HttpOnly`, `SameSite=Lax` cookie named `name` carrying
@@ -2015,5 +2086,43 @@ mod tests {
             .await
             .unwrap();
         assert!(ok.is_some());
+    }
+
+    #[test]
+    fn sign_absolute_url_and_verify_signed_uri_handle_full_and_relative_targets() {
+        let auth = Auth::for_signing("secret-key-at-least-thirty-two-bytes-long-1234", false);
+
+        let abs = auth
+            .sign_absolute_url(
+                "https://beaconprobes.com/",
+                "/subscribe/confirm?id=sub_1",
+                StdDuration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(abs.starts_with("https://beaconprobes.com/subscribe/confirm?id=sub_1&expires="));
+
+        // Full URL, origin-form path+query, and parsed http::Uri all verify cleanly.
+        assert!(auth.verify_signed_url(&abs));
+        let path_only = abs.strip_prefix("https://beaconprobes.com").unwrap();
+        assert!(auth.verify_signed_url(path_only));
+
+        let parsed_abs: http::Uri = abs.parse().unwrap();
+        assert!(auth.verify_signed_uri(&parsed_abs));
+        let parsed_rel: http::Uri = path_only.parse().unwrap();
+        assert!(auth.verify_signed_uri(&parsed_rel));
+
+        // Tampered signature and invalid base URLs are rejected.
+        let tampered = format!("{abs}0");
+        assert!(!auth.verify_signed_url(&tampered));
+        assert!(auth
+            .sign_absolute_url(
+                "javascript:alert(1)",
+                "/confirm",
+                StdDuration::from_secs(60)
+            )
+            .is_err());
+        assert!(auth
+            .sign_absolute_url("https://", "/confirm", StdDuration::from_secs(60))
+            .is_err());
     }
 }
