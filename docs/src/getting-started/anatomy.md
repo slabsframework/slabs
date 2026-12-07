@@ -67,7 +67,7 @@ my_app/
 | `migrations/`, `schema.sql`, and `seeds.sql` | Store SQL migrations (starting with `migrations/0001_init.sql`), the domain-only schema snapshot verified by `slabs check`, and idempotent development seed data for `slabs db seed`. |
 | `assets/input.css` and `assets/icon.svg` | Hold the Tailwind CSS v4 entry point scanning `../slabs` and the monochrome app icon. Compiled `assets/styles/app.css` stays gitignored. |
 | `public/` | Holds customizable static browser error pages (`404.html`, `422.html`, `500.html`, or any `{status}.html`). Missing files fall back to the built-in pages in `slabs-http`. |
-| `.agents/skills/`, `.claude/skills`, `AGENTS.md`, and `CLAUDE.md` | Provide five bundled agent skills and root agent instructions for authoring slabs, migrations, reviews, deploys, and incident fixes. |
+| `.agents/skills/`, `.claude/skills`, `AGENTS.md`, and `CLAUDE.md` | Provide eight bundled agent skills and root agent instructions for authoring slabs, migrations, reviews, deploys, incident fixes, UI recipes, Bombadil UI verification, and Stateright model checking. |
 | `Dockerfile`, `docker-entrypoint.sh`, `litestream.yml`, `.gitignore`, and `.dockerignore` | Configure a multi-stage `cargo-chef` container build with standalone Tailwind CSS v4, non-root privilege drop, Litestream SQLite replication, and clean local and container ignores. |
 
 There is no `routes.rs`, `models/`, `controllers/`, or `services/` directory anywhere in the tree.
