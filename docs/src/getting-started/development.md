@@ -31,6 +31,7 @@ Every `slabs check` and `slabs doctor` run inspects your crate and discovered sl
 
 - String interpolation or `format!(` inside `sqlx::query*` calls (`sql-injection`).
 - Unannotated `PreEscaped(` HTML escapes without `// slabs:allow-raw-html: <reason>` (`raw-html`).
+- Unannotated `sqlx::AssertSqlSafe(` wrappers outside `#[cfg(test)]` without `// slabs:allow-dynamic-sql: <reason>` (`assert-sql-safe`; prefer `.bind(...)` or `QueryBuilder`).
 - `unsafe` blocks or missing `unsafe_code = "forbid"` in `Cargo.toml` (`unsafe-code`).
 - Hardcoded secrets or default keys in source files (`hardcoded-secret`).
 - `.unwrap()` or `.expect(` in production handler code under `slabs/` and `jobs/` outside `#[cfg(test)]` (`panic-hazard`).

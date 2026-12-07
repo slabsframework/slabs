@@ -108,6 +108,37 @@ DATABASE_URL="sqlite://app.db?mode=rwc" slabs db prepare
 
 Commit the generated `.sqlx/` directory to git. During CI builds (`SQLX_OFFLINE=true`), `rustc` verifies every `sqlx::query!` call against `.sqlx/` without a database connection.
 
+## Build dynamic queries with `QueryBuilder`
+
+When a filter, sort, or page size depends on the request, build the query with `slabs::db::QueryBuilder` (a re-export of `sqlx::QueryBuilder`). `push` appends fixed SQL fragments from your own source, and `push_bind` appends a `?` placeholder and binds the value:
+
+```rust
+use slabs::db::QueryBuilder;
+
+let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+    "SELECT id, title FROM cards WHERE board_id = ",
+);
+qb.push_bind(&board_id);
+if let Some(tag) = &input.tag {
+    qb.push(" AND tag = ").push_bind(tag);
+}
+qb.push(" ORDER BY created_at DESC LIMIT 50");
+let rows: Vec<CardRow> = qb.build_query_as().fetch_all(ctx.db.reader()).await?;
+```
+
+Never pass request data to `push`. Map a requested sort column to a fixed fragment with a `match` first.
+
+`sqlx::query`, `query_as`, `query_scalar`, and `raw_sql` accept only a `&'static str` literal or a string wrapped in `sqlx::AssertSqlSafe`. The wrapper switches off sqlx's guard against SQL built at runtime, so use it only for SQL your code assembles from fixed fragments, and justify each use on the same line or the line above:
+
+```rust
+// slabs:allow-dynamic-sql: the table name comes from the fixed EXPORT_TABLES list
+let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    .fetch_all(ctx.db.reader())
+    .await?;
+```
+
+`slabs check` reports every `AssertSqlSafe(` outside `#[cfg(test)]` that lacks the comment as an `assert-sql-safe` error. The `[sql]` validator cannot see SQL assembled at runtime, so these queries rely on your tests.
+
 ## Escape FTS5 search queries safely
 
 On SQLite FTS5 tables, never pass raw user input directly to `MATCH ?`. Characters like unmatched quotes, `AND`, `NOT`, or column prefixes (`title:foo`) cause SQLite syntax errors. Pass input through `slabs::db::fts5_query`:

@@ -1240,13 +1240,14 @@ impl SqliteAdapter {
         column: &'static str,
         column_def: &'static str,
     ) -> SlabResult<()> {
-        // `table`, `column`, and `column_def` are framework literals, never request data.
         let query = format!("SELECT name FROM pragma_table_info('{table}')");
+        // slabs:allow-dynamic-sql: `table` is a framework literal, never request data.
         let cols: Vec<(String,)> = sqlx::query_as(AssertSqlSafe(query))
             .fetch_all(&self.write_pool)
             .await?;
         if !cols.is_empty() && !cols.iter().any(|(name,)| name == column) {
             let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
+            // slabs:allow-dynamic-sql: `table`, `column`, and `column_def` are framework literals.
             sqlx::raw_sql(AssertSqlSafe(alter))
                 .execute(&self.write_pool)
                 .await?;
@@ -1403,7 +1404,7 @@ impl SqliteAdapter {
             return Ok(());
         }
         let mut tx = self.begin().await?;
-        // The file is the application's own migration or schema SQL, not request data.
+        // slabs:allow-dynamic-sql: the app's own migration or schema file, not request data.
         sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -1555,8 +1556,8 @@ impl SqliteAdapter {
             ));
         }
 
-        // Callers pass static queries from their own source (tests and `slabs check --explain`).
         let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
+        // slabs:allow-dynamic-sql: callers pass static queries from their own source.
         let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(AssertSqlSafe(explain_sql))
             .fetch_all(self.reader())
             .await?;
@@ -1576,9 +1577,9 @@ impl SqliteAdapter {
             ));
         }
 
-        // Prepared only, never executed. Callers pass static queries from their own source.
-        let _stmt =
-            sqlx::Executor::prepare(self.reader(), AssertSqlSafe(trimmed).into_sql_str()).await?;
+        // slabs:allow-dynamic-sql: prepared, never executed; callers pass static queries.
+        let sql = AssertSqlSafe(trimmed).into_sql_str();
+        let _stmt = sqlx::Executor::prepare(self.reader(), sql).await?;
         Ok(())
     }
 }

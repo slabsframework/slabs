@@ -20,6 +20,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Read-only `SELECT` queries use `ctx.db.reader()`.
 - Multi-step writes and domain writes paired with jobs or webhooks use `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE`), never `ctx.db.pool()` across multiple statements.
 - All SQL uses parameterized binds (`.bind(...)`) with 1:1 `?` placeholder counts and zero `format!(` or `+` concatenation inside `sqlx::query(`, `sqlx::query_as(`, or `sqlx::raw_sql(` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts).
+- Every `sqlx::AssertSqlSafe(` outside `#[cfg(test)]` wraps SQL that the code assembles from fixed fragments, never request data, and carries a `// slabs:allow-dynamic-sql: <reason>` comment on the same or preceding line (`slabs check` reports a missing one as `assert-sql-safe`).
 - FTS5 search queries sanitize user input through `slabs::db::fts5_query`.
 - `ctx.mail.send(...)` is not called inside a `tx` block with the expectation of rollback; atomic mail delivery enqueues a job via `ctx.jobs.enqueue_in_tx(&mut tx, ...)`.
 - Static read queries avoid unindexed full-table scans (`slabs check --explain` or `--strict-explain`), and any intentional table scan carries `// slabs:allow-scan: <reason>` on the same or preceding line.

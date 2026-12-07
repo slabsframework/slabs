@@ -6041,6 +6041,10 @@ fn rule_guidance(rule: &str) -> (&'static str, &'static str) {
             "render untrusted content via `maud!` or `html::render_markdown(&text)` (or annotate `// slabs:allow-raw-html: <reason>`)",
             "html-and-frontend",
         ),
+        "assert-sql-safe" => (
+            "bind values with `.bind(...)` or build optional clauses with `QueryBuilder`; wrap only SQL assembled from fixed fragments and annotate `// slabs:allow-dynamic-sql: <reason>`",
+            "sql-and-migrations",
+        ),
         "unsafe-code" => (
             "remove `unsafe` / `allow(unsafe_code)` and set `unsafe_code = \"forbid\"` under `[lints.rust]`",
             "principles",
@@ -6921,6 +6925,22 @@ fn scan_rust_file_with_tenancy(
                     file: path.to_path_buf(),
                     line: line_no,
                     message: "unannotated `PreEscaped(` outside `#[cfg(test)]`; prefer `html::render_markdown` or add `// slabs:allow-raw-html: <reason>`".to_string(),
+                });
+            }
+        }
+
+        // Rule 24: sqlx's dynamic SQL escape hatch (`AssertSqlSafe(` outside `#[cfg(test)]` without allow annotation)
+        if !in_cfg_test && code.contains("AssertSqlSafe(") {
+            let allow_marker = "// slabs:allow-dynamic-sql:";
+            let has_allow_here = raw_line.contains(allow_marker);
+            let has_allow_prev = idx > 0 && lines[idx - 1].contains(allow_marker);
+            if !has_allow_here && !has_allow_prev {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "assert-sql-safe",
+                    file: path.to_path_buf(),
+                    line: line_no,
+                    message: "unannotated `AssertSqlSafe(` outside `#[cfg(test)]`; bind values with `.bind(...)`, build optional clauses with `QueryBuilder`, or add `// slabs:allow-dynamic-sql: <reason>`".to_string(),
                 });
             }
         }
@@ -11977,7 +11997,7 @@ Structure the file from top to bottom:
    - Never use `.unwrap()` or `.expect()` in request handler code; propagate errors with `?`. `slabs check` fails on `.unwrap()` and `.expect()` outside `#[cfg(test)]` in `slabs/` and `jobs/`.
    - For read-only `SELECT` queries, execute against `ctx.db.reader()`.
    - For any multi-step write or write with side effects, open `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE` on the single writer pool).
-   - Use parameterized `sqlx::query` / `sqlx::query_as` only, matching every `?` placeholder 1:1 with `.bind(...)` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts automatically). Never build SQL strings with `format!(` or `+`. Escape FTS5 search terms with `slabs::db::fts5_query`.
+   - Use parameterized `sqlx::query` / `sqlx::query_as` only, matching every `?` placeholder 1:1 with `.bind(...)` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts automatically). Never build SQL strings with `format!(` or `+`. Build optional filters and sorts with `QueryBuilder` (`push` for fixed fragments, `push_bind` for values). Wrap SQL in `sqlx::AssertSqlSafe` only when your code assembles it from fixed fragments, with `// slabs:allow-dynamic-sql: <reason>` on the same or preceding line. Escape FTS5 search terms with `slabs::db::fts5_query`.
    - Enqueue background jobs inside the transaction with `ctx.jobs.enqueue_in_tx(&mut tx, ...)` and queue webhooks with `ctx.webhooks.dispatch_in_tx(&mut tx, ...)`. Never rely on `ctx.mail.send(...)` being atomic with `tx`; enqueue a job instead.
    - For recurring background jobs in `jobs/<name>.rs`, export `pub fn schedule() -> ScheduleDef`; `slabs-build` auto-discovers it into `collect_schedules()` without editing `src/lib.rs`.
    - For large uploads and downloads, use streaming blob APIs (`ctx.storage.put_stream(...)` / `put_scoped_stream(...)` and `ctx.storage.get_stream(...)`) paired with `.max_body_bytes(...)` instead of buffering entire files in memory.
@@ -12102,6 +12122,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Read-only `SELECT` queries use `ctx.db.reader()`.
 - Multi-step writes and domain writes paired with jobs or webhooks use `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE`), never `ctx.db.pool()` across multiple statements.
 - All SQL uses parameterized binds (`.bind(...)`) with 1:1 `?` placeholder counts and zero `format!(` or `+` concatenation inside `sqlx::query(`, `sqlx::query_as(`, or `sqlx::raw_sql(` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts).
+- Every `sqlx::AssertSqlSafe(` outside `#[cfg(test)]` wraps SQL that the code assembles from fixed fragments, never request data, and carries a `// slabs:allow-dynamic-sql: <reason>` comment on the same or preceding line (`slabs check` reports a missing one as `assert-sql-safe`).
 - FTS5 search queries sanitize user input through `slabs::db::fts5_query`.
 - `ctx.mail.send(...)` is not called inside a `tx` block with the expectation of rollback; atomic mail delivery enqueues a job via `ctx.jobs.enqueue_in_tx(&mut tx, ...)`.
 - Static read queries avoid unindexed full-table scans (`slabs check --explain` or `--strict-explain`), and any intentional table scan carries `// slabs:allow-scan: <reason>` on the same or preceding line.
@@ -15042,6 +15063,52 @@ async fn handle(ctx: AppCtx, id: String, title: String) {
     }
 
     #[test]
+    fn assert_sql_safe_requires_a_justification_outside_tests() {
+        let tmp = temp_test_dir("assert_sql_safe");
+        fs::create_dir_all(tmp.join("slabs/reports")).unwrap();
+
+        let slab = tmp.join("slabs/reports/export_report.rs");
+        fs::write(
+            &slab,
+            r#"
+async fn handle(ctx: AppCtx, sort: String) {
+    let sql = format!("SELECT id FROM reports ORDER BY {sort}");
+    let _ = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(ctx.db.reader()).await;
+    let _ = sqlx::query(
+        AssertSqlSafe(sql),
+    );
+    // slabs:allow-dynamic-sql: column comes from a fixed allowlist
+    let _ = sqlx::query(AssertSqlSafe(allowed)).fetch_all(ctx.db.reader()).await;
+    let _ = sqlx::query(AssertSqlSafe(allowed)); // slabs:allow-dynamic-sql: fixed allowlist
+    // AssertSqlSafe(in_a_comment) is not code
+    let _ = "AssertSqlSafe(in a string) is not code";
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn builds_fixture() {
+        let _ = sqlx::raw_sql(AssertSqlSafe(fixture));
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut report = SecurityReport::default();
+        scan_rust_file(&slab, FileArea::Slabs, None, &mut report).unwrap();
+        let lines: Vec<usize> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "assert-sql-safe")
+            .inspect(|f| assert_eq!(f.severity, Severity::Error))
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(lines, vec![4, 6], "{:?}", report.findings);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn possible_idor_heuristic_flags_unscoped_and_ignores_scoped_admin_or_annotated() {
         let tmp = temp_test_dir("idor_heuristic");
         fs::create_dir_all(tmp.join("slabs/cards")).unwrap();
@@ -15999,6 +16066,7 @@ mod tests { #[test] fn ok() {} }
         let rules = [
             "sql-injection",
             "raw-html",
+            "assert-sql-safe",
             "unsafe-code",
             "hardcoded-secret",
             "panic-hazard",
