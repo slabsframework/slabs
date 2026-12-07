@@ -8,6 +8,7 @@
 //! - [`id::new`]: generates lowercase, time-sortable prefixed ULIDs such as `msg_01j...`.
 //! - [`SlabError`] and [`SlabResult`]: explicit error enum returned by every transaction script and background job.
 //! - [`Validate`]: multi-field procedural validation builder returning [`SlabError::ValidationErrors`].
+//! - [`MAX_PASSWORD_BYTES`]: the password byte cap that `slabs-auth` enforces when hashing and [`Validate::password_len`] enforces when validating.
 //! - [`AppEnv`] and [`AppConfig`]: deployment environment and runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests and [`AppConfig::validate`] for fail-closed staging/production startup checks.
 //! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`, plus `OpenAPI` 3.1.0 export via [`AppManifest::to_openapi_3_1`].
 //!
@@ -445,6 +446,14 @@ impl IntoResponse for SlabError {
 /// Result alias using [`SlabError`] as the error type.
 pub type SlabResult<T> = Result<T, SlabError>;
 
+/// Longest password, in UTF-8 bytes, that `slabs-auth` will hash or verify.
+///
+/// `Auth::hash_password`, `Auth::verify_password`, and `Auth::verify_password_constant_time`
+/// reject longer input with HTTP 400. [`Validate::password_len`] rejects it with HTTP 422, so a
+/// password that passes validation can always be hashed. The cap bounds the work one request can
+/// ask Argon2id to do.
+pub const MAX_PASSWORD_BYTES: usize = 1024;
+
 /// Multi-field procedural validation builder for transaction scripts.
 ///
 /// Accumulates field errors in deterministic key order and returns
@@ -483,6 +492,35 @@ impl Validate {
     pub fn max_len(&mut self, field: impl Into<String>, value: &str, max: usize) -> &mut Self {
         if value.trim().chars().count() > max {
             self.push(field, format!("must be at most {max} characters"));
+        }
+        self
+    }
+
+    /// Requires a password `value` to have between `min` and `max` Unicode scalar characters,
+    /// counted without trimming, and at most [`MAX_PASSWORD_BYTES`] bytes.
+    ///
+    /// Use this for passwords instead of [`Validate::min_len`] and [`Validate::max_len`], which
+    /// trim first. Leading and trailing spaces belong to a password, so `"       a"` counts as 8
+    /// characters here and as 1 there. Records `"must be at least {min} characters"`,
+    /// `"must be at most {max} characters"`, or, when a multibyte value fits `max` but not the
+    /// byte cap that `slabs-auth` enforces when hashing, `"must be at most 1024 bytes"`.
+    ///
+    /// The rule checks length only. A value of `min` spaces passes; add [`Validate::required`],
+    /// which trims, to reject whitespace-only passwords.
+    pub fn password_len(
+        &mut self,
+        field: impl Into<String>,
+        value: &str,
+        min: usize,
+        max: usize,
+    ) -> &mut Self {
+        let chars = value.chars().count();
+        if chars < min {
+            self.push(field, format!("must be at least {min} characters"));
+        } else if chars > max {
+            self.push(field, format!("must be at most {max} characters"));
+        } else if value.len() > MAX_PASSWORD_BYTES {
+            self.push(field, format!("must be at most {MAX_PASSWORD_BYTES} bytes"));
         }
         self
     }
@@ -2538,6 +2576,88 @@ mod tests {
         assert!(v.errors().contains_key("bad_trail"));
         assert!(v.errors().contains_key("bare_scheme"));
         assert!(!v.errors().contains_key("http_ok"));
+    }
+
+    fn password_errors(value: &str, min: usize, max: usize) -> Vec<String> {
+        let mut v = Validate::new();
+        v.password_len("password", value, min, max);
+        v.errors().get("password").cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn password_len_counts_surrounding_whitespace() {
+        // Seven spaces and a letter: 8 characters raw, 1 after trimming.
+        assert_eq!(password_errors("       a", 8, 128), Vec::<String>::new());
+        let mut trimmed = Validate::new();
+        trimmed.min_len("password", "       a", 8);
+        assert!(!trimmed.is_empty());
+
+        // 128 letters plus surrounding spaces: 130 characters raw, 128 after trimming.
+        let padded = format!(" {} ", "a".repeat(128));
+        assert_eq!(
+            password_errors(&padded, 8, 128),
+            vec!["must be at most 128 characters"]
+        );
+        let mut trimmed = Validate::new();
+        trimmed.max_len("password", &padded, 128);
+        assert!(trimmed.is_empty());
+
+        assert_eq!(
+            password_errors("short", 8, 128),
+            vec!["must be at least 8 characters"]
+        );
+        assert_eq!(password_errors("exactly8", 8, 8), Vec::<String>::new());
+    }
+
+    #[test]
+    fn password_len_counts_whitespace_only_values_and_required_rejects_them() {
+        assert_eq!(password_errors("        ", 8, 128), Vec::<String>::new());
+        assert_eq!(
+            password_errors("   ", 8, 128),
+            vec!["must be at least 8 characters"]
+        );
+        assert_eq!(
+            password_errors(" \t\n", 4, 128),
+            vec!["must be at least 4 characters"]
+        );
+
+        let mut v = Validate::new();
+        v.required("password", "        ")
+            .password_len("password", "        ", 8, 128);
+        assert_eq!(v.errors()["password"], vec!["is required"]);
+    }
+
+    #[test]
+    fn password_len_counts_multibyte_characters_and_enforces_the_byte_cap() {
+        // 8 characters, 10 bytes.
+        assert_eq!(password_errors("pässwörd", 8, 8), Vec::<String>::new());
+        // 4 characters, 16 bytes.
+        assert_eq!(
+            password_errors("🔑🔑🔑🔑", 8, 128),
+            vec!["must be at least 8 characters"]
+        );
+
+        // 256 four-byte characters fill the byte cap exactly.
+        let at_cap = "🔑".repeat(MAX_PASSWORD_BYTES / 4);
+        assert_eq!(at_cap.len(), MAX_PASSWORD_BYTES);
+        assert_eq!(password_errors(&at_cap, 8, 2048), Vec::<String>::new());
+
+        // 257 characters fit a 2048-character limit but not the byte cap.
+        let over_cap = format!("{at_cap}🔑");
+        assert_eq!(
+            password_errors(&over_cap, 8, 2048),
+            vec!["must be at most 1024 bytes"]
+        );
+
+        // The character limit wins when both are exceeded, so only one message is recorded.
+        assert_eq!(
+            password_errors(&over_cap, 8, 128),
+            vec!["must be at most 128 characters"]
+        );
+        assert_eq!(
+            password_errors(&"a".repeat(MAX_PASSWORD_BYTES + 1), 8, 4096),
+            vec!["must be at most 1024 bytes"]
+        );
     }
 
     #[test]

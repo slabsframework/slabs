@@ -34,7 +34,7 @@ DATABASE_URL="sqlite://store.db?mode=rwc" slabs db migrate
 
 ## 2. Register, sign in, and sign out
 
-Create `slabs/auth/sign_up.rs`. Parse the form body with `SlabForm`, hash the password asynchronously with `ctx.auth.hash_password` (Argon2id offloaded to `spawn_blocking`), rate-limit the endpoint, reject duplicate emails with `409 Conflict`, stamp timestamps with `ctx.clock.now_rfc3339()`, and create the user and session inside a single `BEGIN IMMEDIATE` transaction:
+Create `slabs/auth/sign_up.rs`. Parse the form body with `SlabForm`, hash the password asynchronously with `ctx.auth.hash_password` (Argon2id offloaded to `spawn_blocking`), rate-limit the endpoint, check the password length with `Validate::password_len` (which keeps leading and trailing spaces), reject duplicate emails with `409 Conflict`, stamp timestamps with `ctx.clock.now_rfc3339()`, and create the user and session inside a single `BEGIN IMMEDIATE` transaction:
 
 ```rust
 use axum::{extract::State, http::StatusCode};
@@ -70,7 +70,7 @@ async fn handle(
     let mut v = Validate::new();
     v.email("email", &email);
     v.required("display_name", &display_name);
-    v.min_len("password", &input.password, 10);
+    v.password_len("password", &input.password, 10, 128);
     v.finish()?;
 
     let user_id = id::new("usr");

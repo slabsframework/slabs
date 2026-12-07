@@ -19,7 +19,7 @@
 //!   - [`Auth::require_admin`]: requires a valid session with `role == "admin"` (HTTP 401 or 403).
 //!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
-//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and 1024-byte cap) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
+//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and the 1024-byte [`MAX_PASSWORD_BYTES`] cap shared with `Validate::password_len`) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
 //! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`) and with at least one digit, hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
@@ -59,7 +59,7 @@ use rand_core::{OsRng, RngCore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slabs_core::{id, Clock, SlabError, SlabResult};
+use slabs_core::{id, Clock, SlabError, SlabResult, MAX_PASSWORD_BYTES};
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
@@ -71,7 +71,6 @@ use tokio::sync::Semaphore;
 type HmacSha256 = Hmac<Sha256>;
 type MagicLinkFailureMap = Arc<Mutex<HashMap<String, (u32, DateTime<Utc>)>>>;
 
-const MAX_PASSWORD_BYTES: usize = 1024;
 const DEFAULT_SESSION_TTL_DAYS: i64 = 30;
 const MAGIC_LINK_MAX_ATTEMPTS: u32 = 5;
 const MAGIC_LINK_LOCKOUT_WINDOW_SECS: i64 = 15 * 60;
@@ -336,7 +335,7 @@ impl Auth {
 
     /// Hash a plaintext password asynchronously with `Argon2id` and a random OS salt, returning a PHC string.
     ///
-    /// Rejects passwords exceeding 1024 bytes and runs hashing inside `tokio::task::spawn_blocking`
+    /// Rejects passwords longer than [`MAX_PASSWORD_BYTES`] (1024 bytes) and runs hashing inside `tokio::task::spawn_blocking`
     /// guarded by a bounded concurrency semaphore so CPU-heavy hashing cannot starve the async runtime.
     pub async fn hash_password(&self, password: &str) -> SlabResult<String> {
         if password.len() > MAX_PASSWORD_BYTES {
@@ -361,7 +360,7 @@ impl Auth {
 
     /// Verify a plaintext password asynchronously against a stored `Argon2id` PHC hash string.
     ///
-    /// Rejects passwords exceeding 1024 bytes, requires the parsed PHC hash to use
+    /// Rejects passwords longer than [`MAX_PASSWORD_BYTES`] (1024 bytes), requires the parsed PHC hash to use
     /// [`argon2::Algorithm::Argon2id`], and executes verification inside `tokio::task::spawn_blocking`
     /// guarded by the password semaphore.
     pub async fn verify_password(&self, password: &str, encoded_hash: &str) -> SlabResult<bool> {
@@ -1689,6 +1688,30 @@ mod tests {
         );
         assert_eq!(
             auth.verify_password_constant_time(&oversized, None)
+                .await
+                .unwrap_err()
+                .status_code(),
+            http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_password_len_and_hash_password_share_the_byte_cap() {
+        let auth = test_auth();
+        let at_cap = "é".repeat(MAX_PASSWORD_BYTES / 2);
+        let over_cap = format!("{at_cap}é");
+        assert_eq!(at_cap.len(), MAX_PASSWORD_BYTES);
+
+        let mut v = slabs_core::Validate::new();
+        v.password_len("password", &at_cap, 8, 4096);
+        assert!(v.is_empty());
+        assert!(auth.hash_password(&at_cap).await.is_ok());
+
+        let mut v = slabs_core::Validate::new();
+        v.password_len("password", &over_cap, 8, 4096);
+        assert!(!v.is_empty());
+        assert_eq!(
+            auth.hash_password(&over_cap)
                 .await
                 .unwrap_err()
                 .status_code(),

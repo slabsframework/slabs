@@ -276,7 +276,7 @@ v.required("sku", &input.sku)
 v.finish()?;
 ```
 
-`Validate` supports `required`, `min_len`, `max_len`, `email`, `url`, `one_of`, `check`, `push`, `is_empty`, `errors`, and `finish`. When validation fails, Slabs responds with HTTP 422 and sorted field keys:
+`Validate` supports `required`, `min_len`, `max_len`, `password_len`, `email`, `url`, `one_of`, `check`, `push`, `is_empty`, `errors`, and `finish`. `min_len` and `max_len` trim the value first, which suits names and titles. For passwords, use `password_len(field, value, min, max)`: it counts every character, spaces included, and rejects values over `MAX_PASSWORD_BYTES` (1024 bytes), the most `ctx.auth.hash_password` accepts. When validation fails, Slabs responds with HTTP 422 and sorted field keys:
 
 ```json
 {

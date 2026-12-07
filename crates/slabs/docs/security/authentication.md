@@ -44,6 +44,8 @@ This command exits non-zero whenever a changed slab weakens its auth guard (for 
 
 Your application owns its `users` table in `migrations/`. `ctx.auth.hash_password`, `ctx.auth.verify_password`, and `ctx.auth.verify_password_constant_time` are `async` functions. They offload Argon2id onto `tokio::task::spawn_blocking` with a concurrency semaphore and a 1024-byte password cap so slow hashes never block the async runtime.
 
+Validate password length with `v.password_len("password", &input.password, 8, 128)` rather than `min_len` and `max_len`, which trim the value first and so miscount passwords with leading or trailing spaces. `password_len` also rejects values over `MAX_PASSWORD_BYTES` (1024 bytes) with HTTP 422, so any password that passes validation can be hashed.
+
 Create a user and session cookie atomically inside one transaction:
 
 ```rust
@@ -65,6 +67,11 @@ async fn handle(
 ) -> SlabResult<(StatusCode, CookieJar)> {
     let email = input.email.trim().to_lowercase();
     ctx.rate_limit.check(&format!("auth:signup:{email}"), 5, 300)?;
+
+    let mut v = Validate::new();
+    v.email("email", &email)
+        .password_len("password", &input.password, 8, 128);
+    v.finish()?;
 
     let user_id = id::new("usr");
     let password_hash = ctx.auth.hash_password(&input.password).await?;
