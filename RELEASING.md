@@ -11,6 +11,7 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
 
 1. Update `[workspace.package].version` and every internal `slabs-*` version under `[workspace.dependencies]` in `Cargo.toml`.
 2. Update `docs/` (`docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`) and `site/index.html` for the new version, run `sh docs/scripts/sync-crate-docs.sh` to sync `docs/src/` into `crates/slabs/docs/`, and regenerate `crates/slabs/docs/INDEX.md`.
+   Also bump the version in the SEO and agent discovery metadata: the JSON-LD `softwareVersion` and `version` fields and the footer in `site/index.html`, "Current release" in `site/llms.txt`, `version` in `site/.well-known/ai-catalog.json`, and the opening paragraph and "Slabs at a glance" table in `docs/src/introduction.md`. Run `git grep -n 'OLD_VERSION' -- site docs/src docs/scripts` to catch stragglers; the only expected hit is the archived-release list in `docs/src/introduction.md`.
 3. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
 4. Run the full verification and dry-run script:
 
