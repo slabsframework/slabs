@@ -115,7 +115,17 @@ if [ -f "$DOCS_ROOT/versions.json" ]; then
     cp "$DOCS_ROOT/versions.json" "$BOOK_DIR/versions.json"
 fi
 
+run_seo_pass() {
+    if [ "${SLABS_SKIP_SEO:-0}" != "1" ] && [ -f "$SCRIPT_DIR/optimize-seo.py" ] && command -v python3 >/dev/null 2>&1; then
+        python3 "$SCRIPT_DIR/optimize-seo.py" \
+            --book-dir "$BOOK_DIR" \
+            --site-base "${HOMEPAGE_URL%/}" \
+            --docs-base "${BASE_URL%/}"
+    fi
+}
+
 if [ "${SLABS_SKIP_VERSIONS:-0}" = "1" ] || [ ! -f "$DOCS_ROOT/versions.json" ]; then
+    run_seo_pass
     exit 0
 fi
 
@@ -282,7 +292,7 @@ build_version() {
             mkdir -p "$tmp_dir/scripts"
             cp -f "$SCRIPT_DIR/build-pdf.sh" "$tmp_dir/scripts/build-pdf.sh"
         fi
-        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_PDF_VERSION="$ver" SLABS_DOCS_BASE_URL="$target_base" SLABS_HOMEPAGE_URL="$HOMEPAGE_URL" sh scripts/build-llms.sh "$dest_dir")
+        (cd "$tmp_dir" && SLABS_SKIP_VERSIONS=1 SLABS_SKIP_SEO=1 SLABS_PDF_VERSION="$ver" SLABS_DOCS_BASE_URL="$target_base" SLABS_HOMEPAGE_URL="$HOMEPAGE_URL" sh scripts/build-llms.sh "$dest_dir")
         if [ "${SLABS_SKIP_PDF:-0}" != "1" ] && [ ! -f "$dest_dir/slabs-docs.pdf" ] && [ -f "$SCRIPT_DIR/build-pdf.sh" ]; then
             sh "$SCRIPT_DIR/build-pdf.sh" "$dest_dir" "$ver"
         fi
@@ -315,3 +325,5 @@ fi
 for ver in $VERSIONS; do
     build_version "$ver" "$ABS_BOOK_DIR/$ver" "${SITE_PREFIX}/$ver/"
 done
+
+BOOK_DIR="$ABS_BOOK_DIR" run_seo_pass

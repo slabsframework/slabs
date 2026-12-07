@@ -41,13 +41,18 @@ jobs:
       - name: Verify crates/slabs/docs matches docs/src
         run: sh docs/scripts/sync-crate-docs.sh --check
 
-      - name: Build homepage, mdBook docs, and versioned snapshots
+      - name: Build homepage, mdBook docs, versioned snapshots, and SEO metadata
         run: |
           rm -rf _site
           mkdir -p _site/docs
           cp -R site/. _site/
           mdbook build docs -d "$PWD/_site/docs"
           sh docs/scripts/build-llms.sh "$PWD/_site/docs"
+          python3 docs/scripts/optimize-seo.py \
+            --book-dir "$PWD/_site/docs" \
+            --site-root "$PWD/_site" \
+            --site-base "https://slabsframework.github.io/slabs" \
+            --docs-base "https://slabsframework.github.io/slabs/docs"
 
       - name: Upload GitHub Pages artifact
         if: github.event_name != 'pull_request'
