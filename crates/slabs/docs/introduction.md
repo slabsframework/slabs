@@ -1,6 +1,21 @@
 # Introduction
 
-Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQL (SQLite-first behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL, MySQL, and other SQL adapters), explicit transactions, and server-rendered HTML. This site documents Slabs `v0.15.6`. For the project overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
+Slabs (`slabs-framework` on crates.io, CLI `slabs-cli`) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4. Each HTTP endpoint and background job lives in one self-contained Transaction Script file discovered at compile time, enabling humans and dozens of parallel AI coding agents to ship without merge conflicts or Node.js.
+
+This site documents Slabs `v0.15.6`. Slabs (`slabsframework/slabs`) is a full-stack web framework and is separate from Tokio's low-level `slab` memory data structure crate. For the high-level overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
+
+## Slabs at a glance
+
+| Capability | Slabs implementation |
+| --- | --- |
+| License & release | MIT License, `v0.15.6`, Rust MSRV `1.85` |
+| Architecture | One file per HTTP endpoint (`slabs/<feature>/<action>.rs`) and background job (`jobs/<name>.rs`) with compile-time discovery via `slabs-build` (no `routes.rs`, `models/`, `controllers/`, or `services/`) |
+| HTTP & routing | Axum 0.8 (`{param}` syntax), typed `routes::*` URL builders, `SlabJson`/`SlabForm`/`SlabQuery`, `HtmlOrJson`, gzip/brotli, ULID `X-Request-Id`, graceful `SIGTERM` drain |
+| Database & SQL | Parameterized SQLx raw SQL on SQLite WAL split pools (16 readers, 1 `BEGIN IMMEDIATE` writer, off-path checkpointer) behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL and MySQL adapters |
+| Frontend (zero Node.js) | Compile-time `maud!` HTML templates, standalone Tailwind CSS v4, vendored Basecoat UI, HTMX 2, HTMX SSE, Idiomorph, Alpine.js 3, and safe `html::render_markdown` |
+| Auth & security | Async Argon2id, `__Host-slabs_session` cookies, 6-char magic links, Bearer tokens, Fetch Metadata CSRF, rate limiting, AES-256-GCM, signed URLs, and `unsafe_code = "forbid"` |
+| Jobs, real-time & ops | Stateright-verified SQLite job queue (`enqueue_in_tx`), auto-discovered schedules, SSE & WebSockets with `Presence`, HMAC webhooks, streaming blobs, `slabs_incidents`, latency histograms, and Kamal/Fly/VPS templates |
+| Agent & quality tooling | Root `AGENTS.md`, 8 Agent Skills in `.agents/skills/`, offline `slabs docs read`, offline SQL & `--strict-explain` checks, `slabs verify ui` (Bombadil), and `slabs verify model` (Stateright) |
 
 ## Prerequisites
 
@@ -23,7 +38,7 @@ slabs doctor
 slabs dev
 ```
 
-`slabs new app` creates a standalone Cargo package that depends on `slabs-framework` and imports its symbols as `slabs::prelude::*`. The generated project includes compile-time route, job, and schedule discovery in `build.rs`, a SQLite WAL database setup, a `Dockerfile` with `cargo-chef` and Litestream, Tailwind CSS compilation without Node.js, agent skills in `.agents/skills/` with a `.claude/skills` symlink, and a GitHub Actions CI workflow.
+`slabs new app` creates a standalone Cargo package that depends on `slabs-framework` and imports its symbols as `slabs::prelude::*`. The generated project includes compile-time route, job, and schedule discovery in `build.rs`, a SQLite WAL database setup, a `Dockerfile` with `cargo-chef` and Litestream, standalone Tailwind CSS v4 compilation without Node.js, eight agent skills in `.agents/skills/` with a `.claude/skills` symlink, and a GitHub Actions CI workflow.
 
 ## Version and source
 
@@ -32,13 +47,14 @@ This documentation covers Slabs `v0.15.6`. Use the version selector in the top b
 - Rustdoc API reference for every crate, struct, trait, and method lives on [docs.rs/slabs-framework](https://docs.rs/slabs-framework/latest/slabs/).
 - Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.
 - Framework source lives at [slabsframework/slabs](https://github.com/slabsframework/slabs).
-- Reference applications live at [slabsframework/reference-apps](https://github.com/slabsframework/reference-apps).
+- Four complete reference applications (Beacon Probes, Campfire, Fizzy, and Writebook) live at [slabsframework/reference-apps](https://github.com/slabsframework/reference-apps).
 - Documentation source lives under [`docs/`](https://github.com/slabsframework/slabs/tree/main/docs) in `slabsframework/slabs`.
 
 ## Machine-readable exports for AI agents
 
 Every build publishes plain-text Markdown exports alongside the HTML site:
 
-- [llms.txt](llms.txt) lists every documentation page with its raw Markdown URL.
+- [Root llms.txt](https://slabsframework.github.io/slabs/llms.txt) provides a concise overview of Slabs, key facts, and top-level links.
+- [Docs llms.txt](llms.txt) lists every documentation page with its summary and raw Markdown URL.
 - [llms-full.txt](llms-full.txt) concatenates the full documentation handbook into one Markdown file.
-- Individual raw Markdown files live under `raw/<section>/<slug>.md`, such as [raw/architecture/principles.md](https://slabsframework.github.io/slabs/docs/raw/architecture/principles.md).
+- Individual raw Markdown files live under `raw/<section>/<slug>.md`, such as [raw/architecture/principles.md](https://slabsframework.github.io/slabs/docs/raw/architecture/principles.md), and every HTML documentation page links to its Markdown counterpart via `<link rel="alternate" type="text/markdown">`.
