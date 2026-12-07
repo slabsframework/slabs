@@ -454,11 +454,11 @@
         app.<span class="hl-func">post_json_with_cookie</span>(
             &amp;<span class="hl-keyword">crate</span>::routes::cards::<span class="hl-func">create_card</span>(<span class="hl-string">"brd_1"</span>),
             &amp;cookie,
-            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.3"</span> }),
+            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.4"</span> }),
         )
         .<span class="hl-keyword">await</span>
         .<span class="hl-func">assert_created</span>()
-        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.3"</span>);
+        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.4"</span>);
 
         <span class="hl-comment">// Catch accidental full table scans inside co-located tests</span>
         <span class="hl-keyword">let</span> plan = app.ctx.db

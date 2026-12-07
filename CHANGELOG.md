@@ -4,6 +4,16 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.4] - 2026-12-07
+
+### Added
+
+- **Canonical public URL configuration and builders (`slabs-core`, `slabs-http`):** Added `AppConfig::public_url` (`SLABS_PUBLIC_URL`) and `AppConfig::with_public_url(...)` with strict `http://`/`https://` boot validation, plus `AppCtx::public_base_url(Option<&HeaderMap>)` and `AppCtx::public_url(Option<&HeaderMap>, path_or_url)` to build clickable absolute URLs for emails, invites, and links across both HTTP handlers and background jobs (falling back through `X-Forwarded-Host` when `SLABS_TRUST_PROXY=true`, `Host`, and loopback-normalized `bind_addr`).
+- **Absolute signed URLs and `http::Uri` verification (`slabs-auth`):** Added `Auth::sign_absolute_url(base_url, path_and_query, ttl)` and `Auth::verify_signed_uri(&http::Uri)`, and updated `Auth::verify_signed_url` to accept both origin-form paths and full `http(s)://` URLs.
+- **Email link and safe return-path helpers (`slabs-html`, `slabs-framework`):** Added `safe_return_path(raw, fallback)`, `safe_email_url(url)`, `resolve_email_url(base_url, url)`, `email_cta(label, url)`, and `email_link(label, url)` (re-exported in `slabs::prelude::*`) to guarantee safe same-origin redirect targets and full clickable URLs in transactional emails.
+- **`TestApp` config override and latest-email helpers (`slabs-test`):** Added `TestApp::boot_with_config(..., configure)` for testing `AppConfig` fields like `public_url` and `trust_proxy`, added `TestApp::last_sent_email()`, and documented newest-first ordering on `TestApp::sent_emails()`.
+- **Header account and workspace menu recipe (`skills/build-ui`, `slabs-cli`):** Added `skills/build-ui/references/menus.md` covering zero-JS `<details>`/`<summary>` disclosure menus, keyboard/focus behavior, and active-workspace highlighting, bundled into `slabs new app` and `slabs skills sync`.
+
 ## [0.15.3] - 2026-12-06
 
 ### Added
