@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://slabsframework.github.io/slabs/">
-    <img src="assets/slabs-logo.svg" alt="Slabs" height="52" />
+    <img src="assets/slabs-logo.svg" alt="Slabs — Full-stack Rust web framework" height="52" />
   </a>
 </p>
 
@@ -11,41 +11,64 @@
   <a href="LICENSE"><img src="https://img.shields.io/crates/l/slabs-framework.svg" alt="License: MIT" /></a>
 </p>
 
-## Welcome to Slabs
+<p align="center">
+  <a href="https://slabsframework.github.io/slabs/">Homepage</a> &middot;
+  <a href="https://slabsframework.github.io/slabs/docs/">Documentation</a> &middot;
+  <a href="https://docs.rs/slabs-framework/latest/slabs/">API Reference</a> &middot;
+  <a href="https://github.com/slabsframework/reference-apps">Reference Apps</a> &middot;
+  <a href="https://slabsframework.github.io/slabs/llms.txt">llms.txt</a>
+</p>
 
-> One file per endpoint. Raw SQL, explicit transactions, server-rendered HTML, and compile-time discovery in Rust.
+# Slabs — Full-Stack Rust Web Framework
 
-Slabs is a full-stack Rust web framework built around self-contained route files, raw SQL, and explicit transactions. Each HTTP endpoint lives in a single file under `slabs/<feature>/<action>.rs` and compiles into the router automatically. Multiple developers and coding agents can build endpoints in parallel without editing shared router or model files.
+> One file per endpoint. Raw SQL, explicit transactions, server-rendered HTML, and compile-time discovery in a single Rust binary with zero Node.js.
 
-Slabs pairs Axum, SQLx, and a SQLite-first WAL engine behind a pluggable `DbAdapter` boundary (designed for future PostgreSQL, MySQL, and other SQL adapters) with built-in tools for common web application tasks:
+**Slabs** (`slabs-framework` and `slabs-cli` on crates.io) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4. Each HTTP endpoint lives in a single self-contained Transaction Script file under `slabs/<feature>/<action>.rs` and compiles into the router automatically—so multiple developers and AI coding agents can ship features in parallel without editing shared `routes.rs` or MVC model files.
 
-- [Compile-time route, job, and schedule discovery](https://slabsframework.github.io/slabs/docs/architecture/directory-structure.html) under `slabs/` and `jobs/`.
-- [Split SQLite WAL read and write pools](https://slabsframework.github.io/slabs/docs/database/sqlite-wal.html) with explicit `BEGIN IMMEDIATE` transactions, off-path background WAL checkpointing, and a `#[non_exhaustive]` `DbAdapter` seam for PostgreSQL, MySQL, and other engines.
-- [Offline SQL schema validation and query-plan checks](https://slabsframework.github.io/slabs/docs/database/sql-and-migrations.html) inside `slabs check`.
-- [Server-rendered HTML with Maud, Tailwind CSS, Basecoat, HTMX, Idiomorph, and Alpine](https://slabsframework.github.io/slabs/docs/basics/html-and-frontend.html) with no Node.js runtime.
-- [Session cookies, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits](https://slabsframework.github.io/slabs/docs/security/authentication.html) on `AppCtx`.
-- [Transactional background jobs, streaming blob storage, SSE, and WebSockets](https://slabsframework.github.io/slabs/docs/digging-deeper/transactions-and-jobs.html).
-- [Active incident tracking and per-route latency metrics](https://slabsframework.github.io/slabs/docs/digging-deeper/incidents-and-performance.html) stored in SQLite.
+*(Slabs is a full-stack web framework and is unrelated to Tokio's low-level `slab` memory data structure crate.)*
 
-## Learning Slabs
+## Quickstart
 
-Visit the [Slabs homepage](https://slabsframework.github.io/slabs/), read the [documentation](https://slabsframework.github.io/slabs/docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/) to get started. Read [anatomy of a Slabs app](https://slabsframework.github.io/slabs/docs/getting-started/anatomy.html) for the project layout, or follow the [create a store tutorial](https://slabsframework.github.io/slabs/docs/tutorials/create-a-store.html) to build a working application end to end.
-
-Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework. Browse complete applications, including Beacon Probes, Campfire, Fizzy, and Writebook, in the [reference applications repository](https://github.com/slabsframework/reference-apps). Track version history and upgrade notes on [GitHub Releases](https://github.com/slabsframework/slabs/releases).
-
-## Agentic development
-
-Slabs isolates every endpoint into one file with co-located tests so coding agents such as Claude Code, Codex, Cursor, and GitHub Copilot can work in parallel without merge conflicts. Create a new project to install the five bundled agent skills and local verification tools:
+Requires Rust 1.85+ and Cargo. No Node.js or npm required.
 
 ```bash
 cargo install slabs-cli
 slabs new app my_app
 cd my_app
 slabs doctor
-slabs check --no-docs
+slabs dev
 ```
 
-Every generated application writes canonical skills to `.agents/skills/`, links `.claude/skills`, and bundles version-matched offline documentation inside `slabs-framework`. Agents can read guides matching `Cargo.lock` directly with `slabs docs read <topic>`.
+## Slabs at a glance
+
+| Layer | What Slabs ships |
+| --- | --- |
+| **Architecture** | [One file per endpoint & job](https://slabsframework.github.io/slabs/docs/architecture/directory-structure.html) under `slabs/` and `jobs/` with compile-time discovery (`slabs-build`), zero `routes.rs`, and zero `models/` or `controllers/` layers |
+| **Database & SQL** | [Split SQLite WAL read/write pools](https://slabsframework.github.io/slabs/docs/database/sqlite-wal.html) (16 readers, 1 `BEGIN IMMEDIATE` writer, off-path checkpointer) behind a `#[non_exhaustive]` `DbAdapter` seam for future PostgreSQL/MySQL adapters, plus [offline SQL & `--strict-explain` checks](https://slabsframework.github.io/slabs/docs/database/sql-and-migrations.html) |
+| **Frontend (zero Node.js)** | [Server-rendered HTML](https://slabsframework.github.io/slabs/docs/basics/html-and-frontend.html) with compile-time Maud templates, standalone Tailwind CSS v4, Basecoat UI, HTMX 2, Idiomorph, Alpine.js 3, and safe `html::render_markdown` |
+| **Auth & Security** | [Argon2id hashing, `__Host-slabs_session` cookies, magic links, Bearer tokens, Fetch Metadata CSRF, and rate limits](https://slabsframework.github.io/slabs/docs/security/authentication.html) on `AppCtx`, with `unsafe_code = "forbid"` |
+| **Jobs & Real-time** | [Stateright-verified SQLite background jobs](https://slabsframework.github.io/slabs/docs/digging-deeper/transactions-and-jobs.html) with `enqueue_in_tx`, auto-discovered schedules, streaming blob storage, HMAC webhooks, [SSE, and WebSockets with presence](https://slabsframework.github.io/slabs/docs/basics/realtime.html) |
+| **Operations** | [Active incident tracking (`slabs_incidents`) and per-route latency histograms](https://slabsframework.github.io/slabs/docs/digging-deeper/incidents-and-performance.html), hourly housekeeping, graceful `SIGTERM` WAL checkpoints, and Kamal 2 / Fly.io / VPS templates |
+| **AI Agent Tooling** | Bundled `AGENTS.md`, **eight** [Agent Skills](https://slabsframework.github.io/slabs/docs/getting-started/agent-skills.html) in `.agents/skills/` (`.claude/skills` symlink), offline version-matched `slabs docs read`, Bombadil UI verification (`slabs verify ui`), and Stateright model checking (`slabs verify model`) |
+
+## Agentic development
+
+Slabs isolates every endpoint into one file with co-located `#[cfg(test)]` tests so coding agents such as Claude Code, Codex, Antigravity, Cursor, and GitHub Copilot can work in parallel without merge conflicts.
+
+Every generated application writes canonical copies of all **eight** skills (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `build-ui`, `verify-ui`, `verify-model`) to `.agents/skills/`, links `.claude/skills`, and bundles version-matched offline documentation inside `slabs-framework`. Agents can read guides matching `Cargo.lock` directly with `slabs docs read <topic>` and verify changes with `slabs check --changed --strict-explain`.
+
+For web-connected agents and LLMs, plain-text documentation exports are published at:
+- Root index: [slabsframework.github.io/slabs/llms.txt](https://slabsframework.github.io/slabs/llms.txt)
+- Docs index: [slabsframework.github.io/slabs/docs/llms.txt](https://slabsframework.github.io/slabs/docs/llms.txt)
+- Full handbook: [slabsframework.github.io/slabs/docs/llms-full.txt](https://slabsframework.github.io/slabs/docs/llms-full.txt)
+
+## Learning Slabs and reference apps
+
+- Visit the [Slabs homepage](https://slabsframework.github.io/slabs/), read the [documentation](https://slabsframework.github.io/slabs/docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/).
+- Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework.
+- Follow the [anatomy of a Slabs app](https://slabsframework.github.io/slabs/docs/getting-started/anatomy.html) or the [create a store tutorial](https://slabsframework.github.io/slabs/docs/tutorials/create-a-store.html) to build an app end to end.
+- Explore four production-grade full-stack applications—[Beacon Probes](https://beaconprobes.com/), [Campfire](https://slabs-campfire.fly.dev/), [Fizzy](https://slabs-fizzy.fly.dev/), and [Writebook](https://slabs-writebook.fly.dev/)—in [slabsframework/reference-apps](https://github.com/slabsframework/reference-apps).
+- Track releases and upgrade notes on [GitHub Releases](https://github.com/slabsframework/slabs/releases).
 
 ## Contributing
 
