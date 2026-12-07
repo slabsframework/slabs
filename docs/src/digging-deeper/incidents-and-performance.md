@@ -56,11 +56,12 @@ slabs new bug-report
 
 This command creates `slabs/support/report_bug.rs` without editing any existing file. Because the file lives in your `slabs/` directory, `slabs-build` discovers it at compile time and you control its route, authentication guard, styling, and tests:
 
-- Renders a zero-JS HTML/HTMX multipart form accepting a bug description and up to 3 image, video, or file attachments.
+- Renders a zero-JS HTML/HTMX multipart form accepting a bug description and up to 3 attachments (`PNG`, `JPEG`, `WebP`, `GIF`, `TXT`, or `LOG`; 5 MiB per file, 10 MiB total, 11 MiB route body cap) with clear inline format and size hints.
+- Verifies uploaded attachment magic bytes server-side (PNG, JPEG, GIF87a/GIF89a, RIFF/WEBP, and valid NUL-free UTF-8 text) before writing to storage, and rate-limits submissions to 5 reports per 15 minutes per IP and per user.
 - Stores uploaded attachments safely with `ctx.storage.put_scoped("bug_report", ...)` so each blob is scoped to bug reports and served with sandboxed headers.
 - Captures the authenticated `user_id` on the server, a sanitized `Referer` path, and the `User-Agent` header without trusting client-supplied identity fields.
 - Records a `user_bug_report` incident directly into `ctx.incidents` with the stored attachment blob IDs attached to the incident payload.
-- Includes co-located `#[cfg(test)] mod tests` verifying form validation, attachment uploads, and incident persistence.
+- Includes co-located `#[cfg(test)] mod tests` verifying authentication, magic-byte verification, video rejection, per-file and total size caps, rate limiting, attachment uploads, and incident persistence.
 
 ## Measure per-route performance and catch query scans
 

@@ -1338,14 +1338,16 @@ const MIN_DESCRIPTION_CHARS: usize = 3;
 const MAX_DESCRIPTION_CHARS: usize = 4_000;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_ATTACHMENTS: usize = 3;
-const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const RATE_LIMIT_MAX_REPORTS: u32 = 5;
+const RATE_LIMIT_WINDOW_SECS: u64 = 900;
 
 pub fn slab() -> SlabDef {{
     SlabDef::post("{route_path}", handle)
         .name("{feature}.{name}")
         .summary("Submit a user bug report with optional attachments")
-        .max_body_bytes(21 * 1024 * 1024)
+        .max_body_bytes(11 * 1024 * 1024)
 }}
 
 #[derive(Debug, Serialize)]
@@ -1403,15 +1405,19 @@ pub fn bug_report_form(source_file: &str) -> Markup {{
             }}
             div class="grid gap-1.5" {{
                 label for="bug-report-attachments" class="label" {{
-                    "Attachments (up to 3 files: PNG, JPEG, WebP, GIF, MP4, WebM, TXT, LOG)"
+                    "Attachments (optional)"
                 }}
                 input
                     id="bug-report-attachments"
                     name="attachments"
                     type="file"
                     multiple
-                    accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,text/plain,.txt,.log"
+                    accept="image/png,image/jpeg,image/webp,image/gif,text/plain,.txt,.log"
+                    aria-describedby="bug-report-attachments-hint"
                     class="input w-full";
+                p id="bug-report-attachments-hint" class="text-xs text-muted-foreground" {{
+                    "Up to 3 files (max 5 MiB each, 10 MiB total): PNG, JPEG, WebP, GIF, TXT, or LOG."
+                }}
             }}
             button type="submit" class="btn w-full sm:w-auto justify-self-start" {{ "Submit bug report" }}
         }}
@@ -1433,11 +1439,9 @@ fn resolve_attachment_content_type(
             "image/jpeg" | "image/jpg" => Ok("image/jpeg"),
             "image/webp" => Ok("image/webp"),
             "image/gif" => Ok("image/gif"),
-            "video/mp4" => Ok("video/mp4"),
-            "video/webm" => Ok("video/webm"),
             "text/plain" => Ok("text/plain"),
             _ => Err(SlabError::bad_request(
-                "unsupported attachment type; allowed: png, jpeg, webp, gif, mp4, webm, txt, log",
+                "unsupported attachment type; allowed: png, jpeg, webp, gif, txt, log",
             )),
         }};
     }}
@@ -1452,13 +1456,30 @@ fn resolve_attachment_content_type(
         Some("jpg" | "jpeg") => Ok("image/jpeg"),
         Some("webp") => Ok("image/webp"),
         Some("gif") => Ok("image/gif"),
-        Some("mp4") => Ok("video/mp4"),
-        Some("webm") => Ok("video/webm"),
         Some("txt" | "log") => Ok("text/plain"),
         _ => Err(SlabError::bad_request(
-            "unsupported attachment type; allowed: png, jpeg, webp, gif, mp4, webm, txt, log",
+            "unsupported attachment type; allowed: png, jpeg, webp, gif, txt, log",
         )),
     }}
+}}
+
+fn verify_attachment_magic_bytes(content_type: &str, bytes: &[u8]) -> SlabResult<()> {{
+    let matches = match content_type {{
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => {{
+            bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+        }}
+        "text/plain" => std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0),
+        _ => false,
+    }};
+    if !matches {{
+        return Err(SlabError::bad_request(format!(
+            "attachment contents do not match declared type {{content_type}}"
+        )));
+    }}
+    Ok(())
 }}
 
 fn sanitize_referer_path(headers: &HeaderMap) -> Option<String> {{
@@ -1514,10 +1535,10 @@ async fn handle(
     let session = ctx.auth.require_session(&jar).await?;
     ctx.rate_limit.check_pair(
         &format!("bug_report:ip:{{ip}}"),
-        10,
+        RATE_LIMIT_MAX_REPORTS,
         &format!("bug_report:user:{{}}", session.user_id),
-        10,
-        300,
+        RATE_LIMIT_MAX_REPORTS,
+        RATE_LIMIT_WINDOW_SECS,
     )?;
 
     let mut title: Option<String> = None;
@@ -1572,7 +1593,7 @@ async fn handle(
                 }}
                 if bytes.len() > MAX_ATTACHMENT_BYTES {{
                     return Err(SlabError::bad_request(
-                        "each attachment must be at most 10 MiB",
+                        "each attachment must be at most 5 MiB",
                     ));
                 }}
                 total_attachment_bytes = total_attachment_bytes
@@ -1580,7 +1601,7 @@ async fn handle(
                     .ok_or_else(|| SlabError::bad_request("attachment size overflow"))?;
                 if total_attachment_bytes > MAX_TOTAL_ATTACHMENT_BYTES {{
                     return Err(SlabError::bad_request(
-                        "total attachments size must be at most 20 MiB",
+                        "total attachments size must be at most 10 MiB",
                     ));
                 }}
                 let filename = if raw_filename.is_empty() {{
@@ -1589,6 +1610,7 @@ async fn handle(
                     raw_filename
                 }};
                 let content_type = resolve_attachment_content_type(raw_ct.as_deref(), &filename)?;
+                verify_attachment_magic_bytes(content_type, &bytes)?;
                 pending_attachments.push(PendingAttachment {{
                     filename,
                     content_type,
@@ -1716,11 +1738,78 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {{
+    use super::{{verify_attachment_magic_bytes, MAX_ATTACHMENT_BYTES}};
     use axum::{{
         body::Body,
         http::{{header, Method, Request, StatusCode}},
     }};
     use slabs::prelude::SESSION_COOKIE_NAME;
+
+    fn build_multipart_request(
+        cookie_value: &str,
+        description: &str,
+        attachments: &[(&str, &str, &[u8])],
+    ) -> Request<Body> {{
+        let boundary = "SLABSBUGBOUNDARY";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{{boundary}}\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n{{description}}\r\n"
+            )
+            .as_bytes(),
+        );
+        for (filename, content_type, data) in attachments {{
+            body.extend_from_slice(
+                format!(
+                    "--{{boundary}}\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"{{filename}}\"\r\nContent-Type: {{content_type}}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }}
+        body.extend_from_slice(format!("--{{boundary}}--\r\n").as_bytes());
+
+        Request::builder()
+            .method(Method::POST)
+            .uri("{route_path}")
+            .header(
+                header::COOKIE,
+                format!("{{SESSION_COOKIE_NAME}}={{cookie_value}}"),
+            )
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={{boundary}}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }}
+
+    #[test]
+    fn verifies_attachment_magic_bytes() {{
+        assert!(verify_attachment_magic_bytes("image/png", b"\x89PNG\r\n\x1a\npayload").is_ok());
+        assert!(verify_attachment_magic_bytes("image/png", b"not-a-png").is_err());
+
+        assert!(verify_attachment_magic_bytes("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0]).is_ok());
+        assert!(verify_attachment_magic_bytes("image/jpeg", b"JFIF").is_err());
+
+        assert!(verify_attachment_magic_bytes("image/gif", b"GIF87a...").is_ok());
+        assert!(verify_attachment_magic_bytes("image/gif", b"GIF89a...").is_ok());
+        assert!(verify_attachment_magic_bytes("image/gif", b"GIF99a...").is_err());
+
+        assert!(
+            verify_attachment_magic_bytes("image/webp", b"RIFF\x00\x00\x00\x00WEBPdata").is_ok()
+        );
+        assert!(verify_attachment_magic_bytes("image/webp", b"RIFFshort").is_err());
+        assert!(
+            verify_attachment_magic_bytes("image/webp", b"RIFF\x00\x00\x00\x00AVI data").is_err()
+        );
+
+        assert!(verify_attachment_magic_bytes("text/plain", b"error log line\n").is_ok());
+        assert!(verify_attachment_magic_bytes("text/plain", b"nul\x00byte").is_err());
+        assert!(verify_attachment_magic_bytes("text/plain", &[0xFF, 0xFE]).is_err());
+    }}
 
     #[tokio::test]
     async fn requires_authentication() {{
@@ -1810,6 +1899,102 @@ mod tests {{
             .await
             .unwrap()
             .is_none());
+    }}
+
+    #[tokio::test]
+    async fn rejects_spoofed_magic_bytes_and_video_attachments() {{
+        let app = crate::test_app().await;
+        let (_session, cookie) = app
+            .ctx
+            .auth
+            .create_session("usr_validator", "member", 1)
+            .await
+            .unwrap();
+
+        let spoofed = build_multipart_request(
+            cookie.value(),
+            "Spoofed image upload",
+            &[("fake.png", "image/png", b"<html>not a png</html>")],
+        );
+        let res = app.request(spoofed).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+        let mp4 = build_multipart_request(
+            cookie.value(),
+            "Video upload rejected",
+            &[("clip.mp4", "video/mp4", b"\x00\x00\x00\x18ftypmp42")],
+        );
+        let res = app.request(mp4).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+        let webm = build_multipart_request(
+            cookie.value(),
+            "WebM upload rejected",
+            &[("clip.webm", "video/webm", b"\x1a\x45\xdf\xa3webm")],
+        );
+        let res = app.request(webm).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }}
+
+    #[tokio::test]
+    async fn enforces_attachment_size_caps() {{
+        let app = crate::test_app().await;
+        let (_session, cookie) = app
+            .ctx
+            .auth
+            .create_session("usr_sizes", "member", 1)
+            .await
+            .unwrap();
+
+        let mut oversized = vec![b'a'; MAX_ATTACHMENT_BYTES + 1];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let req = build_multipart_request(
+            cookie.value(),
+            "Single file exceeds 5 MiB",
+            &[("huge.png", "image/png", &oversized)],
+        );
+        let res = app.request(req).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+        let mut part_a = vec![b'a'; 4 * 1024 * 1024];
+        part_a[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut part_b = vec![b'b'; 4 * 1024 * 1024];
+        part_b[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut part_c = vec![b'c'; 2_500_000];
+        part_c[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let req = build_multipart_request(
+            cookie.value(),
+            "Combined files exceed 10 MiB",
+            &[
+                ("a.png", "image/png", &part_a),
+                ("b.png", "image/png", &part_b),
+                ("c.png", "image/png", &part_c),
+            ],
+        );
+        let res = app.request(req).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }}
+
+    #[tokio::test]
+    async fn enforces_rate_limit() {{
+        let app = crate::test_app().await;
+        let (_session, cookie) = app
+            .ctx
+            .auth
+            .create_session("usr_limited", "member", 1)
+            .await
+            .unwrap();
+
+        for idx in 0..5 {{
+            let req =
+                build_multipart_request(cookie.value(), &format!("Rate limit check #{{idx}}"), &[]);
+            let res = app.request(req).await;
+            assert_eq!(res.status, StatusCode::CREATED);
+        }}
+
+        let blocked = build_multipart_request(cookie.value(), "Sixth report hits limit", &[]);
+        let res = app.request(blocked).await;
+        assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
     }}
 }}
 "#
@@ -12213,7 +12398,19 @@ ENV SLABS_ENV=development
 
         let bug_slab = fs::read_to_string(app_dir.join("slabs/support/report_bug.rs")).unwrap();
         assert!(bug_slab.contains("SlabDef::post(\"/support/report_bug\", handle)"));
-        assert!(bug_slab.contains(".max_body_bytes(21 * 1024 * 1024)"));
+        assert!(bug_slab.contains(".max_body_bytes(11 * 1024 * 1024)"));
+        assert!(bug_slab.contains("const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;"));
+        assert!(bug_slab.contains("const MAX_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;"));
+        assert!(bug_slab.contains("const RATE_LIMIT_MAX_REPORTS: u32 = 5;"));
+        assert!(bug_slab.contains("const RATE_LIMIT_WINDOW_SECS: u64 = 900;"));
+        assert!(bug_slab.contains("fn verify_attachment_magic_bytes("));
+        assert!(bug_slab.contains("bytes.get(8..12) == Some(b\"WEBP\")"));
+        let bug_slab_prod = bug_slab.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(!bug_slab_prod.contains("video/mp4"));
+        assert!(!bug_slab_prod.contains("video/webm"));
+        assert!(bug_slab
+            .contains("accept=\"image/png,image/jpeg,image/webp,image/gif,text/plain,.txt,.log\""));
+        assert!(bug_slab.contains("max 5 MiB each, 10 MiB total"));
         assert!(bug_slab.contains("ctx.auth.require_session(&jar).await?"));
         assert!(bug_slab.contains("ctx.rate_limit.check_pair("));
         assert!(bug_slab.contains(".storage"));
@@ -12221,6 +12418,10 @@ ENV SLABS_ENV=development
         assert!(bug_slab.contains(".put_scoped("));
         assert!(bug_slab.contains("user_bug_report"));
         assert!(bug_slab.contains("pub fn bug_report_form(source_file: &str) -> Markup"));
+        assert!(bug_slab.contains("fn verifies_attachment_magic_bytes()"));
+        assert!(bug_slab.contains("async fn rejects_spoofed_magic_bytes_and_video_attachments()"));
+        assert!(bug_slab.contains("async fn enforces_attachment_size_caps()"));
+        assert!(bug_slab.contains("async fn enforces_rate_limit()"));
         assert!(bug_slab.contains("#[cfg(test)]"));
 
         let sw_slab = fs::read_to_string(app_dir.join("slabs/pwa/service_worker.rs")).unwrap();
