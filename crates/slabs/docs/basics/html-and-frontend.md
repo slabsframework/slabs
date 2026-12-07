@@ -158,6 +158,49 @@ Direct URLs, browser back/forward buttons, and search engine crawlers work clean
 
 For form validation errors that work identically with or without JavaScript, render `field_error(v.errors(), "email")` or `error_summary(v.errors())` inside Maud and return `htmx::form_error_response(&headers, partial, full_page)` (or `htmx::form_error_retarget(&headers, "#form-errors", partial, full_page)`). Both return HTTP `422 Unprocessable Entity` with the fragment for HTMX requests or the complete page for standard browser form submits.
 
+## Static error pages
+
+Every Slabs application ships with built-in, self-contained HTML error pages for browser requests that prefer `text/html` over JSON. Styles are inlined directly in each page with automatic light and dark color schemes (`prefers-color-scheme`), so error pages still render when the database, asset pipeline, or handler itself is unavailable.
+
+<div class="slabs-screenshot-grid">
+  <figure>
+    <img src="../assets/error-404-light.png" alt="Default Slabs 404 error page in light mode">
+    <figcaption>Default 404 page (light mode)</figcaption>
+  </figure>
+  <figure>
+    <img src="../assets/error-404-dark.png" alt="Default Slabs 404 error page in dark mode">
+    <figcaption>Default 404 page (dark mode)</figcaption>
+  </figure>
+</div>
+
+### Built-in status pages
+
+`slabs-http` embeds default copy for common HTTP error codes and a fallback for any other 4xx status:
+
+| Status | Default heading | Default message | Scaffolded in `slabs new app` |
+| --- | --- | --- | --- |
+| `400` | This request isn't valid | The server couldn't understand what was sent. | Built-in |
+| `401` | Sign in required | You need to sign in before opening this page. | Built-in |
+| `403` | You don't have access | Your account can't open this page. | Built-in |
+| `404` | Page not found | This address isn't part of the site. | `public/404.html` |
+| `405` | That action isn't available | This address doesn't accept that kind of request. | Built-in |
+| `409` | This conflicts with a newer change | Reload the page and try again. | Built-in |
+| `413` | That upload is too large | The file is bigger than this site accepts. | Built-in |
+| `415` | That file type isn't supported | Send the request in a format this site accepts. | Built-in |
+| `422` | This couldn't be processed | Go back, check the information, and try again. | `public/422.html` |
+| `429` | Too many requests | Wait a moment, then try again. | Built-in |
+| `500`–`599` | Something went wrong on our side | The request didn't finish. Try again in a moment. | `public/500.html` |
+| Other `4xx` | This request couldn't be completed | Go back and try again. | Built-in |
+
+### Customizing error pages
+
+`slabs new app` writes editable starter copies of `public/404.html`, `public/422.html`, and `public/500.html` (and copies `/app/public` read-only into the generated `Dockerfile`):
+
+- **Replace any status:** Edit an existing file or add `public/{status}.html` (for example `public/403.html` or `public/503.html`). Delete a file to fall back to the built-in page.
+- **5xx fallback:** `public/500.html` also covers other `5xx` statuses (`502`, `503`, `504`, etc.) unless they have their own `public/{status}.html` file.
+- **Live reload in development:** Under `SLABS_ENV=development`, files in `SLABS_PUBLIC_DIR` (default `./public`, configurable with `AppConfig::with_public_dir`) are read from disk on each error response so edits appear without restarting. In `staging` and `production`, overrides are loaded once at boot.
+- **API and HTMX pass-through:** Requests that send `Accept: application/json`, omit `Accept`, or send non-boosted HTMX fragment requests (`HX-Request: true` without `HX-Boosted: true`) keep the original JSON `SlabError` or fragment body. Any slab that already returns `text/html` (including `form_error_response`) is left untouched.
+
 ## Serving AI agents alongside browsers
 
 Choose the representation that matches the application type rather than duplicating routes under parallel `/raw/...` URLs:
