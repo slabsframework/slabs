@@ -1,0 +1,9 @@
+# Slabs — Full-Stack Rust Web Framework
+# Allow all search engines, AI search crawlers, and user-triggered retrieval agents.
+# Archived documentation snapshots carry meta robots "noindex, follow" and canonical tags
+# so crawlers can read their directives without indexing duplicate versions.
+
+User-agent: *
+Allow: /
+
+Sitemap: https://slabsframework.github.io/slabs/sitemap.xml

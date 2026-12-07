@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "name": "Slabs",
+  "alternate_name": "slabs-framework",
+  "description": "MIT-licensed full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4 for parallel AI agents and humans.",
+  "homepage": "https://slabsframework.github.io/slabs/",
+  "repository": "https://github.com/slabsframework/slabs",
+  "license": "MIT",
+  "version": "0.15.6",
+  "resources": [
+    {
+      "type": "llms-txt",
+      "name": "Slabs Root llms.txt",
+      "url": "https://slabsframework.github.io/slabs/llms.txt",
+      "media_type": "text/markdown"
+    },
+    {
+      "type": "llms-txt",
+      "name": "Slabs Docs Index (llms.txt)",
+      "url": "https://slabsframework.github.io/slabs/docs/llms.txt",
+      "media_type": "text/markdown"
+    },
+    {
+      "type": "llms-full-txt",
+      "name": "Slabs Full Documentation Handbook",
+      "url": "https://slabsframework.github.io/slabs/docs/llms-full.txt",
+      "media_type": "text/markdown"
+    },
+    {
+      "type": "documentation",
+      "name": "Slabs Documentation",
+      "url": "https://slabsframework.github.io/slabs/docs/",
+      "media_type": "text/html"
+    },
+    {
+      "type": "api-reference",
+      "name": "Slabs Rustdoc API Reference",
+      "url": "https://docs.rs/slabs-framework/latest/slabs/",
+      "media_type": "text/html"
+    },
+    {
+      "type": "sitemap",
+      "name": "Slabs XML Sitemap",
+      "url": "https://slabsframework.github.io/slabs/sitemap.xml",
+      "media_type": "application/xml"
+    },
+    {
+      "type": "agent-skills",
+      "name": "Slabs Bundled Agent Skills (8 SKILL.md workflows)",
+      "url": "https://github.com/slabsframework/slabs/tree/main/skills",
+      "media_type": "text/markdown"
+    },
+    {
+      "type": "cli",
+      "name": "slabs-cli",
+      "install": "cargo install slabs-cli",
+      "url": "https://crates.io/crates/slabs-cli",
+      "offline_docs_command": "slabs docs read"
+    }
+  ]
+}
