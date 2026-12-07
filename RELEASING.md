@@ -5,7 +5,7 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
 ## One-time setup
 
 1. Create an API token on [crates.io/settings/tokens](https://crates.io/settings/tokens) with the `publish-new` and `publish-update` scopes.
-2. Add the token as a repository secret named `CARGO_REGISTRY_TOKEN` in `sogamoso/slabs` (Settings -> Secrets and variables -> Actions), or export it locally in your shell.
+2. Add the token as a repository secret named `CARGO_REGISTRY_TOKEN` in `slabsframework/slabs` (Settings -> Secrets and variables -> Actions), or export it locally in your shell.
 
 ## Release checklist
 
@@ -33,8 +33,8 @@ Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workfl
 
 Once the new version is live on crates.io, update the reference applications repository:
 
-1. **`sogamoso/slabs-reference-apps`:** Upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
-2. **`site/index.html`:** If slab/job counts changed in `sogamoso/slabs-reference-apps`, refresh the `#examples` counts in `site/index.html`.
+1. **`slabsframework/reference-apps`:** Upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
+2. **`site/index.html`:** If slab/job counts changed in `slabsframework/reference-apps`, refresh the `#examples` counts in `site/index.html`.
 
 To publish locally instead of via GitHub Actions:
 

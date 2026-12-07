@@ -1,6 +1,6 @@
 # Introduction
 
-Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQL (SQLite-first behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL, MySQL, and other SQL adapters), explicit transactions, and server-rendered HTML. This site documents Slabs `v0.15.2`. For the project overview, visit the [Slabs homepage](https://sogamoso.github.io/slabs/).
+Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQL (SQLite-first behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL, MySQL, and other SQL adapters), explicit transactions, and server-rendered HTML. This site documents Slabs `v0.15.2`. For the project overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
 
 ## Prerequisites
 
@@ -31,9 +31,9 @@ This documentation covers Slabs `v0.15.2`. Use the version selector in the top b
 
 - Rustdoc API reference for every crate, struct, trait, and method lives on [docs.rs/slabs-framework](https://docs.rs/slabs-framework/latest/slabs/).
 - Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.
-- Framework source lives at [sogamoso/slabs](https://github.com/sogamoso/slabs).
-- Reference applications live at [sogamoso/slabs-reference-apps](https://github.com/sogamoso/slabs-reference-apps).
-- Documentation source lives under [`docs/`](https://github.com/sogamoso/slabs/tree/main/docs) in `sogamoso/slabs`.
+- Framework source lives at [slabsframework/slabs](https://github.com/slabsframework/slabs).
+- Reference applications live at [slabsframework/reference-apps](https://github.com/slabsframework/reference-apps).
+- Documentation source lives under [`docs/`](https://github.com/slabsframework/slabs/tree/main/docs) in `slabsframework/slabs`.
 
 ## Machine-readable exports for AI agents
 
@@ -41,4 +41,4 @@ Every build publishes plain-text Markdown exports alongside the HTML site:
 
 - [llms.txt](llms.txt) lists every documentation page with its raw Markdown URL.
 - [llms-full.txt](llms-full.txt) concatenates the full documentation handbook into one Markdown file.
-- Individual raw Markdown files live under `raw/<section>/<slug>.md`, such as [raw/architecture/principles.md](https://sogamoso.github.io/slabs/docs/raw/architecture/principles.md).
+- Individual raw Markdown files live under `raw/<section>/<slug>.md`, such as [raw/architecture/principles.md](https://slabsframework.github.io/slabs/docs/raw/architecture/principles.md).

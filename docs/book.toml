@@ -15,7 +15,7 @@ preferred-dark-theme = "coal"
 hash-files = false
 additional-css = ["theme/custom.css"]
 additional-js = ["theme/theme-switcher.js"]
-git-repository-url = "https://github.com/sogamoso/slabs"
+git-repository-url = "https://github.com/slabsframework/slabs"
 site-url = "/slabs/docs/"
 
 [output.html.search]

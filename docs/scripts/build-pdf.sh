@@ -416,9 +416,9 @@ cover_html = f"""
     route files, raw SQLite queries, explicit transactions, and server-rendered HTML.
   </p>
   <p class="slabs-pdf-cover-meta">
-    Online docs: https://sogamoso.github.io/slabs/docs/<br />
-    Homepage: https://sogamoso.github.io/slabs/<br />
-    Source: https://github.com/sogamoso/slabs
+    Online docs: https://slabsframework.github.io/slabs/docs/<br />
+    Homepage: https://slabsframework.github.io/slabs/<br />
+    Source: https://github.com/slabsframework/slabs
   </p>
 </section>
 """

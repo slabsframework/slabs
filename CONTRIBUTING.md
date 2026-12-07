@@ -25,8 +25,8 @@ All 16 crates live under `crates/` and share one workspace version in the root [
 - `crates/slabs`: top-level `slabs-framework` facade (imported in Rust as `slabs`), `slabs::prelude::*`, `SlabsApp`, and bundled offline docs in `crates/slabs/docs/`.
 - `crates/slabs-cli`: the `slabs` CLI (`new`, `check`, `doctor`, `fmt`, `manifest`, `docs`, `db`, `dev`, `css`, `deploy`, `incidents`, `list`).
 - `skills/`: five agent skills (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`). Their contents must stay byte-for-byte identical to the embedded `SKILL_*` constants in `crates/slabs-cli/src/main.rs` (verified by `bundled_skills_match_repo_skill_files_byte_for_byte`).
-- `docs/`: mdBook documentation site (`docs/src/`, `docs/book.toml`, `docs/versions.json`, `docs/theme/`, `docs/scripts/`), deployed to `https://sogamoso.github.io/slabs/docs/`. Not packaged into crates.io releases.
-- `site/`: static homepage (`site/index.html`, `site/styles.css`, `site/app.js`, `site/assets/`), deployed to `https://sogamoso.github.io/slabs/`. Not packaged into crates.io releases.
+- `docs/`: mdBook documentation site (`docs/src/`, `docs/book.toml`, `docs/versions.json`, `docs/theme/`, `docs/scripts/`), deployed to `https://slabsframework.github.io/slabs/docs/`. Not packaged into crates.io releases.
+- `site/`: static homepage (`site/index.html`, `site/styles.css`, `site/app.js`, `site/assets/`), deployed to `https://slabsframework.github.io/slabs/`. Not packaged into crates.io releases.
 
 ## Local setup
 

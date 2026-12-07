@@ -5,8 +5,8 @@
     latest: "v0.15.2",
     versions: ["main", "v0.15.2", "v0.15.1", "v0.15.0", "v0.14.1", "v0.14.0", "v0.13.0", "v0.12.0", "v0.11.0", "v0.10.0", "v0.9.0", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
   };
-  var HOMEPAGE_URL = "https://sogamoso.github.io/slabs/";
-  var DOCS_REPO_URL = "https://github.com/sogamoso/slabs";
+  var HOMEPAGE_URL = "https://slabsframework.github.io/slabs/";
+  var DOCS_REPO_URL = "https://github.com/slabsframework/slabs";
   var CRATE_URL = "https://crates.io/crates/slabs-framework";
   var API_DOCS_BASE_URL = "https://docs.rs/slabs-framework";
   var MDBOOK_VERSION = "v0.5.4";
@@ -157,7 +157,7 @@
   function updateGithubSourceLink(loc, latest) {
     var gitEl =
       document.getElementById("git-repository-button") ||
-      document.querySelector('.right-buttons a[href*="github.com/sogamoso/slabs"]');
+      document.querySelector('.right-buttons a[href*="github.com/slabsframework/slabs"]');
     var gitBtn = gitEl ? gitEl.closest("a") || gitEl : null;
     if (!gitBtn) return;
 
@@ -587,7 +587,7 @@
 
       var gitRepoEl =
         document.getElementById("git-repository-button") ||
-        rightButtons.querySelector('a[href*="github.com/sogamoso/slabs"]');
+        rightButtons.querySelector('a[href*="github.com/slabsframework/slabs"]');
       var gitRepoLink = gitRepoEl ? gitRepoEl.closest("a") || gitRepoEl : null;
       if (gitRepoLink) {
         gitRepoLink.classList.add("slabs-git-link");

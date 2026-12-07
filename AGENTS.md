@@ -127,24 +127,24 @@ sh docs/scripts/build-llms.sh docs/book
 
 ## Documentation, homepage, and reference-app parity (mandatory)
 
-- `site/` holds the static zero-Node homepage deployed to `https://sogamoso.github.io/slabs/`.
-- `docs/` holds the mdBook documentation source (`docs/src/`), `docs/book.toml`, `docs/versions.json`, `docs/theme/`, and `docs/scripts/`, deployed to `https://sogamoso.github.io/slabs/docs/`.
+- `site/` holds the static zero-Node homepage deployed to `https://slabsframework.github.io/slabs/`.
+- `docs/` holds the mdBook documentation source (`docs/src/`), `docs/book.toml`, `docs/versions.json`, `docs/theme/`, and `docs/scripts/`, deployed to `https://slabsframework.github.io/slabs/docs/`.
 - Both `docs/` and `site/` live outside `crates/` and are never packaged into crates.io releases.
 - **Keep docs and homepage in sync on every framework change:** Any change to public APIs, CLI flags/subcommands, environment variables, system tables, built-in routes, guardrails, skills, or runtime/frontend behavior must update `docs/src/`, sync `crates/slabs/docs/` (`sh docs/scripts/sync-crate-docs.sh`, plus `crates/slabs/docs/INDEX.md` if pages change), and update `site/index.html` (code tabs, capability cards, quickstart commands) in the **same PR/commit**.
 - Register every new or reordered page in both `docs/src/SUMMARY.md` and `docs/scripts/build-llms.sh`, and add a redirect under `[output.html.redirect]` in `docs/book.toml` when moving or renaming pages.
-- **Keep `sogamoso/slabs-reference-apps` current on every release:** Every release must upgrade all apps in `sogamoso/slabs-reference-apps` (`beacon/`, `campfire/`, `fizzy/`, `writebook/`) to the latest published `slabs-framework` and `slabs-build` release and update their code to adopt applicable new framework features and guardrails.
+- **Keep `slabsframework/reference-apps` current on every release:** Every release must upgrade all apps in `slabsframework/reference-apps` (`beacon/`, `campfire/`, `fizzy/`, `writebook/`) to the latest published `slabs-framework` and `slabs-build` release and update their code to adopt applicable new framework features and guardrails.
 
 ## Release protocol (every release)
 
 Every framework release must be verified and dogfooded before calling it done:
 
-1. **`sogamoso/slabs` (framework, docs, homepage, and crates.io):**
+1. **`slabsframework/slabs` (framework, docs, homepage, and crates.io):**
    - Bump `[workspace.package].version` and internal `slabs-*` versions in `Cargo.toml`.
    - Update affected pages in `docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`, and `site/index.html` (code tabs, capability cards, and quickstart commands), then run `sh docs/scripts/sync-crate-docs.sh` and update `crates/slabs/docs/INDEX.md`.
    - Verify the docs build (`mise exec -- mdbook build docs && sh docs/scripts/build-llms.sh docs/book`) and `sh docs/scripts/sync-crate-docs.sh --check` pass with 0 errors.
    - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo nextest run --workspace`, `cargo test --workspace --doc`, and `cargo publish --workspace --dry-run`.
    - Commit, tag `vX.Y.Z`, push the tag before `main` (`git push origin vX.Y.Z && git push origin main`), and confirm CI, crates.io publishing, and GitHub Pages deployment succeed.
-2. **`sogamoso/slabs-reference-apps` (mandatory on every release):**
+2. **`slabsframework/reference-apps` (mandatory on every release):**
    - Always upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the newly published `slabs-framework` and `slabs-build` version on crates.io and sync `.agents/skills/`.
    - Audit each app against the new release's features, idioms, and guardrails (for example, new helpers, extractors, `html::Page` options, `clippy.toml` rules, or `slabs verify` checks) and refactor the app code to adopt them wherever applicable.
    - Run `slabs doctor`, `slabs fmt --check`, and `slabs check --no-docs --strict-explain` inside each standalone app directory (`beacon`, `campfire`, `fizzy`, `writebook`), verify all tests and Clippy pass, commit, push, and confirm CI is green.

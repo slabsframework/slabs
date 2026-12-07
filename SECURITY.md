@@ -21,7 +21,7 @@ Slabs enforces fail-closed security defaults across its core crates and CLI:
 
 Do not open a public GitHub issue for security vulnerabilities.
 
-Instead, use GitHub's private vulnerability reporting on the `sogamoso/slabs` repository (Security tab, then "Report a vulnerability") or email `sebastian@sogamo.so` with:
+Instead, use GitHub's private vulnerability reporting on the `slabsframework/slabs` repository (Security tab, then "Report a vulnerability") or email `sebastian@sogamo.so` with:
 
 - A clear description of the vulnerability and affected crate or file.
 - Minimal reproduction steps or a failing test case.

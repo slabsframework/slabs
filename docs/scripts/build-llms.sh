@@ -6,8 +6,8 @@ DOCS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(git -C "$DOCS_ROOT" rev-parse --show-toplevel 2>/dev/null || (cd "$DOCS_ROOT/.." && pwd))"
 
 SITE_PREFIX="${SLABS_DOCS_SITE_PREFIX:-/slabs/docs}"
-BASE_URL="${SLABS_DOCS_BASE_URL:-https://sogamoso.github.io/slabs/docs}"
-HOMEPAGE_URL="${SLABS_HOMEPAGE_URL:-https://sogamoso.github.io/slabs/}"
+BASE_URL="${SLABS_DOCS_BASE_URL:-https://slabsframework.github.io/slabs/docs}"
+HOMEPAGE_URL="${SLABS_HOMEPAGE_URL:-https://slabsframework.github.io/slabs/}"
 BOOK_DIR="${1:-$DOCS_ROOT/book}"
 
 if [ -d "$DOCS_ROOT/src" ]; then
@@ -40,8 +40,8 @@ cat <<EOF > "$LLMS_TXT"
 - Homepage: $HOMEPAGE_URL
 - Docs: $BASE_URL/
 - Full concatenated handbook: $BASE_URL/llms-full.txt
-- Framework repository: https://github.com/sogamoso/slabs
-- Reference apps: https://github.com/sogamoso/slabs-reference-apps
+- Framework repository: https://github.com/slabsframework/slabs
+- Reference apps: https://github.com/slabsframework/reference-apps
 EOF
 
 cat <<'EOF' > "$LLMS_FULL"
@@ -140,7 +140,7 @@ normalize_book_toml() {
     sed \
         -e "s|site-url = \"/slabs-docs/\"|site-url = \"$site_url\"|" \
         -e "s|site-url = \"/slabs/docs/\"|site-url = \"$site_url\"|" \
-        -e 's|git-repository-url = "https://github.com/sogamoso/slabs-docs"|git-repository-url = "https://github.com/sogamoso/slabs"|' \
+        -e 's|^git-repository-url = .*|git-repository-url = "https://github.com/slabsframework/slabs"|' \
         -e 's|^title = "Slabs Documentation"$|title = "Docs \& Guides"|' \
         -e 's|^title = "Documentation"$|title = "Docs \& Guides"|' \
         -e '/^edit-url-template = /d' \
@@ -150,6 +150,33 @@ normalize_book_toml() {
     if ! grep -q '\[output\.html\.playground\]' "$toml_file"; then
         printf '\n[output.html.playground]\nrunnable = false\n' >> "$toml_file"
     fi
+}
+
+# Archived tags retain their content but must link to the transferred repositories.
+normalize_snapshot_links() {
+    python3 - "$1" <<'PYLINKS'
+from pathlib import Path
+import sys
+
+replacements = (
+    ("sogamoso.github.io/slabs-docs", "slabsframework.github.io/slabs/docs"),
+    ("sogamoso.github.io/slabs", "slabsframework.github.io/slabs"),
+    ("sogamoso/slabs-reference-apps", "slabsframework/reference-apps"),
+    ("sogamoso/slabs-docs", "slabsframework/slabs"),
+    ("sogamoso/slabs", "slabsframework/slabs"),
+    ("/slabs/docs/raw/explanation/doctrine.md", "/slabs/docs/raw/architecture/principles.md"),
+    ("/slabs/docs/raw/getting-started/principles.md", "/slabs/docs/raw/architecture/principles.md"),
+)
+for path in Path(sys.argv[1]).rglob("*"):
+    if not path.is_file() or path.suffix not in {".md", ".html", ".toml", ".sh", ".js", ".json"}:
+        continue
+    original = path.read_text(encoding="utf-8")
+    updated = original
+    for old, new in replacements:
+        updated = updated.replace(old, new)
+    if updated != original:
+        path.write_text(updated, encoding="utf-8")
+PYLINKS
 }
 
 overlay_theme_and_assets() {
@@ -236,6 +263,7 @@ build_version() {
         fi
     fi
 
+    normalize_snapshot_links "$tmp_dir"
     normalize_book_toml "$tmp_dir/book.toml" "$site_url"
 
     if [ "$dest_dir" != "$ABS_BOOK_DIR" ]; then

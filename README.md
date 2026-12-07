@@ -1,11 +1,11 @@
 <p align="center">
-  <a href="https://sogamoso.github.io/slabs/">
+  <a href="https://slabsframework.github.io/slabs/">
     <img src="assets/slabs-logo.svg" alt="Slabs" height="52" />
   </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/sogamoso/slabs/actions/workflows/ci.yml"><img src="https://github.com/sogamoso/slabs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/slabsframework/slabs/actions/workflows/ci.yml"><img src="https://github.com/slabsframework/slabs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://crates.io/crates/slabs-framework"><img src="https://img.shields.io/crates/v/slabs-framework.svg" alt="crates.io" /></a>
   <a href="https://docs.rs/slabs-framework/latest/slabs/"><img src="https://docs.rs/slabs-framework/badge.svg" alt="docs.rs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/crates/l/slabs-framework.svg" alt="License: MIT" /></a>
@@ -19,19 +19,19 @@ Slabs is a full-stack Rust web framework built around self-contained route files
 
 Slabs pairs Axum, SQLx, and a SQLite-first WAL engine behind a pluggable `DbAdapter` boundary (designed for future PostgreSQL, MySQL, and other SQL adapters) with built-in tools for common web application tasks:
 
-- [Compile-time route, job, and schedule discovery](https://sogamoso.github.io/slabs/docs/architecture/directory-structure.html) under `slabs/` and `jobs/`.
-- [Split SQLite WAL read and write pools](https://sogamoso.github.io/slabs/docs/database/sqlite-wal.html) with explicit `BEGIN IMMEDIATE` transactions, off-path background WAL checkpointing, and a `#[non_exhaustive]` `DbAdapter` seam for PostgreSQL, MySQL, and other engines.
-- [Offline SQL schema validation and query-plan checks](https://sogamoso.github.io/slabs/docs/database/sql-and-migrations.html) inside `slabs check`.
-- [Server-rendered HTML with Maud, Tailwind CSS, Basecoat, HTMX, Idiomorph, and Alpine](https://sogamoso.github.io/slabs/docs/basics/html-and-frontend.html) with no Node.js runtime.
-- [Session cookies, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits](https://sogamoso.github.io/slabs/docs/security/authentication.html) on `AppCtx`.
-- [Transactional background jobs, streaming blob storage, SSE, and WebSockets](https://sogamoso.github.io/slabs/docs/digging-deeper/transactions-and-jobs.html).
-- [Active incident tracking and per-route latency metrics](https://sogamoso.github.io/slabs/docs/digging-deeper/incidents-and-performance.html) stored in SQLite.
+- [Compile-time route, job, and schedule discovery](https://slabsframework.github.io/slabs/docs/architecture/directory-structure.html) under `slabs/` and `jobs/`.
+- [Split SQLite WAL read and write pools](https://slabsframework.github.io/slabs/docs/database/sqlite-wal.html) with explicit `BEGIN IMMEDIATE` transactions, off-path background WAL checkpointing, and a `#[non_exhaustive]` `DbAdapter` seam for PostgreSQL, MySQL, and other engines.
+- [Offline SQL schema validation and query-plan checks](https://slabsframework.github.io/slabs/docs/database/sql-and-migrations.html) inside `slabs check`.
+- [Server-rendered HTML with Maud, Tailwind CSS, Basecoat, HTMX, Idiomorph, and Alpine](https://slabsframework.github.io/slabs/docs/basics/html-and-frontend.html) with no Node.js runtime.
+- [Session cookies, magic links, Bearer tokens, key rotation, Fetch Metadata CSRF, and rate limits](https://slabsframework.github.io/slabs/docs/security/authentication.html) on `AppCtx`.
+- [Transactional background jobs, streaming blob storage, SSE, and WebSockets](https://slabsframework.github.io/slabs/docs/digging-deeper/transactions-and-jobs.html).
+- [Active incident tracking and per-route latency metrics](https://slabsframework.github.io/slabs/docs/digging-deeper/incidents-and-performance.html) stored in SQLite.
 
 ## Learning Slabs
 
-Visit the [Slabs homepage](https://sogamoso.github.io/slabs/), read the [documentation](https://sogamoso.github.io/slabs/docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/) to get started. Read [anatomy of a Slabs app](https://sogamoso.github.io/slabs/docs/getting-started/anatomy.html) for the project layout, or follow the [create a store tutorial](https://sogamoso.github.io/slabs/docs/tutorials/create-a-store.html) to build a working application end to end.
+Visit the [Slabs homepage](https://slabsframework.github.io/slabs/), read the [documentation](https://slabsframework.github.io/slabs/docs/), or browse the [Rustdoc API reference](https://docs.rs/slabs-framework/latest/slabs/) to get started. Read [anatomy of a Slabs app](https://slabsframework.github.io/slabs/docs/getting-started/anatomy.html) for the project layout, or follow the [create a store tutorial](https://slabsframework.github.io/slabs/docs/tutorials/create-a-store.html) to build a working application end to end.
 
-Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework. Browse complete applications, including Beacon, Campfire, Fizzy, and Writebook, in the [reference applications repository](https://github.com/sogamoso/slabs-reference-apps). Track version history and upgrade notes on [GitHub Releases](https://github.com/sogamoso/slabs/releases).
+Read [`PRINCIPLES.md`](PRINCIPLES.md) for the eight architectural choices behind the framework. Browse complete applications, including Beacon, Campfire, Fizzy, and Writebook, in the [reference applications repository](https://github.com/slabsframework/reference-apps). Track version history and upgrade notes on [GitHub Releases](https://github.com/slabsframework/slabs/releases).
 
 ## Agentic development
 

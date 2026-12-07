@@ -21,7 +21,7 @@ Multi-step procedures do not belong in `AGENTS.md`. Putting long checklists into
 
 ## The seven Slabs agent skills
 
-The [Slabs repository](https://github.com/sogamoso/slabs) ships seven skills under `skills/` following the open Agent Skills specification (`SKILL.md` with YAML frontmatter). A workspace unit test asserts that the copies bundled by `slabs new app` match `skills/*/SKILL.md` byte for byte on every release:
+The [Slabs repository](https://github.com/slabsframework/slabs) ships seven skills under `skills/` following the open Agent Skills specification (`SKILL.md` with YAML frontmatter). A workspace unit test asserts that the copies bundled by `slabs new app` match `skills/*/SKILL.md` byte for byte on every release:
 
 | Skill file | When to use it | What it enforces |
 | --- | --- | --- |
