@@ -3,7 +3,7 @@
 // Zero Node.js runtime required: run with `slabs verify ui`.
 
 import { always } from "@antithesishq/bombadil";
-import { extract } from "@antithesishq/bombadil/browser";
+import { actions, extract } from "@antithesishq/bombadil/browser";
 
 export {
   back,
@@ -14,6 +14,16 @@ export {
   scroll,
   waitOnce,
 } from "@antithesishq/bombadil/browser/defaults/actions";
+
+// The default `reload` and `waitOnce` both pass after a `Wait`, so a page with
+// nothing to click or scroll and no history to go back to, like the starter
+// home page, leaves Bombadil with no action and the run fails. Offering a
+// reload after a wait keeps exploring such a page until the time limit.
+const lastAction = extract((state) => state.lastAction);
+
+export const reloadAfterWait = actions(() =>
+  lastAction.current === "Wait" ? ["Reload"] : [],
+);
 
 export {
   noConsoleErrors,

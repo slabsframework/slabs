@@ -13678,6 +13678,7 @@ ENV SLABS_ENV=development
         let spec = fs::read_to_string(app_dir.join("tests/bombadil/app.ts")).unwrap();
         assert!(spec.contains("export const noServerErrorPages"));
         assert!(spec.contains("export const validThemeState"));
+        assert!(spec.contains("export const reloadAfterWait"));
         assert!(spec.contains("ViewTransition opt-in disabled"));
         assert!(spec.contains("App-specific invariants"));
 

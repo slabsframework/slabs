@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Generated CI installs the matching slabs CLI (`slabs-cli`):** The CI workflow that `slabs new app` writes installs the `slabs-cli` release that matches `slabs-framework` in the app's `Cargo.lock`, where it used to install the newest one, and a failed install now fails the job. It used to be ignored, so `slabs verify ui` then failed on a missing or mismatched CLI.
 - **Newer action majors in generated workflows (`slabs-cli`):** New apps' CI uses `actions/checkout` v7 and `actions/upload-artifact` v7, the same majors as this repository's workflows, and the Fly.io deploy workflow uses `docker/setup-buildx-action` v4 and `docker/build-push-action` v7. All of them run on Node 24, which self-hosted runners support from Actions Runner 2.327.1.
 
+### Fixed
+
+- **New apps pass `slabs verify ui` (`slabs-cli`):** The starter home page has nothing to click or scroll, so Bombadil ran out of actions after its first wait and stopped with `no actions available`. A new app's CI failed on its first push, so the Fly.io deploy workflow, which runs only after CI passes, never deployed it. Bombadil's default `reload` and `waitOnce` actions both pass after a wait. The spec that `slabs new app` and `slabs verify init` write now exports `reloadAfterWait`, which reloads after a wait so exploration continues until the time limit. Existing apps keep their spec; if your home page has no links, buttons, or form fields, copy `reloadAfterWait` from a new app's `tests/bombadil/app.ts`.
+
 ## [0.18.0] - 2026-12-07
 
 ### Security
