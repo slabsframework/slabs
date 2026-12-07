@@ -82,6 +82,47 @@ Each `.head(...)` call appends in order, so a layout can add site-wide tags and 
 
 Leave `.canonical(...)` unset on pages marked `Robots::NoIndex` or `Robots::NoIndexNoFollow`. A canonical link asks search engines to index a URL, and the robots tag asks them not to. For redirects, files, and other non-HTML responses, send the same directives in an `X-Robots-Tag` header with `HeaderValue::from_static(Robots::NoIndexNoFollow.as_str())`.
 
+### Sitemaps and robots.txt
+
+`Sitemap` and `RobotsTxt` build the two files crawlers read first. Pass app paths such as `/incidents`; both resolve them with `ctx.public_url`. `.respond(&ctx, &headers)` returns a `200` response with the right `Content-Type` and a `Cache-Control` header from `ctx.cache_control_for_public_urls`.
+
+```rust
+use sqlx::types::chrono::{DateTime, Utc};
+
+// slabs/seo/sitemap_xml.rs
+async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
+    let incidents: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, updated_at FROM incidents WHERE published = 1 ORDER BY updated_at DESC LIMIT 5000",
+    )
+    .fetch_all(ctx.db.reader())
+    .await?;
+
+    Sitemap::new()
+        .url("/")
+        .url("/incidents")
+        .urls(incidents.into_iter().map(|(id, updated_at)| {
+            SitemapUrl::new(format!("/incidents/{id}")).lastmod(updated_at)
+        }))
+        .respond(&ctx, &headers)
+}
+
+// slabs/seo/robots_txt.rs
+async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
+    RobotsTxt::new()
+        .group(RobotsGroup::new("*").allow("/").disallow("/admin/"))
+        .sitemap("/sitemap.xml")
+        .respond(&ctx, &headers)
+}
+```
+
+`Sitemap` writes `<lastmod>` in UTC as a W3C Datetime and escapes `&`, `<`, `>`, and quotes in URLs. One sitemap file holds at most 50,000 URLs and 50 MiB, so `render` and `respond` return an error past either limit. Split a larger set across several sitemap slabs and add a `.sitemap(...)` line for each. `RobotsTxt` rejects values that contain line breaks, so a stray newline in a path cannot add a rule.
+
+List only canonical pages that return `200` in a sitemap. Leave out redirects, pages behind a login, and noindex pages.
+
+Do not add a `Disallow` rule for a page that relies on a noindex tag, such as a sign-in page. A crawler that obeys robots.txt never fetches a blocked page, so it never reads the tag and can still list the bare URL when other sites link to it.
+
+Set `SLABS_PUBLIC_URL` in staging and production. Without it, `ctx.public_url` takes the host from each request's `Host` header, which any client can forge. `ctx.has_pinned_public_url()` reports which case applies, and `ctx.cache_control_for_public_urls(max_age)` returns `no-store` when the host is not pinned, so a CDN never stores a sitemap that points at another site. Use it on any response that embeds absolute URLs. `slabs doctor` warns, and `SlabsApp::boot` logs a warning, when `SLABS_ENV` is `staging` or `production` and `SLABS_PUBLIC_URL` is unset.
+
 ### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
 
 If you want to write your own native CSS design system (without Tailwind CSS v4 or Basecoat) or strip unused vendor JavaScript, start with `html::Page::bare(title, body)` and opt into only the pieces you need:

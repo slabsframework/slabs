@@ -3,6 +3,7 @@
 //! # What this crate owns
 //!
 //! - Types: [`AppCtx`], [`ClientIp`], [`SlabDef`], [`JobDef`], [`JobHandlerFn`], [`ScheduleDef`], [`JobRegistry`], and [`RateLimiter`].
+//! - Crawler discovery files: [`Sitemap`] and [`SitemapUrl`] for `sitemap.xml`, and [`RobotsTxt`] and [`RobotsGroup`] for `robots.txt`. Their `respond` methods set `Cache-Control` from [`AppCtx::cache_control_for_public_urls`].
 //! - Helpers: [`client_ip`] for proxy-aware IP extraction, and [`build_router`], which combines discovered slabs, built-in endpoints, and the Tower middleware stack into an [`axum::Router`].
 //! - Built-in routes mounted automatically by [`build_router`]:
 //!   - `GET /health` and `GET /_slabs/health`: pings the database with `SELECT 1` and returns `{"status": "ok", "app": "<app_name>"}`.
@@ -101,7 +102,10 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+mod discovery;
 mod error_pages;
+
+pub use discovery::{RobotsGroup, RobotsTxt, Sitemap, SitemapUrl};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -5727,6 +5731,75 @@ mod tests {
         assert_eq!(
             configured_ctx.public_url(Some(&headers), "/invitations/tok"),
             "https://beaconprobes.com/invitations/tok"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn discovery_files_cache_publicly_only_with_a_pinned_public_url() {
+        async fn body_text(response: Response) -> String {
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slabs_discovery_{}", slabs_core::id::new("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("attacker.example"));
+
+        let unpinned = AppCtx::connect(AppConfig::for_test("demo", dir.clone()))
+            .await
+            .unwrap();
+        assert!(!unpinned.has_pinned_public_url());
+        assert_eq!(
+            unpinned.cache_control_for_public_urls(Duration::from_secs(60)),
+            "no-store"
+        );
+        let sitemap = Sitemap::new().url("/").url("/incidents/inc_1");
+        let response = sitemap.respond(&unpinned, &headers).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/xml; charset=utf-8"
+        );
+        assert!(body_text(response)
+            .await
+            .contains("<loc>http://attacker.example/incidents/inc_1</loc>"));
+
+        let pinned = AppCtx::connect(
+            AppConfig::for_test("demo", dir.clone()).with_public_url("https://status.example.com"),
+        )
+        .await
+        .unwrap();
+        assert!(pinned.has_pinned_public_url());
+        let response = sitemap.respond(&pinned, &headers).unwrap();
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=300"
+        );
+        assert!(body_text(response)
+            .await
+            .contains("<loc>https://status.example.com/incidents/inc_1</loc>"));
+
+        let robots = RobotsTxt::new()
+            .group(RobotsGroup::new("*").allow("/"))
+            .sitemap("/sitemap.xml")
+            .max_age(Duration::from_secs(120));
+        let response = robots.respond(&pinned, &headers).unwrap();
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=120"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            body_text(response).await,
+            "User-agent: *\nAllow: /\n\nSitemap: https://status.example.com/sitemap.xml\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
