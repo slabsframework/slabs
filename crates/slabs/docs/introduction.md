@@ -2,13 +2,13 @@
 
 Slabs (`slabs-framework` on crates.io, CLI `slabs-cli`) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4. Each HTTP endpoint and background job lives in one self-contained Transaction Script file discovered at compile time, enabling humans and dozens of parallel AI coding agents to ship without merge conflicts or Node.js.
 
-This site documents Slabs `v0.16.1`. Slabs (`slabsframework/slabs`) is a full-stack web framework and is separate from Tokio's low-level `slab` memory data structure crate. For the high-level overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
+This site documents Slabs `v0.17.0`. Slabs (`slabsframework/slabs`) is a full-stack web framework and is separate from Tokio's low-level `slab` memory data structure crate. For the high-level overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
 
 ## Slabs at a glance
 
 | Capability | Slabs implementation |
 | --- | --- |
-| License & release | MIT License, `v0.16.1`, Rust MSRV `1.85` |
+| License & release | MIT License, `v0.17.0`, Rust MSRV `1.94` |
 | Architecture | One file per HTTP endpoint (`slabs/<feature>/<action>.rs`) and background job (`jobs/<name>.rs`) with compile-time discovery via `slabs-build` (no `routes.rs`, `models/`, `controllers/`, or `services/`) |
 | HTTP & routing | Axum 0.8 (`{param}` syntax), typed `routes::*` URL builders, `SlabJson`/`SlabForm`/`SlabQuery`, `HtmlOrJson`, gzip/brotli, ULID `X-Request-Id`, graceful `SIGTERM` drain |
 | Database & SQL | Parameterized SQLx raw SQL on SQLite WAL split pools (16 readers, 1 `BEGIN IMMEDIATE` writer, off-path checkpointer) behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL and MySQL adapters |
@@ -19,7 +19,7 @@ This site documents Slabs `v0.16.1`. Slabs (`slabsframework/slabs`) is a full-st
 
 ## Prerequisites
 
-Slabs requires Rust 1.85 or newer and Cargo. You do not need Node.js or npm to compile styles or client assets.
+Slabs requires Rust 1.94 or newer and Cargo. You do not need Node.js or npm to compile styles or client assets.
 
 ## Installation
 
@@ -42,7 +42,7 @@ slabs dev
 
 ## Version and source
 
-This documentation covers Slabs `v0.16.1`. Use the version selector in the top bar to switch to `main` or archived releases such as `v0.16.0`, `v0.15.6`, `v0.15.5`, `v0.15.4`, `v0.15.3`, `v0.15.2`, `v0.15.1`, `v0.15.0`, `v0.14.1`, `v0.14.0`, `v0.13.0`, `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
+This documentation covers Slabs `v0.17.0`. Use the version selector in the top bar to switch to `main` or archived releases such as `v0.16.1`, `v0.16.0`, `v0.15.6`, `v0.15.5`, `v0.15.4`, `v0.15.3`, `v0.15.2`, `v0.15.1`, `v0.15.0`, `v0.14.1`, `v0.14.0`, `v0.13.0`, `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
 
 - Rustdoc API reference for every crate, struct, trait, and method lives on [docs.rs/slabs-framework](https://docs.rs/slabs-framework/latest/slabs/).
 - Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.

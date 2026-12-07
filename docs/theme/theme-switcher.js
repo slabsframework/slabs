@@ -2,8 +2,8 @@
 // Version Picker, Phoenix-style bottom prev/next cards, and page footer.
 (function () {
   var DEFAULT_VERSIONS = {
-    latest: "v0.16.1",
-    versions: ["main", "v0.16.1", "v0.16.0", "v0.15.6", "v0.15.5", "v0.15.4", "v0.15.3", "v0.15.2", "v0.15.1", "v0.15.0", "v0.14.1", "v0.14.0", "v0.13.0", "v0.12.0", "v0.11.0", "v0.10.0", "v0.9.0", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
+    latest: "v0.17.0",
+    versions: ["main", "v0.17.0", "v0.16.1", "v0.16.0", "v0.15.6", "v0.15.5", "v0.15.4", "v0.15.3", "v0.15.2", "v0.15.1", "v0.15.0", "v0.14.1", "v0.14.0", "v0.13.0", "v0.12.0", "v0.11.0", "v0.10.0", "v0.9.0", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.0"],
   };
   var HOMEPAGE_URL = "https://slabsframework.github.io/slabs/";
   var DOCS_REPO_URL = "https://github.com/slabsframework/slabs";

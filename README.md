@@ -29,7 +29,7 @@
 
 ## Quickstart
 
-Requires Rust 1.85+ and Cargo. No Node.js or npm required.
+Requires Rust 1.94+ and Cargo. No Node.js or npm required.
 
 ```bash
 cargo install slabs-cli

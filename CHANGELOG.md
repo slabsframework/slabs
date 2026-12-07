@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-07
+
 ### Security
 
 - **CSRF checks reject cookie mutations without `Sec-Fetch-Site` or `Origin` (`slabs-http`):** `csrf_middleware` now returns HTTP 403 for a cookie-authenticated `POST`, `PUT`, `PATCH`, or `DELETE` that carries neither header. It used to let these requests through. Every browser in the Baseline Widely Available set sends at least one of the two headers, so the requests that now fail come from older browsers or from non-browser clients holding a session cookie. Such clients should send `Authorization: Bearer`, which skips the check. `SLABS_CSRF_ENFORCE=false` still turns off every CSRF check.
