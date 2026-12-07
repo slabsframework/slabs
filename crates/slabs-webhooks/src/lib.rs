@@ -7,7 +7,8 @@
 //! This crate reads and writes tables created by `Db::init_system_tables`:
 //!
 //! - `slabs_webhooks`: webhook subscriptions per `scope_id`, storing `url`, `signing_secret`,
-//!   and `subscribed_actions_json`. Indexed by `idx_slabs_webhooks_scope` on `(scope_id, active)`.
+//!   `subscribed_actions_json`, `consecutive_failures`, and `disabled_at`. Indexed by
+//!   `idx_slabs_webhooks_scope` on `(scope_id, active)`.
 //! - `slabs_webhook_deliveries`: signed delivery attempts linked to `slabs_webhooks(id)` with
 //!   `ON DELETE CASCADE`. Indexed by `idx_slabs_webhook_deliveries_webhook` on
 //!   `(webhook_id, created_at DESC)`.
@@ -31,6 +32,11 @@
 //!   (2 KiB max), URL validation, and a custom DNS resolver that blocks all non-global IPv4/IPv6
 //!   addresses (including IPv4-mapped IPv6) unless `allow_local` is `true`.
 //! - Subscribing to `"*"` matches every action dispatched for that `scope_id`.
+//! - [`Webhooks::deliver_http`] counts consecutive failed attempts per webhook and resets the count
+//!   on any 2xx response. When the count reaches the limit set by
+//!   [`Webhooks::with_disable_after_failures`] (default [`DEFAULT_DISABLE_AFTER_FAILURES`]), the
+//!   webhook is set inactive and `disabled_at` is stamped. Call [`Webhooks::reactivate`] (or
+//!   [`ScopedWebhooks::reactivate`]) after the receiver is fixed.
 //!
 //! # Example
 //!
@@ -271,6 +277,11 @@ fn sanitize_error_summary(raw: &str) -> String {
         .to_string()
 }
 
+/// Default number of consecutive failed delivery attempts after which [`Webhooks::deliver_http`]
+/// disables a webhook. Every delivery job makes up to 5 attempts, so 50 attempts is roughly
+/// 10 events in a row that never reached the receiver.
+pub const DEFAULT_DISABLE_AFTER_FAILURES: u32 = 50;
+
 /// Persisted webhook subscription row in the `slabs_webhooks` table.
 ///
 /// `signing_secret` is omitted during JSON serialization and redacted in `Debug` output so
@@ -294,6 +305,15 @@ pub struct WebhookRecord {
     pub active: bool,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
+    /// Failed delivery attempts since the last 2xx response.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub consecutive_failures: i64,
+    /// RFC 3339 UTC timestamp when [`Webhooks::deliver_http`] disabled this webhook after too many
+    /// consecutive failures, or `None` if it was never auto-disabled (or has been reactivated).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub disabled_at: Option<String>,
 }
 
 impl fmt::Debug for WebhookRecord {
@@ -307,6 +327,8 @@ impl fmt::Debug for WebhookRecord {
             .field("subscribed_actions_json", &self.subscribed_actions_json)
             .field("active", &self.active)
             .field("created_at", &self.created_at)
+            .field("consecutive_failures", &self.consecutive_failures)
+            .field("disabled_at", &self.disabled_at)
             .finish()
     }
 }
@@ -384,13 +406,15 @@ pub struct Webhooks {
     clock: Clock,
     jobs: Jobs,
     allow_local: bool,
+    disable_after_failures: u32,
     http: Arc<OnceLock<reqwest::Client>>,
     http_local: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Webhooks {
     /// Create a webhook manager backed by `db` and `jobs` with strict SSRF protection (`allow_local = false`),
-    /// lazily initialized HTTP clients, no HTTP redirects, and a 10-second HTTP timeout.
+    /// lazily initialized HTTP clients, no HTTP redirects, a 10-second HTTP timeout, and automatic
+    /// disabling after [`DEFAULT_DISABLE_AFTER_FAILURES`] consecutive failed attempts.
     #[must_use]
     pub fn new(db: Db, jobs: Jobs) -> Self {
         Self {
@@ -398,6 +422,7 @@ impl Webhooks {
             clock: Clock::system(),
             jobs,
             allow_local: false,
+            disable_after_failures: DEFAULT_DISABLE_AFTER_FAILURES,
             http: Arc::new(OnceLock::new()),
             http_local: Arc::new(OnceLock::new()),
         }
@@ -422,6 +447,16 @@ impl Webhooks {
     #[must_use]
     pub fn with_allow_local(mut self, allow_local: bool) -> Self {
         self.allow_local = allow_local;
+        self
+    }
+
+    /// Disable a webhook after `limit` consecutive failed delivery attempts (`0` never disables).
+    ///
+    /// A failed attempt is a transport error, a non-2xx response, or a URL refused by the SSRF
+    /// policy. Any 2xx response resets the count to zero.
+    #[must_use]
+    pub const fn with_disable_after_failures(mut self, limit: u32) -> Self {
+        self.disable_after_failures = limit;
         self
     }
 
@@ -765,6 +800,8 @@ impl Webhooks {
             subscribed_actions_json: actions_json,
             active: true,
             created_at,
+            consecutive_failures: 0,
+            disabled_at: None,
         })
     }
 
@@ -844,11 +881,18 @@ impl Webhooks {
     /// Enforces URL and DNS SSRF checks (blocking HTTP redirects and all non-global IPs unless
     /// `allow_local` is `true`), caps response reading to 2 KiB, and marks the delivery `delivered`
     /// on 2xx responses or `failed` on transport or non-2xx errors.
+    ///
+    /// Each failed attempt (other than one against an already inactive webhook) increments the
+    /// webhook's `consecutive_failures`; reaching the [`Webhooks::with_disable_after_failures`]
+    /// limit sets the webhook inactive. A 2xx response resets the count. Attempts against an
+    /// inactive webhook return [`SlabError::Forbidden`] without contacting the receiver.
     pub async fn deliver_http(&self, delivery_id: &str, allow_local: bool) -> SlabResult<i64> {
         #[derive(sqlx::FromRow)]
         struct DeliveryAttemptRow {
+            webhook_id: String,
             url: String,
             active: bool,
+            consecutive_failures: i64,
             action: String,
             payload_json: String,
             signature: String,
@@ -857,7 +901,8 @@ impl Webhooks {
         }
 
         let row: Option<DeliveryAttemptRow> = sqlx::query_as(
-            "SELECT w.url, w.active, d.action, d.payload_json, d.signature, d.status, d.response_status
+            "SELECT w.id AS webhook_id, w.url, w.active, w.consecutive_failures, d.action, d.payload_json,
+                    d.signature, d.status, d.response_status
              FROM slabs_webhook_deliveries d
              JOIN slabs_webhooks w ON w.id = d.webhook_id
              WHERE d.id = ?",
@@ -867,8 +912,10 @@ impl Webhooks {
         .await?;
 
         let Some(DeliveryAttemptRow {
+            webhook_id,
             url,
             active,
+            consecutive_failures,
             action,
             payload_json,
             signature,
@@ -893,6 +940,7 @@ impl Webhooks {
         if let Err(validation_err) = Self::validate_url_with_policy(&url, allow_local) {
             let msg = format!("refusing webhook delivery: {validation_err}");
             self.mark_failed(delivery_id, None, &msg).await?;
+            self.record_delivery_failure(&webhook_id).await?;
             return Err(SlabError::forbidden(msg));
         }
 
@@ -912,6 +960,7 @@ impl Webhooks {
             Err(err) => {
                 let msg = format!("http request failed: {err}");
                 self.mark_failed(delivery_id, None, &msg).await?;
+                self.record_delivery_failure(&webhook_id).await?;
                 return Err(SlabError::internal(msg));
             }
         };
@@ -920,6 +969,12 @@ impl Webhooks {
         let status_code = i64::from(status.as_u16());
         if status.is_success() {
             self.mark_delivered(delivery_id, status_code).await?;
+            if consecutive_failures != 0 {
+                sqlx::query("UPDATE slabs_webhooks SET consecutive_failures = 0 WHERE id = ?")
+                    .bind(&webhook_id)
+                    .execute(self.db.pool())
+                    .await?;
+            }
             Ok(status_code)
         } else {
             let raw_body = read_body_capped(resp, MAX_RESPONSE_BODY_BYTES).await;
@@ -931,8 +986,63 @@ impl Webhooks {
             };
             self.mark_failed(delivery_id, Some(status_code), &msg)
                 .await?;
+            self.record_delivery_failure(&webhook_id).await?;
             Err(SlabError::internal(msg))
         }
+    }
+
+    /// Increment `consecutive_failures` for `webhook_id` and disable the webhook in the same
+    /// statement once the count reaches `disable_after_failures`.
+    async fn record_delivery_failure(&self, webhook_id: &str) -> SlabResult<()> {
+        let limit = i64::from(self.disable_after_failures);
+        let now_str = utc_timestamp(self.clock.now());
+        let row: Option<(i64, bool, Option<String>)> = sqlx::query_as(
+            "UPDATE slabs_webhooks
+             SET consecutive_failures = consecutive_failures + 1,
+                 active = CASE WHEN ? > 0 AND consecutive_failures + 1 >= ? THEN 0 ELSE active END,
+                 disabled_at = CASE
+                     WHEN ? > 0 AND consecutive_failures + 1 >= ? AND active = 1 THEN ?
+                     ELSE disabled_at
+                 END
+             WHERE id = ?
+             RETURNING consecutive_failures, active, disabled_at",
+        )
+        .bind(limit)
+        .bind(limit)
+        .bind(limit)
+        .bind(limit)
+        .bind(&now_str)
+        .bind(webhook_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some((failures, false, Some(disabled_at))) = row {
+            if disabled_at == now_str {
+                tracing::warn!(
+                    webhook_id,
+                    consecutive_failures = failures,
+                    "disabled webhook after consecutive failed delivery attempts"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Set a webhook in `scope_id` active again and clear its failure count and `disabled_at`.
+    ///
+    /// Use this after a webhook was disabled by [`Webhooks::deliver_http`] and the receiver has
+    /// been fixed. Returns `Ok(false)` if no webhook with `webhook_id` exists in `scope_id`.
+    /// Deliveries recorded while the webhook was inactive are not replayed.
+    pub async fn reactivate(&self, scope_id: &str, webhook_id: &str) -> SlabResult<bool> {
+        let res = sqlx::query(
+            "UPDATE slabs_webhooks
+             SET active = 1, consecutive_failures = 0, disabled_at = NULL
+             WHERE id = ? AND scope_id = ?",
+        )
+        .bind(webhook_id)
+        .bind(scope_id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Return up to `limit` (clamped to `1..=500`) deliveries for `webhook_id` on the read pool,
@@ -1010,7 +1120,8 @@ impl Webhooks {
     /// List webhooks belonging to `scope_id` ordered newest first.
     pub async fn list_for_scope(&self, scope_id: &str) -> SlabResult<Vec<WebhookRecord>> {
         let rows: Vec<WebhookRecord> = sqlx::query_as(
-            "SELECT id, scope_id, name, url, signing_secret, subscribed_actions_json, active, created_at
+            "SELECT id, scope_id, name, url, signing_secret, subscribed_actions_json, active, created_at,
+                    consecutive_failures, disabled_at
              FROM slabs_webhooks
              WHERE scope_id = ?
              ORDER BY created_at DESC",
@@ -1184,6 +1295,11 @@ impl ScopedWebhooks {
             .await
     }
 
+    /// Set a webhook in this scope active again and clear its failure count and `disabled_at`.
+    pub async fn reactivate(&self, webhook_id: &str) -> SlabResult<bool> {
+        self.webhooks.reactivate(&self.scope_id, webhook_id).await
+    }
+
     /// List all webhook subscriptions within this scope, ordered newest first.
     pub async fn list(&self) -> SlabResult<Vec<WebhookRecord>> {
         self.webhooks.list_for_scope(&self.scope_id).await
@@ -1317,6 +1433,139 @@ mod tests {
             &sig,
             "sha256=",
         ));
+    }
+
+    #[tokio::test]
+    async fn deliver_http_disables_webhook_after_consecutive_failures_and_resets_on_success() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .route(
+                "/hook",
+                post(|State(ok): State<Arc<AtomicBool>>| async move {
+                    if ok.load(Ordering::SeqCst) {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .with_state(healthy.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let webhooks = Webhooks::new(db.clone(), Jobs::new(db.clone()))
+            .with_allow_local(true)
+            .with_disable_after_failures(3);
+        let scoped = webhooks.scoped("org_1");
+        let hook = scoped
+            .register(
+                "Receiver",
+                &format!("http://{addr}/hook"),
+                &["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let dispatch = || async {
+            let mut tx = db.begin().await.unwrap();
+            let ids = scoped
+                .dispatch_in_tx(&mut tx, "card.closed", &json!({}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            ids
+        };
+        let current = || async {
+            scoped
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == hook.id)
+                .unwrap()
+        };
+
+        // Two failures, then a success, resets the count.
+        for _ in 0..2 {
+            let ids = dispatch().await;
+            assert!(webhooks.deliver_http(&ids[0], true).await.is_err());
+        }
+        assert_eq!(current().await.consecutive_failures, 2);
+        healthy.store(true, Ordering::SeqCst);
+        let ids = dispatch().await;
+        assert_eq!(webhooks.deliver_http(&ids[0], true).await.unwrap(), 200);
+        let after_success = current().await;
+        assert_eq!(after_success.consecutive_failures, 0);
+        assert!(after_success.active);
+
+        // Three failures in a row disable the webhook.
+        healthy.store(false, Ordering::SeqCst);
+        let mut last_ids = Vec::new();
+        for _ in 0..3 {
+            last_ids = dispatch().await;
+            assert!(webhooks.deliver_http(&last_ids[0], true).await.is_err());
+        }
+        let disabled = current().await;
+        assert!(!disabled.active);
+        assert_eq!(disabled.consecutive_failures, 3);
+        assert!(disabled.disabled_at.is_some());
+
+        // Disabled webhooks receive no new deliveries, and retries of old ones stop at the guard
+        // without adding to the count.
+        assert_eq!(dispatch().await.len(), 0);
+        let retry = webhooks.deliver_http(&last_ids[0], true).await.unwrap_err();
+        assert!(matches!(retry, SlabError::Forbidden(_)));
+        assert_eq!(current().await.consecutive_failures, 3);
+
+        // Reactivation is scoped and clears the breaker state.
+        assert!(!webhooks.reactivate("org_2", &hook.id).await.unwrap());
+        assert!(scoped.reactivate(&hook.id).await.unwrap());
+        let reactivated = current().await;
+        assert!(reactivated.active);
+        assert_eq!(reactivated.consecutive_failures, 0);
+        assert!(reactivated.disabled_at.is_none());
+        assert_eq!(dispatch().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deliver_http_never_disables_when_limit_is_zero() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let webhooks =
+            Webhooks::new(db.clone(), Jobs::new(db.clone())).with_disable_after_failures(0);
+        let hook = webhooks
+            .register(
+                "org_1",
+                "Receiver",
+                "https://hooks.example.com/cb",
+                &["*".to_string()],
+            )
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            let mut tx = db.begin().await.unwrap();
+            let ids = webhooks
+                .dispatch_in_tx(&mut tx, "org_1", "card.closed", &json!({}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            // Point the stored URL at loopback so the SSRF policy refuses it without network I/O.
+            sqlx::query("UPDATE slabs_webhooks SET url = 'https://127.0.0.1/cb' WHERE id = ?")
+                .bind(&hook.id)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            assert!(webhooks.deliver_http(&ids[0], false).await.is_err());
+        }
+        let row = webhooks.list_for_scope("org_1").await.unwrap().remove(0);
+        assert!(row.active);
+        assert_eq!(row.consecutive_failures, 5);
+        assert!(row.disabled_at.is_none());
     }
 
     #[test]

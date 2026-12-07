@@ -157,6 +157,18 @@ ctx.webhooks
 
 `dispatch_in_tx` inserts HMAC-SHA256 signed rows into `slabs_webhook_deliveries` and enqueues `"slabs.deliver_webhook"` jobs on the `"webhooks"` queue inside the same transaction. During live HTTP delivery (`SLABS_WEBHOOKS_LIVE=true`), `slabs-webhooks` uses a custom SSRF-safe DNS resolver that blocks loopback, private, link-local, metadata, and IPv4-mapped IPv6 addresses at connect time, disables HTTP redirects, enforces a 10-second timeout, and caps response reads at 2 KiB.
 
+### Disabled webhooks
+
+Each delivery job makes up to 5 attempts. `deliver_http` counts failed attempts per webhook in `slabs_webhooks.consecutive_failures`. A failed attempt is a connection error, a timeout, a non-2xx response, or a URL that the SSRF policy refuses. Any 2xx response resets the count to `0`. When the count reaches `SLABS_WEBHOOK_DISABLE_AFTER_FAILURES` (default `50`, about 10 events in a row that never arrived), Slabs sets the webhook's `active` to `0`, stamps `disabled_at`, and logs a warning. Set the variable to `0` to never disable webhooks.
+
+A disabled webhook gets no new deliveries. Delivery jobs already queued for it finish without contacting the receiver, and each one records `webhook subscription is inactive` as its `last_error`. `WebhookRecord` carries `consecutive_failures` and `disabled_at`, so a settings page can show why a webhook stopped. After the owner fixes the receiver, turn the webhook back on:
+
+```rust
+ctx.webhooks.scoped(&account_id).reactivate(&webhook_id).await?;
+```
+
+`reactivate` returns `false` when the webhook does not exist in that scope. It does not resend the deliveries that failed while the webhook was disabled.
+
 ## Write the matching background job
 
 Create `jobs/send_order_receipt.rs`. `slabs-build` discovers every `.rs` file in `jobs/` at compile time and registers it with `JobRegistry`.

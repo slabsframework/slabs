@@ -13,9 +13,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Dependency audit and narrower Pages permissions (`.github`):** A new `deny.yml` workflow runs `cargo deny check` on every push and pull request and once a week, so a new RustSec advisory or a disallowed license shows up even when no code changes. Dependabot now also proposes weekly `Cargo.lock` updates within the ranges in `Cargo.toml`. In the Pages workflow, only the deploy job can write to Pages or request an OIDC token; the build job, which runs third-party actions and scripts, keeps a read-only token.
 - **Releases publish with crates.io trusted publishing (`.github/workflows/release.yml`):** The release workflow no longer reads a long-lived crates.io token from the repository's secrets. Its checks run first in a job with no credentials. The publish job then waits for a maintainer to approve the `release` environment, gets a temporary token from crates.io through GitHub's OIDC token, and the token is revoked when the job ends. A third job creates the GitHub Release, so only it can write to the repository.
 
+### Added
+
+- **Outbound webhooks turn off after repeated failures (`slabs-webhooks`, `slabs-db`, `slabs-core`):** `deliver_http` counts failed attempts per webhook in the new `slabs_webhooks.consecutive_failures` column and resets the count on any 2xx response. At `SLABS_WEBHOOK_DISABLE_AFTER_FAILURES` (default `50`, about 10 events in a row with 5 attempts each), it sets the webhook inactive, stamps the new `disabled_at` column, and logs a warning. Before, a receiver that was down for good kept getting 5 attempts for every event, each one holding a job worker for up to 10 seconds. `Webhooks::reactivate` and `ScopedWebhooks::reactivate` turn a webhook back on and clear both columns. `WebhookRecord` gains `consecutive_failures` and `disabled_at`, and both default when a query does not select them. `Db::init_system_tables` adds the columns to existing databases. Set the variable to `0` to keep the old behavior.
+
 ### Changed
 
 - **License policy allows 0BSD (`deny.toml`):** `quoted_printable`, which lettre uses for email bodies, is licensed under 0BSD, which asks for less than MIT. `cargo deny check` rejected it only because the allow list did not name it.
+- **Webhook delivery jobs stop retrying deliveries that cannot succeed (`slabs-http`):** When the built-in `slabs.deliver_webhook` job finds an inactive webhook or a URL the SSRF policy refuses, it now finishes without a retry. The delivery row still records the error. Before, the job retried 5 times and then opened a `job_dead` incident.
 
 ## [0.17.0] - 2026-12-07
 

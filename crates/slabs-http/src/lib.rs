@@ -990,6 +990,7 @@ impl AppCtx {
         let realtime = Realtime::new();
         let webhooks = Webhooks::new(db.clone(), jobs.clone())
             .with_allow_local(config.webhooks_allow_local)
+            .with_disable_after_failures(config.webhook_disable_after_failures)
             .with_clock(clock.clone());
         let assets = Assets::from_dir(&config.assets_dir);
         let rate_limit = RateLimiter::with_clock(clock.clone());
@@ -1943,9 +1944,21 @@ async fn default_deliver_webhook(ctx: AppCtx, payload: Value) -> SlabResult<()> 
         .and_then(|v| v.as_str())
         .ok_or_else(|| SlabError::bad_request("missing delivery_id"))?;
     if ctx.config.webhooks_live {
-        ctx.webhooks
+        match ctx
+            .webhooks
             .deliver_http(delivery_id, ctx.config.webhooks_allow_local)
-            .await?;
+            .await
+        {
+            // An inactive webhook or a URL the SSRF policy refuses fails the same way on every
+            // retry. The delivery row already records the error, so finish the job instead of
+            // retrying it into a dead-letter incident.
+            Err(SlabError::Forbidden(reason)) => {
+                tracing::info!(delivery_id, reason = %reason, "webhook delivery not attempted");
+            }
+            other => {
+                other?;
+            }
+        }
     } else {
         // Dev/test safe mode: marks signed delivery recorded in outbox without external HTTP calls.
         ctx.webhooks.mark_delivered(delivery_id, 200).await?;
@@ -4627,6 +4640,49 @@ mod tests {
         assert_eq!(events[0].0, "incident.opened");
         let expected_sig = sign_incident_webhook(secret, &events[0].2);
         assert_eq!(events[0].1.as_deref(), Some(expected_sig.as_str()));
+    }
+
+    #[tokio::test]
+    async fn deliver_webhook_job_finishes_without_retry_for_inactive_webhooks() {
+        let storage_dir =
+            std::env::temp_dir().join(format!("slabs-hook-{}", slabs_core::id::new("t")));
+        let ctx =
+            test_ctx(AppConfig::for_test("hooks", storage_dir).with_webhooks_live(true)).await;
+        let hook = ctx
+            .webhooks
+            .register(
+                "org_1",
+                "Receiver",
+                "https://hooks.example.com/cb",
+                &["*".to_string()],
+            )
+            .await
+            .unwrap();
+        let mut tx = ctx.db.begin().await.unwrap();
+        let ids = ctx
+            .webhooks
+            .dispatch_in_tx(&mut tx, "org_1", "card.closed", &serde_json::json!({}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE slabs_webhooks SET active = 0 WHERE id = ?")
+            .bind(&hook.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let registry = JobRegistry::new(Vec::new());
+        assert!(registry.run_next(&ctx).await.unwrap());
+        let stats = ctx.jobs.stats().await.unwrap();
+        assert_eq!(stats.completed, 1);
+        assert_eq!(stats.pending, 0);
+        let delivery = ctx.webhooks.list_deliveries(&hook.id, 1).await.unwrap();
+        assert_eq!(delivery[0].id, ids[0]);
+        assert_eq!(delivery[0].status, "failed");
+        assert_eq!(
+            delivery[0].last_error.as_deref(),
+            Some("webhook subscription is inactive")
+        );
     }
 
     #[tokio::test]

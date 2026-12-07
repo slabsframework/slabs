@@ -54,6 +54,7 @@
 //! - `SLABS_COOKIE_SECURE`: enables the `Secure` cookie attribute when `"1"` or `"true"`. Defaults to `true` in staging/production and `false` in dev/test.
 //! - `SLABS_WEBHOOKS_LIVE`: enables live outbound webhook HTTP requests when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_WEBHOOKS_ALLOW_LOCAL`: permits webhooks to target loopback addresses when `"1"` or `"true"`. Defaults to `false`.
+//! - `SLABS_WEBHOOK_DISABLE_AFTER_FAILURES`: consecutive failed delivery attempts after which an outbound webhook is set inactive (`0` never disables). Defaults to `50`.
 //! - `SLABS_CORS_ORIGINS`: comma-separated list of allowed CORS origins. Defaults to empty.
 //! - `SLABS_TRUST_PROXY`: trusts reverse-proxy forwarding headers when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_TRUSTED_PROXY_HEADER`: optional single edge header name to trust for client IP extraction when `SLABS_TRUST_PROXY=true` (for example `"fly-client-ip"` or `"cf-connecting-ip"`). Defaults to `fly-client-ip` when Fly.io's `FLY_APP_NAME` is set, otherwise to the rightmost valid `X-Forwarded-For` entry. Edge headers such as `Fly-Client-IP` and `CF-Connecting-IP` are ignored unless pinned.
@@ -828,6 +829,10 @@ const fn default_webhook_delivery_retention_days() -> u64 {
     14
 }
 
+const fn default_webhook_disable_after_failures() -> u32 {
+    50
+}
+
 /// Runtime configuration loaded from `SLABS_*` and `DATABASE_URL` environment variables.
 #[derive(Clone, Serialize, Deserialize)]
 #[allow(
@@ -891,6 +896,10 @@ pub struct AppConfig {
     pub webhooks_live: bool,
     /// Allows outbound webhooks to target loopback addresses when `true` (`SLABS_WEBHOOKS_ALLOW_LOCAL`, default `false`).
     pub webhooks_allow_local: bool,
+    /// Consecutive failed delivery attempts after which an outbound webhook is set inactive
+    /// (`SLABS_WEBHOOK_DISABLE_AFTER_FAILURES`, default `50`; `0` never disables).
+    #[serde(default = "default_webhook_disable_after_failures")]
+    pub webhook_disable_after_failures: u32,
     /// Allowed CORS origins loaded from comma-separated `SLABS_CORS_ORIGINS`.
     pub cors_origins: Vec<String>,
     /// Whether to trust reverse-proxy forwarding headers (`SLABS_TRUST_PROXY`, default `false`).
@@ -983,6 +992,10 @@ impl fmt::Debug for AppConfig {
             .field("cookie_secure", &self.cookie_secure)
             .field("webhooks_live", &self.webhooks_live)
             .field("webhooks_allow_local", &self.webhooks_allow_local)
+            .field(
+                "webhook_disable_after_failures",
+                &self.webhook_disable_after_failures,
+            )
             .field("cors_origins", &self.cors_origins)
             .field("trust_proxy", &self.trust_proxy)
             .field("trusted_proxy_header", &self.trusted_proxy_header)
@@ -1064,6 +1077,7 @@ impl AppConfig {
         "SLABS_WEBHOOKS_ALLOW_LOCAL",
         "SLABS_WEBHOOKS_LIVE",
         "SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS",
+        "SLABS_WEBHOOK_DISABLE_AFTER_FAILURES",
     ];
 
     /// Return sorted unrecognized `SLABS_*` variable names from an arbitrary key iterator.
@@ -1262,6 +1276,10 @@ impl AppConfig {
                 .unwrap_or_else(|| env.is_prod_like()),
             webhooks_live: parse_bool_env("SLABS_WEBHOOKS_LIVE").unwrap_or(false),
             webhooks_allow_local: parse_bool_env("SLABS_WEBHOOKS_ALLOW_LOCAL").unwrap_or(false),
+            webhook_disable_after_failures: std::env::var("SLABS_WEBHOOK_DISABLE_AFTER_FAILURES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(default_webhook_disable_after_failures),
             cors_origins,
             trust_proxy: parse_bool_env("SLABS_TRUST_PROXY").unwrap_or(false),
             trusted_proxy_header: std::env::var("SLABS_TRUSTED_PROXY_HEADER")
@@ -1341,6 +1359,7 @@ impl AppConfig {
             cookie_secure: false,
             webhooks_live: false,
             webhooks_allow_local: false,
+            webhook_disable_after_failures: default_webhook_disable_after_failures(),
             cors_origins: Vec::new(),
             trust_proxy: false,
             trusted_proxy_header: None,
@@ -1609,6 +1628,14 @@ impl AppConfig {
     #[must_use]
     pub fn with_webhooks_allow_local(mut self, webhooks_allow_local: bool) -> Self {
         self.webhooks_allow_local = webhooks_allow_local;
+        self
+    }
+
+    /// Set how many consecutive failed delivery attempts disable an outbound webhook (`0` never
+    /// disables).
+    #[must_use]
+    pub const fn with_webhook_disable_after_failures(mut self, attempts: u32) -> Self {
+        self.webhook_disable_after_failures = attempts;
         self
     }
 
@@ -2279,6 +2306,14 @@ pub mod redact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_disable_after_failures_defaults_to_fifty() {
+        let config = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
+        assert_eq!(config.webhook_disable_after_failures, 50);
+        let config = config.with_webhook_disable_after_failures(0);
+        assert_eq!(config.webhook_disable_after_failures, 0);
+    }
 
     #[test]
     fn trusted_proxy_header_defaults_to_fly_client_ip_only_on_fly() {

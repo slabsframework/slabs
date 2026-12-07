@@ -15,7 +15,7 @@ This reference lists the twelve framework-owned database tables, the built-in ro
 | `slabs_cache` | `cache_key` (PRIMARY KEY), `value_text`, `expires_at`, `updated_at` | `(expires_at)` | `slabs-cache` |
 | `slabs_mail_outbox` | `id` (`eml_...`), `from_addr`, `to_addr`, `subject`, `text_body`, `html_body`, `sent_at` | `(sent_at DESC)` | `slabs-mail` |
 | `slabs_blobs` | `id` (`blb_...`), `filename`, `content_type`, `byte_size`, `checksum_sha256`, `storage_key` (UNIQUE), `scope`, `created_at` | Primary key, unique `storage_key`, `(scope, created_at)` | `slabs-storage` |
-| `slabs_webhooks` | `id` (`whk_...`), `scope_id`, `name`, `url`, `signing_secret`, `subscribed_actions_json`, `active`, `created_at` | `(scope_id, active)` | `slabs-webhooks` |
+| `slabs_webhooks` | `id` (`whk_...`), `scope_id`, `name`, `url`, `signing_secret`, `subscribed_actions_json`, `active`, `created_at`, `consecutive_failures`, `disabled_at` | `(scope_id, active)` | `slabs-webhooks` |
 | `slabs_webhook_deliveries` | `id`, `webhook_id` (FK `ON DELETE CASCADE`), `action`, `payload_json`, `signature`, `status`, `response_status`, `last_error`, `created_at`, `delivered_at` | `(webhook_id, created_at DESC)` | `slabs-webhooks` |
 | `slabs_idempotency_keys` | `(scope, key)` (composite PRIMARY KEY), `response_json`, `expires_at`, `created_at` | Primary key, `(expires_at)` | `slabs-db` / `slabs-webhooks` |
 | `slabs_audit_log` | `id` (`aud_...`), `actor_id`, `action`, `target_type`, `target_id`, `metadata_json`, `created_at` | `(target_type, target_id, created_at DESC)`, `(created_at DESC)` | `slabs-db` |
@@ -100,4 +100,4 @@ Every slab returns `SlabResult<T>` (`Result<T, SlabError>`). `SlabError::into_re
 
 ## Built-in background job
 
-`JobRegistry::new` registers `"slabs.deliver_webhook"` on the `"webhooks"` queue automatically unless your app defines a job with the same name. When `SLABS_WEBHOOKS_LIVE` is `true`, it calls `ctx.webhooks.deliver_http(delivery_id, ctx.config.webhooks_allow_local)`. Otherwise it records HTTP 200 in `slabs_webhook_deliveries` without outbound network I/O.
+`JobRegistry::new` registers `"slabs.deliver_webhook"` on the `"webhooks"` queue automatically unless your app defines a job with the same name. When `SLABS_WEBHOOKS_LIVE` is `true`, it calls `ctx.webhooks.deliver_http(delivery_id, ctx.config.webhooks_allow_local)`. A delivery to an inactive webhook, or to a URL the SSRF policy refuses, finishes the job without a retry, and the delivery row keeps the error. Otherwise the job records HTTP 200 in `slabs_webhook_deliveries` without outbound network I/O.

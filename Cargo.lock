@@ -2509,6 +2509,7 @@ dependencies = [
  "slabs-jobs",
  "sqlx",
  "tokio",
+ "tracing",
  "url",
 ]
 

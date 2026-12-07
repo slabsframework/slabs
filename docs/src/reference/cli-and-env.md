@@ -111,6 +111,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_AUDIT_RETENTION_DAYS` | `90` | Days rows in `slabs_audit_log` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
 | `SLABS_MAIL_OUTBOX_RETENTION_DAYS` | `30` | Days rows in `slabs_mail_outbox` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
 | `SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS` | `14` | Days rows in `slabs_webhook_deliveries` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
+| `SLABS_WEBHOOK_DISABLE_AFTER_FAILURES` | `50` | Consecutive failed delivery attempts after which `deliver_http` sets an outbound webhook inactive and stamps `disabled_at`. A 2xx response resets the count. Set to `0` to never disable webhooks. |
 | `SLABS_COOKIE_SECURE` | `true` in `staging`/`production`, `false` in `development`/`test` | Sets `Secure` on cookies, names the session cookie `__Host-slabs_session`, and enables the `Strict-Transport-Security` header. |
 | `SLABS_CSRF_ENFORCE` | `true` | Enables Fetch Metadata (`Sec-Fetch-Site`) and `Origin` CSRF checks on cookie-authenticated mutations, including rejection of mutations that carry neither header. |
 | `SLABS_CORS_ORIGINS` | Unset (no CORS headers) | Comma-separated allowlist of browser origins permitted for cross-origin requests and WebSockets. |

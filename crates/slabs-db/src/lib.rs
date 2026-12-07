@@ -202,7 +202,9 @@ CREATE TABLE IF NOT EXISTS slabs_webhooks (
     signing_secret TEXT NOT NULL,
     subscribed_actions_json TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    disabled_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_webhooks_scope ON slabs_webhooks(scope_id, active);
 
@@ -1257,7 +1259,7 @@ impl SqliteAdapter {
 
     /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 12 system tables idempotently,
     /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, `slabs_mail_outbox`,
-    /// and `slabs_incidents` tables in place when needed.
+    /// `slabs_incidents`, and `slabs_webhooks` tables in place when needed.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
         self.ensure_sqlite_column("slabs_jobs", "locked_until", "TEXT")
             .await?;
@@ -1273,6 +1275,14 @@ impl SqliteAdapter {
             "TEXT NOT NULL DEFAULT '[]'",
         )
         .await?;
+        self.ensure_sqlite_column(
+            "slabs_webhooks",
+            "consecutive_failures",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
+        self.ensure_sqlite_column("slabs_webhooks", "disabled_at", "TEXT")
+            .await?;
         sqlx::raw_sql(SYSTEM_SCHEMA_SQL)
             .execute(&self.write_pool)
             .await?;
@@ -1728,8 +1738,8 @@ impl Db {
     }
 
     /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 12 system tables idempotently,
-    /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, and `slabs_incidents`
-    /// tables in place when needed.
+    /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, `slabs_mail_outbox`,
+    /// `slabs_incidents`, and `slabs_webhooks` tables in place when needed.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
         self.sqlite().init_system_tables().await
     }
@@ -2127,6 +2137,16 @@ mod tests {
                 resolved_in_sha TEXT,
                 first_seen_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL
+            );
+            CREATE TABLE slabs_webhooks (
+                id TEXT PRIMARY KEY NOT NULL,
+                scope_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                signing_secret TEXT NOT NULL,
+                subscribed_actions_json TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
             );",
         )
         .execute(db.writer())
@@ -2173,6 +2193,18 @@ mod tests {
         assert!(SYSTEM_SCHEMA_SQL.contains("recent_occurrences_json"));
         for removed in ["assignee", "external_issue_key", "external_issue_url"] {
             assert!(!SYSTEM_SCHEMA_SQL.contains(removed));
+        }
+
+        let webhook_cols: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('slabs_webhooks')")
+                .fetch_all(db.reader())
+                .await
+                .unwrap();
+        for upgraded in ["consecutive_failures", "disabled_at"] {
+            assert!(
+                webhook_cols.iter().any(|(c,)| c == upgraded),
+                "missing upgraded column {upgraded}"
+            );
         }
 
         // Verify security pragmas

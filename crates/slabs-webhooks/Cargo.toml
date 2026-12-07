@@ -25,6 +25,7 @@ slabs-db.workspace = true
 slabs-jobs.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
