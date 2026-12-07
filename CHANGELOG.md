@@ -4,6 +4,12 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **JSON-LD structured data helper (`slabs-html`, `slabs-framework`):** `json_ld(&value)` renders `<script type="application/ld+json">` with the same `<`, `>`, `&`, U+2028, and U+2029 escaping as `json_script`, so user-supplied titles cannot close the tag. It is re-exported from `slabs` and `slabs::prelude`.
+
 ## [0.16.1] - 2026-12-07
 
 ### Security

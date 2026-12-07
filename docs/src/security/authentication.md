@@ -191,7 +191,7 @@ Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `sl
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
 - For explicit double-submit form tokens, call `html::csrf_token(&ctx.auth, &session.id)` when rendering and `html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?` on submission.
 - `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
-- `json_script("boot-data", &payload)?` renders `<script type="application/json">` with `<`, `>`, `&`, U+2028, and U+2029 escaped so user data cannot break out of the script tag.
+- `json_script("boot-data", &payload)?` renders `<script type="application/json">` and `json_ld(&value)?` renders `<script type="application/ld+json">`. Both escape `<`, `>`, `&`, U+2028, and U+2029 so user data cannot break out of the script tag.
 - `BlobMeta::into_safe_response(bytes, allow_inline_passive)` and `BlobMeta::into_safe_stream_response(body, allow_inline_passive)` set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Length` (on streamed responses), and force `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
 
 ## Mint and verify purpose-bound signed tokens

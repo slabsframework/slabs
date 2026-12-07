@@ -225,13 +225,12 @@ pub fn escape(input: &str) -> String {
     out
 }
 
-/// Serialize `value` as JSON safely embedded inside `<script type="application/json" id="...">`.
+/// Serialize `value` to JSON that is safe to place inside a `<script>` data block.
 ///
-/// Escapes `<`, `>`, `&`, U+2028, and U+2029 so untrusted strings cannot break out of the
-/// `<script>` tag or smuggle executable HTML/JavaScript.
-pub fn json_script<T: Serialize>(id: &str, value: &T) -> SlabResult<Markup> {
+/// `helper` names the public caller in the error message.
+fn script_safe_json<T: Serialize>(helper: &str, value: &T) -> SlabResult<String> {
     let raw = serde_json::to_string(value)
-        .map_err(|e| SlabError::internal(format!("json_script serialize failed: {e}")))?;
+        .map_err(|e| SlabError::internal(format!("{helper} serialize failed: {e}")))?;
     let mut safe = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -243,8 +242,58 @@ pub fn json_script<T: Serialize>(id: &str, value: &T) -> SlabResult<Markup> {
             _ => safe.push(ch),
         }
     }
+    Ok(safe)
+}
+
+/// Serialize `value` as JSON safely embedded inside `<script type="application/json" id="...">`.
+///
+/// Escapes `<`, `>`, `&`, U+2028, and U+2029 so untrusted strings cannot break out of the
+/// `<script>` tag or smuggle executable HTML/JavaScript.
+pub fn json_script<T: Serialize>(id: &str, value: &T) -> SlabResult<Markup> {
+    let safe = script_safe_json("json_script", value)?;
     Ok(html! {
         script type="application/json" id=(id) { (PreEscaped(safe)) }
+    })
+}
+
+/// Serialize `value` as a JSON-LD structured data block: `<script type="application/ld+json">`.
+///
+/// Search engines and answer engines read these blocks for schema.org data such as
+/// `Organization`, `Article`, `BreadcrumbList`, or `FAQPage`, in either `<head>` or `<body>`.
+///
+/// Escapes `<`, `>`, `&`, U+2028, and U+2029 as `\uXXXX` sequences, the same way [`json_script`]
+/// does, so user-supplied titles and excerpts cannot close the tag. JSON parsers decode the
+/// sequences back to the original characters. Browsers never execute the block, so it needs no
+/// `script-src` Content Security Policy exception.
+///
+/// # Example
+///
+/// ```rust
+/// use slabs_html::{html, json_ld};
+///
+/// let data = serde_json::json!({
+///     "@context": "https://schema.org",
+///     "@type": "Article",
+///     "headline": "Postmortem: </script> in a title",
+/// });
+/// let page = html! {
+///     main { h1 { "Postmortem" } }
+///     (json_ld(&data)?)
+/// }
+/// .into_string();
+/// assert!(page.contains(r#"<script type="application/ld+json">"#));
+/// assert!(page.contains(r"Postmortem: \u003c/script\u003e in a title"));
+/// assert!(!page.contains("Postmortem: </script>"));
+/// # Ok::<(), slabs_core::SlabError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an internal [`SlabError`] when `value` cannot be serialized to JSON.
+pub fn json_ld<T: Serialize>(value: &T) -> SlabResult<Markup> {
+    let safe = script_safe_json("json_ld", value)?;
+    Ok(html! {
+        script type="application/ld+json" { (PreEscaped(safe)) }
     })
 }
 
@@ -1534,6 +1583,31 @@ mod tests {
         assert!(rendered.contains("\\u003c/script\\u003e\\u003cimg src=x\\u003e\\u0026"));
         assert!(rendered.contains("\\u2028"));
         assert!(rendered.contains("\\u2029"));
+    }
+
+    #[test]
+    fn json_ld_emits_ld_json_block_with_script_breakout_escaped() {
+        let payload = serde_json::json!({
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "</script><script>alert(1)</script> & more",
+            "sep": "a\u{2028}b\u{2029}c",
+        });
+        let rendered = json_ld(&payload).unwrap().into_string();
+        assert!(rendered.starts_with(r#"<script type="application/ld+json">"#));
+        assert!(rendered.ends_with("</script>"));
+        assert_eq!(rendered.matches("</script>").count(), 1);
+        assert!(rendered.contains(r"\u003c/script\u003e\u003cscript\u003ealert(1)"));
+        assert!(rendered.contains(r"\u0026 more"));
+        assert!(rendered.contains(r"\u2028"));
+        assert!(rendered.contains(r"\u2029"));
+
+        let json = rendered
+            .strip_prefix(r#"<script type="application/ld+json">"#)
+            .and_then(|rest| rest.strip_suffix("</script>"))
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(decoded, payload);
     }
 
     #[test]
