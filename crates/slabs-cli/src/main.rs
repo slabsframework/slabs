@@ -9894,7 +9894,7 @@ fn build_manifest_from_git_ref(
     ls_cmd
         .arg("-C")
         .arg(app_dir)
-        .args(["ls-tree", "-r", "--name-only", git_ref]);
+        .args(["ls-tree", "-r", "--name-only", "--full-tree", git_ref]);
     if !prefix.is_empty() {
         ls_cmd.arg("--").arg(&prefix);
     }
@@ -9920,19 +9920,19 @@ fn build_manifest_from_git_ref(
         let rel_str = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
         let rel_path = Path::new(rel_str);
 
-        if is_discovered_slab_file(rel_path) {
-            if let Some((feature, stem, _)) = extract_slab_from_path(rel_path) {
-                let show_out = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(app_dir)
-                    .args(["show", &format!("{git_ref}:{trimmed}")])
-                    .output()?;
-                if show_out.status.success() {
-                    let content = String::from_utf8_lossy(&show_out.stdout);
-                    manifest
-                        .slabs
-                        .push(parse_slab_contract(rel_str, &feature, &stem, &content));
-                }
+        if let Some((feature, stem, _)) =
+            extract_slab_from_path(rel_path).filter(|_| is_discovered_slab_file(rel_path))
+        {
+            let show_out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(app_dir)
+                .args(["show", &format!("{git_ref}:{trimmed}")])
+                .output()?;
+            if show_out.status.success() {
+                let content = String::from_utf8_lossy(&show_out.stdout);
+                manifest
+                    .slabs
+                    .push(parse_slab_contract(rel_str, &feature, &stem, &content));
             }
         } else if is_discovered_job_file(rel_path) {
             if let Some(stem) = rel_path.file_stem().and_then(|s| s.to_str()) {
@@ -13448,6 +13448,127 @@ mod tests {}
         assert!(rendered.contains("[SECURITY] skip_csrf enabled: false -> true"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_diff_from_git_ref_works_for_subdirectory_apps() {
+        let repo = temp_test_dir("manifest_subdir_git");
+        let app_dir = repo.join("apps/demo");
+        fs::create_dir_all(app_dir.join("slabs/account")).unwrap();
+        fs::create_dir_all(app_dir.join("jobs")).unwrap();
+
+        fs::write(
+            app_dir.join("slabs/account/show_account.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::get("/account", handle).name("account.show")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/account/update_profile.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/account/profile", handle).name("account.update_profile")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("jobs/cleanup.rs"),
+            r#"
+pub fn job() -> JobDef {
+    JobDef::new("cleanup", run)
+}
+async fn run(_ctx: AppCtx) {}
+"#,
+        )
+        .unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "baseline"]);
+
+        // Clean state: diff against HEAD must be empty (not reporting every route as + ADDED).
+        let baseline = build_manifest_from_git_ref(&app_dir, "HEAD").unwrap();
+        assert_eq!(baseline.slabs.len(), 2);
+        assert_eq!(baseline.jobs.len(), 1);
+        let initial_current = build_manifest(&app_dir).unwrap();
+        assert!(diff_manifests(&baseline, &initial_current).is_empty());
+
+        // Mutate one slab (weaken auth) and add another slab.
+        fs::write(
+            app_dir.join("slabs/account/update_profile.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/account/profile", handle)
+        .name("account.update_profile")
+        .public()
+}
+async fn handle(_ctx: AppCtx) {}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("slabs/account/delete_account.rs"),
+            r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/account/delete", handle).name("account.delete")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _s = ctx.auth.require_session(&jar).await;
+}
+#[cfg(test)]
+mod tests {}
+"#,
+        )
+        .unwrap();
+
+        let current = build_manifest(&app_dir).unwrap();
+        let diff = diff_manifests(&baseline, &current);
+        assert_eq!(diff.added_slabs.len(), 1);
+        assert_eq!(diff.added_slabs[0].file, "slabs/account/delete_account.rs");
+        assert_eq!(diff.removed_slabs.len(), 0);
+        assert_eq!(diff.changed_slabs.len(), 1);
+        assert_eq!(
+            diff.changed_slabs[0].file,
+            "slabs/account/update_profile.rs"
+        );
+        assert_eq!(diff.changed_slabs[0].security_warnings.len(), 1);
+        assert!(format_manifest_diff(&diff)
+            .contains("[SECURITY] auth weakened: require_session -> public"));
+        assert_eq!(diff.added_jobs.len(), 0);
+
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[tokio::test]
