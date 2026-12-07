@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.16.0`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.16.1`.
 
 ## CLI global options
 
@@ -115,7 +115,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_CSRF_ENFORCE` | `true` | Enables Fetch Metadata (`Sec-Fetch-Site`) and `Origin` CSRF checks on cookie-authenticated mutations. |
 | `SLABS_CORS_ORIGINS` | Unset (no CORS headers) | Comma-separated allowlist of browser origins permitted for cross-origin requests and WebSockets. |
 | `SLABS_TRUST_PROXY` | `false` | Allows `client_ip` and `ClientIp` to read reverse-proxy IP headers. Enable only behind a trusted reverse proxy. |
-| `SLABS_TRUSTED_PROXY_HEADER` | Unset | Pins the single edge header name trusted when `SLABS_TRUST_PROXY=true` (such as `fly-client-ip` or `cf-connecting-ip`). When unset, `client_ip` checks `Fly-Client-IP` then rightmost valid `X-Forwarded-For` and ignores `CF-Connecting-IP`. |
+| `SLABS_TRUSTED_PROXY_HEADER` | Unset | Pins the single edge header name trusted when `SLABS_TRUST_PROXY=true` (such as `fly-client-ip` or `cf-connecting-ip`). When unset, it defaults to `fly-client-ip` if Fly.io's `FLY_APP_NAME` is set; otherwise `client_ip` uses the rightmost valid `X-Forwarded-For` entry and ignores edge headers such as `Fly-Client-IP` and `CF-Connecting-IP`. |
 | `SLABS_METRICS_TOKEN` | Unset | Bearer token protecting `GET /_slabs/metrics` and the four `/_slabs/incidents*` endpoints, and read by `slabs incidents`. In `staging` and `production`, these endpoints return `404` when unset. |
 | `SLABS_MAX_BODY_BYTES` | `4194304` (4 MiB) | Default maximum HTTP request body size enforced per route via `DefaultBodyLimit` and `RequestBodyLimitLayer`. Override per slab with `SlabDef::max_body_bytes(limit)`. |
 | `SLABS_MAX_BLOB_BYTES` | `10485760` (10 MiB) | Maximum blob upload size enforced by `slabs-storage` (`put`, `put_scoped`, `put_stream`, and `put_scoped_stream`, aborting streams immediately on overflow). |

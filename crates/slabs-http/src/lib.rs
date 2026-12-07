@@ -556,12 +556,12 @@ impl<T: Serialize> IntoResponse for HtmlOrJson<T> {
 
 /// Resolve the client's IP address for logging and rate-limit keys.
 ///
-/// When `trust_proxy` is `true`, inspects `Fly-Client-IP` and then the rightmost valid IP address
-/// in `X-Forwarded-For` before falling back to `peer`. `CF-Connecting-IP` is intentionally ignored
-/// unless explicitly pinned via [`client_ip_with_header`] or `SLABS_TRUSTED_PROXY_HEADER`, so
-/// non-Cloudflare deployments cannot have their rate limits bypassed by a spoofed header.
-/// When `trust_proxy` is `false`, proxy headers are ignored and only `peer` is used. Returns
-/// `"unknown"` when no valid IP can be determined.
+/// When `trust_proxy` is `true`, uses the rightmost valid IP address in `X-Forwarded-For` before
+/// falling back to `peer`. Edge headers such as `Fly-Client-IP` and `CF-Connecting-IP` are ignored
+/// unless explicitly pinned via [`client_ip_with_header`] or `SLABS_TRUSTED_PROXY_HEADER`, because
+/// a proxy that does not set them passes client-supplied values through and would let callers
+/// pick their own rate-limit key. When `trust_proxy` is `false`, proxy headers are ignored and
+/// only `peer` is used. Returns `"unknown"` when no valid IP can be determined.
 #[must_use]
 pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> String {
     client_ip_with_header(headers, peer, trust_proxy, None)
@@ -575,8 +575,8 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: boo
 ///   header is inspected (using rightmost valid IP if `header_name` is `"x-forwarded-for"`,
 ///   otherwise parsing the trimmed single header value as an [`IpAddr`]) before falling back to
 ///   `peer`.
-/// - When `trust_proxy` is `true` and `trusted_header` is `None`, checks `Fly-Client-IP` then the
-///   rightmost valid IP in `X-Forwarded-For`, ignoring `CF-Connecting-IP` unless explicitly pinned.
+/// - When `trust_proxy` is `true` and `trusted_header` is `None`, uses the rightmost valid IP in
+///   `X-Forwarded-For` and ignores edge headers such as `Fly-Client-IP` and `CF-Connecting-IP`.
 #[must_use]
 pub fn client_ip_with_header(
     headers: &HeaderMap,
@@ -593,13 +593,8 @@ pub fn client_ip_with_header(
             } else if let Some(ip) = parse_single_ip_header(headers, header_name) {
                 return ip;
             }
-        } else {
-            if let Some(ip) = parse_single_ip_header(headers, "fly-client-ip") {
-                return ip;
-            }
-            if let Some(ip) = parse_rightmost_xff(headers) {
-                return ip;
-            }
+        } else if let Some(ip) = parse_rightmost_xff(headers) {
+            return ip;
         }
     }
 
@@ -4282,7 +4277,7 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_respects_trust_proxy_pinned_header_and_ignores_unpinned_cf_header() {
+    fn client_ip_respects_trust_proxy_pinned_header_and_ignores_unpinned_edge_headers() {
         let peer: SocketAddr = "10.0.0.5:12345".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -4301,9 +4296,10 @@ mod tests {
             "198.51.100.7"
         );
 
-        // Fly-Client-IP wins by default when unpinned, and pinned header ignores other headers.
+        // Spoofed Fly-Client-IP must also be ignored unless pinned, and a pinned header ignores
+        // the others.
         headers.insert("fly-client-ip", HeaderValue::from_static("192.0.2.44"));
-        assert_eq!(client_ip(&headers, Some(peer), true), "192.0.2.44");
+        assert_eq!(client_ip(&headers, Some(peer), true), "203.0.113.9");
         assert_eq!(
             client_ip_with_header(&headers, Some(peer), true, Some("fly-client-ip")),
             "192.0.2.44"

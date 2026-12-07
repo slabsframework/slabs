@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.16.0` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.16.1` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
 
 ## Rustdoc API reference
 
@@ -79,7 +79,7 @@ Import `use slabs::prelude::*;` at the top of slab and job files to bring these 
 | `json_script` | `fn<T: Serialize>(&str, &T) -> SlabResult<Markup>` | Embeds JSON inside `<script type="application/json" id="...">` with `<`, `>`, `&`, U+2028, and U+2029 escaped. |
 | `BlobMeta::into_safe_response` | `fn(&self, impl Into<Bytes>, bool) -> Response` | Serves buffered blob bytes with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and safe `Content-Disposition` (`attachment` for active types like SVG or HTML). |
 | `BlobMeta::into_safe_stream_response` | `fn(&self, Body, bool) -> Response` | Serves a streaming `axum::body::Body` (from `Storage::get_stream` or `get_scoped_stream`) with `Content-Type`, safe `Content-Disposition`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Content-Length`. |
-| `client_ip` / `client_ip_with_header` | `fn(&HeaderMap, Option<SocketAddr>, bool, Option<&str>) -> String` | Returns the peer IP when `trust_proxy` is `false`. When `trust_proxy` is `true`, reads only `trusted_header` if configured, or checks `Fly-Client-IP` and the rightmost valid IP in `X-Forwarded-For` while ignoring unpinned `CF-Connecting-IP`. |
+| `client_ip` / `client_ip_with_header` | `fn(&HeaderMap, Option<SocketAddr>, bool, Option<&str>) -> String` | Returns the peer IP when `trust_proxy` is `false`. When `trust_proxy` is `true`, reads only `trusted_header` if configured, or the rightmost valid IP in `X-Forwarded-For` while ignoring unpinned edge headers such as `Fly-Client-IP` and `CF-Connecting-IP`. |
 
 ## `#[non_exhaustive]` `SlabError` and secret-redacting `Debug`
 

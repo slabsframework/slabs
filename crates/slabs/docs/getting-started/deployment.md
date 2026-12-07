@@ -58,7 +58,7 @@ slabs deploy init --target vps
 Each template configures `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/health/ready` health checks, a 20-second `SIGTERM` drain window, and single-writer SQLite rollout guards:
 
 - On Kamal 2, the generated `config/deploy.yml` sets `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests briefly while the old container drains in-flight traffic, checkpoints SQLite with `PRAGMA wal_checkpoint(TRUNCATE)`, and exits before the new container mounts the volume and passes `/health/ready`. That keeps single-writer SQLite deploys free of dropped requests and lock contention.
-- On Fly.io, the generated `fly.toml` mounts a persistent volume at `/data` and uses `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"` and `kill_timeout = "20s"`.
+- On Fly.io, the generated `fly.toml` mounts a persistent volume at `/data`, uses `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"` and `kill_timeout = "20s"`, and pins `SLABS_TRUSTED_PROXY_HEADER = "fly-client-ip"` so rate limits key on the real client address.
 - On a bare Linux VPS, the generated `deploy/Caddyfile` and `systemd` unit run a single hardened process with `TimeoutStopSec=20s` and `health_uri /health/ready`.
 
 ## Build the `cargo-chef` and Litestream `Dockerfile`

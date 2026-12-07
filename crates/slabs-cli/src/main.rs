@@ -3311,6 +3311,7 @@ kill_timeout = "20s"
   SLABS_ENV = "production"
   SLABS_COOKIE_SECURE = "true"
   SLABS_TRUST_PROXY = "true"
+  SLABS_TRUSTED_PROXY_HEADER = "fly-client-ip"
   SLABS_BIND = "0.0.0.0:3000"
   DATABASE_URL = "sqlite:///data/{db_name}.db?mode=rwc"
   SLABS_STORAGE_DIR = "/data/storage"
@@ -12269,6 +12270,7 @@ ENV SLABS_ENV=development
         assert!(fly.contains("strategy = \"immediate\""));
         assert!(fly.contains("destination = \"/data\""));
         assert!(fly.contains("SLABS_ENV = \"production\""));
+        assert!(fly.contains("SLABS_TRUSTED_PROXY_HEADER = \"fly-client-ip\""));
         assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, false).is_err());
         assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, true).is_ok());
 

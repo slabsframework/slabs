@@ -4,6 +4,16 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] - 2026-12-07
+
+### Security
+
+- **Unpinned proxy trust no longer reads `Fly-Client-IP` (`slabs-core`, `slabs-http`, `slabs-cli`):** With `SLABS_TRUST_PROXY=true` and no `SLABS_TRUSTED_PROXY_HEADER`, `client_ip` now uses only the rightmost valid `X-Forwarded-For` entry. Behind a proxy that does not set `Fly-Client-IP`, such as Caddy or `kamal-proxy`, a client could send its own value and choose its rate-limit key. On Fly.io, `AppConfig::from_env` now pins `fly-client-ip` when `FLY_APP_NAME` is set, because the rightmost `X-Forwarded-For` entry there is the app's own address. The `fly.toml` written by `slabs deploy init --target fly` also sets `SLABS_TRUSTED_PROXY_HEADER = "fly-client-ip"`. Apps behind another edge, such as Cloudflare in front of Fly.io, should pin that edge's header.
+
+### Fixed
+
+- **Rate limiter docs (`docs`):** The authentication guide now says that new keys get HTTP 429 when at most one key in a full namespace is still under its limit, which matches the eviction rule shipped in 0.16.0.
+
 ## [0.16.0] - 2026-12-07
 
 ### Added

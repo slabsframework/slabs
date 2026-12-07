@@ -55,7 +55,7 @@
 //! - `SLABS_WEBHOOKS_ALLOW_LOCAL`: permits webhooks to target loopback addresses when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_CORS_ORIGINS`: comma-separated list of allowed CORS origins. Defaults to empty.
 //! - `SLABS_TRUST_PROXY`: trusts reverse-proxy forwarding headers when `"1"` or `"true"`. Defaults to `false`.
-//! - `SLABS_TRUSTED_PROXY_HEADER`: optional single edge header name to trust for client IP extraction when `SLABS_TRUST_PROXY=true` (for example `"fly-client-ip"` or `"cf-connecting-ip"`). Defaults to `Fly-Client-IP` then rightmost valid `X-Forwarded-For` (`CF-Connecting-IP` is ignored unless configured here).
+//! - `SLABS_TRUSTED_PROXY_HEADER`: optional single edge header name to trust for client IP extraction when `SLABS_TRUST_PROXY=true` (for example `"fly-client-ip"` or `"cf-connecting-ip"`). Defaults to `fly-client-ip` when Fly.io's `FLY_APP_NAME` is set, otherwise to the rightmost valid `X-Forwarded-For` entry. Edge headers such as `Fly-Client-IP` and `CF-Connecting-IP` are ignored unless pinned.
 //! - `SLABS_METRICS_TOKEN`: optional bearer token guarding `/_slabs/metrics` and `/_slabs/incidents*`.
 //! - `SLABS_MAX_BODY_BYTES`: maximum HTTP request body size in bytes. Defaults to `4 MiB`.
 //! - `SLABS_MAX_BLOB_BYTES`: maximum blob upload size in bytes. Defaults to `10 MiB`.
@@ -587,6 +587,15 @@ fn is_valid_email_address(value: &str) -> bool {
                 && !domain.ends_with('.')
                 && !domain.contains("..")
         })
+}
+
+/// Default trusted proxy header when `SLABS_TRUSTED_PROXY_HEADER` is unset: `fly-client-ip` on
+/// Fly.io (detected through the platform-set `FLY_APP_NAME`), where the rightmost
+/// `X-Forwarded-For` entry is the app's own address rather than the client's.
+fn default_trusted_proxy_header(fly_app_name: Option<String>) -> Option<String> {
+    fly_app_name
+        .filter(|name| !name.trim().is_empty())
+        .map(|_| "fly-client-ip".to_string())
 }
 
 fn parse_bool_env(key: &str) -> Option<bool> {
@@ -1220,7 +1229,8 @@ impl AppConfig {
             trusted_proxy_header: std::env::var("SLABS_TRUSTED_PROXY_HEADER")
                 .ok()
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
+                .filter(|s| !s.is_empty())
+                .or_else(|| default_trusted_proxy_header(std::env::var("FLY_APP_NAME").ok())),
             metrics_token,
             max_body_bytes: std::env::var("SLABS_MAX_BODY_BYTES")
                 .ok()
@@ -2231,6 +2241,16 @@ pub mod redact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_proxy_header_defaults_to_fly_client_ip_only_on_fly() {
+        assert_eq!(
+            default_trusted_proxy_header(Some("beacon".to_string())).as_deref(),
+            Some("fly-client-ip")
+        );
+        assert_eq!(default_trusted_proxy_header(Some("  ".to_string())), None);
+        assert_eq!(default_trusted_proxy_header(None), None);
+    }
 
     #[test]
     fn slugify_normalizes_titles_and_fallbacks() {
