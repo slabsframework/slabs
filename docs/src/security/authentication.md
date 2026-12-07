@@ -165,8 +165,58 @@ async fn handle(
 
 When a user changes their password, loses access, or deletes their account, revoke their framework-managed credentials inside the same SQLite transaction instead of querying `slabs_*` system tables directly:
 
-- `ctx.auth.revoke_all_for_user_in_tx(&mut tx, &user_id).await?` deletes all active sessions in `slabs_sessions` and personal access tokens in `slabs_access_tokens` for `user_id`.
+- `ctx.auth.revoke_sessions_for_user_in_tx(&mut tx, &user_id).await?` deletes every browser session in `slabs_sessions` for `user_id`, including the one making the request, and returns the number of rows removed.
+- `ctx.auth.revoke_access_tokens_for_user_in_tx(&mut tx, &user_id).await?` deletes every personal access token in `slabs_access_tokens` for `user_id` and returns the number of rows removed, expired tokens included.
+- `ctx.auth.revoke_all_for_user_in_tx(&mut tx, &user_id).await?` deletes both and returns the total.
 - `ctx.auth.revoke_magic_links_in_tx(&mut tx, &email).await?` deletes all pending magic links in `slabs_magic_links` for `email` across every purpose.
+- `ctx.auth.count_active_access_tokens(&user_id).await?` counts the tokens that can still authenticate: no `expires_at`, or one later than `ctx.clock`. It reads from the reader pool, so call it before `ctx.db.begin()`.
+
+Revocation takes effect when the transaction commits. Slabs reads sessions and tokens from SQLite on every request and keeps no copy in memory, so a revoked cookie or token fails its next auth guard. If the transaction rolls back, every credential keeps working.
+
+A password change keeps the current browser signed in by creating a fresh session in the same transaction. Ask before deleting tokens, because every integration that uses them stops working:
+
+```rust
+let mut tx = ctx.db.begin().await?;
+sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+    .bind(&new_hash)
+    .bind(&session.user_id)
+    .execute(&mut *tx)
+    .await?;
+let sessions_revoked = ctx
+    .auth
+    .revoke_sessions_for_user_in_tx(&mut tx, &session.user_id)
+    .await?;
+let tokens_revoked = if input.revoke_tokens {
+    ctx.auth
+        .revoke_access_tokens_for_user_in_tx(&mut tx, &session.user_id)
+        .await?
+} else {
+    0
+};
+ctx.auth.revoke_magic_links_in_tx(&mut tx, &email).await?;
+ctx.audit
+    .record_in_tx(
+        &mut tx,
+        Some(&session.user_id),
+        "account.password_changed",
+        "user",
+        &session.user_id,
+        &serde_json::json!({
+            "sessions_revoked": sessions_revoked,
+            "tokens_revoked": tokens_revoked,
+        }),
+    )
+    .await?;
+let (_, cookie) = ctx
+    .auth
+    .create_session_in_tx(&mut tx, &session.user_id, &session.role, 30)
+    .await?;
+tx.commit().await?;
+
+let jar = jar.add(cookie);
+```
+
+Deleting an account revokes everything and clears the cookie:
 
 ```rust
 let mut tx = ctx.db.begin().await?;

@@ -24,6 +24,7 @@
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
 //! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction, and [`Auth::rotate_session`] on login or privilege escalation.
+//! - Revoke credentials in the transaction that changes the password or removes access, with [`Auth::revoke_sessions_for_user_in_tx`], [`Auth::revoke_access_tokens_for_user_in_tx`], [`Auth::revoke_magic_links_in_tx`], or [`Auth::revoke_all_for_user_in_tx`], instead of writing SQL against the `slabs_*` tables. [`Auth::count_active_access_tokens`] counts the tokens that still work.
 //!
 //! # Example
 //!
@@ -1026,28 +1027,54 @@ impl Auth {
         Ok(res.rows_affected())
     }
 
+    /// Delete every browser session (`slabs_sessions`) belonging to `user_id` inside an open
+    /// `SQLite` transaction and return the number of rows removed.
+    ///
+    /// Use this when a password changes or an account loses access, so every signed-in browser
+    /// is signed out in the same transaction as the user update. The count includes expired
+    /// sessions that hourly housekeeping has not deleted yet.
+    ///
+    /// # Security
+    ///
+    /// - Revocation takes effect when `tx` commits. Every request reads its session from
+    ///   `slabs_sessions` and nothing caches sessions in memory, so a deleted session fails its
+    ///   next auth guard. A request already past its guard runs to completion.
+    /// - This also deletes the session that made the request. To keep that browser signed in,
+    ///   call [`Auth::create_session_in_tx`] in the same transaction and send its cookie.
+    /// - Sessions are not the only credential. On a password change, also call
+    ///   [`Auth::revoke_magic_links_in_tx`] so an unused sign-in code cannot open a new session,
+    ///   and decide whether to call [`Auth::revoke_access_tokens_for_user_in_tx`].
+    pub async fn revoke_sessions_for_user_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        user_id: &str,
+    ) -> SlabResult<u64> {
+        let res = sqlx::query("DELETE FROM slabs_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Delete all browser sessions (`slabs_sessions`) and personal access tokens
     /// (`slabs_access_tokens`) belonging to `user_id` inside an open `SQLite` transaction.
     ///
     /// Returns the total number of revoked session and access-token rows. Use this on password
     /// changes, account deactivation, or privilege revocation so every active credential is
-    /// invalidated atomically with the user update.
+    /// invalidated atomically with the user update. Call
+    /// [`Auth::revoke_sessions_for_user_in_tx`] and
+    /// [`Auth::revoke_access_tokens_for_user_in_tx`] instead when you need the two counts
+    /// separately or want to keep the tokens.
     pub async fn revoke_all_for_user_in_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         user_id: &str,
     ) -> SlabResult<u64> {
-        let sessions = sqlx::query("DELETE FROM slabs_sessions WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut **tx)
+        let sessions = self.revoke_sessions_for_user_in_tx(tx, user_id).await?;
+        let tokens = self
+            .revoke_access_tokens_for_user_in_tx(tx, user_id)
             .await?;
-        let tokens = sqlx::query("DELETE FROM slabs_access_tokens WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut **tx)
-            .await?;
-        Ok(sessions
-            .rows_affected()
-            .saturating_add(tokens.rows_affected()))
+        Ok(sessions.saturating_add(tokens))
     }
 
     /// Delete all pending magic links (`slabs_magic_links`) for `email` across all purposes
@@ -1424,6 +1451,54 @@ impl Auth {
             .execute(self.db()?.pool())
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete every personal access token (`slabs_access_tokens`) belonging to `user_id` inside
+    /// an open `SQLite` transaction and return the number of rows removed.
+    ///
+    /// The count includes expired tokens, which stay in the table until something deletes them.
+    /// Use [`Auth::count_active_access_tokens`] before the transaction for the number of tokens
+    /// that still work.
+    ///
+    /// # Security
+    ///
+    /// - Revocation takes effect when `tx` commits. [`Auth::optional_auth`] reads the token row
+    ///   on every Bearer request and nothing caches tokens in memory, so a deleted token gets
+    ///   HTTP 401 on its next request. A request already past its guard runs to completion.
+    /// - Every integration that uses one of these tokens stops working. On a routine password
+    ///   change, let the user choose. When the account may be compromised, revoke them.
+    pub async fn revoke_access_tokens_for_user_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        user_id: &str,
+    ) -> SlabResult<u64> {
+        let res = sqlx::query("DELETE FROM slabs_access_tokens WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Count the personal access tokens belonging to `user_id` that can still authenticate.
+    ///
+    /// A token counts when its `expires_at` is empty or later than this [`Auth`]'s clock, the
+    /// same rule [`Auth::optional_auth`] applies. Use it to word a choice such as "Also delete my
+    /// 3 personal access tokens" before calling [`Auth::revoke_access_tokens_for_user_in_tx`].
+    ///
+    /// Reads from the reader pool, so call it before opening a write transaction. In-memory test
+    /// databases share one connection between both pools, so a call made while a transaction is
+    /// open waits for that connection.
+    pub async fn count_active_access_tokens(&self, user_id: &str) -> SlabResult<u64> {
+        let now_str = utc_timestamp(self.clock.now());
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM slabs_access_tokens
+             WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(user_id)
+        .bind(&now_str)
+        .fetch_one(self.db()?.reader())
+        .await?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// Authenticate via `Authorization: Bearer <token>` or the session cookie.
@@ -2297,5 +2372,195 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    async fn session_is_active(auth: &Auth, cookie: &Cookie<'static>) -> bool {
+        auth.optional_session(&CookieJar::new().add(cookie.clone()))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn token_is_active(auth: &Auth, token: &str) -> bool {
+        auth.optional_auth(&CookieJar::new(), &bearer_headers(token))
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn revoke_sessions_for_user_in_tx_is_scoped_to_user_and_respects_rollback() {
+        let (db, auth) = db_auth(false).await;
+        let (_, target_a) = auth
+            .create_session("usr_target", "member", 7)
+            .await
+            .unwrap();
+        let (_, target_b) = auth
+            .create_session("usr_target", "member", 7)
+            .await
+            .unwrap();
+        let target_pat = auth
+            .issue_access_token("usr_target", "member", "cli", "write")
+            .await
+            .unwrap();
+        let (_, other) = auth.create_session("usr_other", "member", 7).await.unwrap();
+
+        // Rollback keeps every session.
+        let mut tx = db.begin().await.unwrap();
+        let rolled_back = auth
+            .revoke_sessions_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        assert_eq!(rolled_back, 2);
+        tx.rollback().await.unwrap();
+        assert!(session_is_active(&auth, &target_a).await);
+        assert!(session_is_active(&auth, &target_b).await);
+
+        // Commit signs out only the target user's browsers and leaves their token working.
+        let mut tx = db.begin().await.unwrap();
+        let revoked = auth
+            .revoke_sessions_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(revoked, 2);
+        assert!(!session_is_active(&auth, &target_a).await);
+        assert!(!session_is_active(&auth, &target_b).await);
+        assert!(session_is_active(&auth, &other).await);
+        assert!(token_is_active(&auth, &target_pat.token).await);
+
+        // A second revocation finds nothing left.
+        let mut tx = db.begin().await.unwrap();
+        let again = auth
+            .revoke_sessions_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(again, 0);
+    }
+
+    #[tokio::test]
+    async fn revoke_access_tokens_for_user_in_tx_is_scoped_to_user_and_respects_rollback() {
+        let (db, auth) = db_auth(false).await;
+        let target_read = auth
+            .issue_access_token("usr_target", "member", "ci", "read")
+            .await
+            .unwrap();
+        let target_write = auth
+            .issue_access_token_with_expiry("usr_target", "member", "cli", "write", Some(30))
+            .await
+            .unwrap();
+        let (_, target_session) = auth
+            .create_session("usr_target", "member", 7)
+            .await
+            .unwrap();
+        let other_pat = auth
+            .issue_access_token("usr_other", "member", "cli", "write")
+            .await
+            .unwrap();
+
+        // Rollback keeps every token.
+        let mut tx = db.begin().await.unwrap();
+        let rolled_back = auth
+            .revoke_access_tokens_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        assert_eq!(rolled_back, 2);
+        tx.rollback().await.unwrap();
+        assert!(token_is_active(&auth, &target_read.token).await);
+        assert!(token_is_active(&auth, &target_write.token).await);
+        assert_eq!(
+            auth.count_active_access_tokens("usr_target").await.unwrap(),
+            2
+        );
+
+        // Commit revokes only the target user's tokens and leaves their session signed in.
+        let mut tx = db.begin().await.unwrap();
+        let revoked = auth
+            .revoke_access_tokens_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(revoked, 2);
+        assert!(matches!(
+            auth.optional_auth(&CookieJar::new(), &bearer_headers(&target_read.token))
+                .await,
+            Err(SlabError::Unauthorized(_))
+        ));
+        assert!(!token_is_active(&auth, &target_write.token).await);
+        assert!(token_is_active(&auth, &other_pat.token).await);
+        assert!(session_is_active(&auth, &target_session).await);
+        assert_eq!(
+            auth.count_active_access_tokens("usr_target").await.unwrap(),
+            0
+        );
+        assert_eq!(
+            auth.count_active_access_tokens("usr_other").await.unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn count_active_access_tokens_uses_the_auth_clock_and_skips_expired_tokens() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let clock = Clock::system();
+        let auth = Auth::new(db.clone(), "unit-test-secret-key-for-db-auth", false)
+            .with_clock(clock.clone());
+
+        assert_eq!(
+            auth.count_active_access_tokens("usr_target").await.unwrap(),
+            0
+        );
+
+        auth.issue_access_token("usr_target", "member", "forever", "read")
+            .await
+            .unwrap();
+        auth.issue_access_token_with_expiry("usr_target", "member", "one day", "write", Some(1))
+            .await
+            .unwrap();
+        auth.issue_access_token_with_expiry("usr_target", "member", "ten days", "write", Some(10))
+            .await
+            .unwrap();
+        auth.issue_access_token("usr_other", "member", "other", "write")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            auth.count_active_access_tokens("usr_target").await.unwrap(),
+            3
+        );
+        assert_eq!(
+            auth.count_active_access_tokens("usr_other").await.unwrap(),
+            1
+        );
+
+        // Two days later the one-day token has expired but is still stored.
+        clock.advance(StdDuration::from_secs(2 * 24 * 60 * 60));
+        assert_eq!(
+            auth.count_active_access_tokens("usr_target").await.unwrap(),
+            2
+        );
+
+        // Revocation deletes expired rows too, so it reports more rows than the active count.
+        let mut tx = db.begin().await.unwrap();
+        let revoked = auth
+            .revoke_access_tokens_for_user_in_tx(&mut tx, "usr_target")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(revoked, 3);
+        assert_eq!(
+            auth.count_active_access_tokens("usr_target").await.unwrap(),
+            0
+        );
     }
 }
