@@ -22,7 +22,7 @@
 //! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and 1024-byte cap) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
 //! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`) and with at least one digit, hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
-//! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token and does not fall back to a session cookie on failure.
+//! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
 //! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction, and [`Auth::rotate_session`] on login or privilege escalation.
 //!
 //! # Example
@@ -1428,8 +1428,11 @@ impl Auth {
 
     /// Authenticate via `Authorization: Bearer <token>` or the session cookie.
     ///
-    /// When a `Bearer` header is present, this method validates only that token on the read pool,
-    /// debounces `last_used_at` writes to at most once every 5 minutes, and returns `Ok(None)` if invalid.
+    /// Returns `Ok(None)` for anonymous requests or expired browser session cookies.
+    /// When an explicit `Authorization: Bearer` header is present, this method validates only
+    /// that token on the read pool (debouncing `last_used_at` writes to at most once every 5
+    /// minutes), never falls back to a session cookie, and returns [`SlabError::Unauthorized`]
+    /// if the token is empty, invalid, expired, or revoked.
     pub async fn optional_auth(
         &self,
         jar: &CookieJar,
@@ -1439,12 +1442,22 @@ impl Auth {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
         {
-            if let Some(raw_token) = auth_hdr
-                .get(..7)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-                .map(|_| &auth_hdr[7..])
-            {
-                let token_hash = self.hash_token(raw_token.trim());
+            let trimmed = auth_hdr.trim();
+            let bearer_token = if trimmed.eq_ignore_ascii_case("bearer") {
+                Some("")
+            } else {
+                trimmed
+                    .get(..7)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                    .map(|_| trimmed[7..].trim())
+            };
+
+            if let Some(raw_token) = bearer_token {
+                if raw_token.is_empty() {
+                    return Err(SlabError::unauthorized("invalid or expired Bearer token"));
+                }
+
+                let token_hash = self.hash_token(raw_token);
                 let now = self.clock.now();
                 let now_str = utc_timestamp(now);
 
@@ -1486,7 +1499,7 @@ impl Auth {
                         permission,
                     }));
                 }
-                return Ok(None);
+                return Err(SlabError::unauthorized("invalid or expired Bearer token"));
             }
         }
 
@@ -1831,7 +1844,61 @@ mod tests {
         // Wrong owner cannot revoke token.
         assert!(!auth.revoke_access_token(&issued.id, "usr_2").await.unwrap());
         assert!(auth.revoke_access_token(&issued.id, "usr_1").await.unwrap());
-        assert!(auth.optional_auth(&jar, &headers).await.unwrap().is_none());
+        assert!(matches!(
+            auth.optional_auth(&jar, &headers).await,
+            Err(SlabError::Unauthorized(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn optional_auth_rejects_invalid_bearer_and_never_falls_back_to_session_cookie() {
+        let (_db, auth) = db_auth(false).await;
+        let (_session, session_cookie) = auth.create_session("usr_1", "member", 7).await.unwrap();
+        let jar = CookieJar::new().add(session_cookie);
+
+        // Anonymous request returns Ok(None).
+        assert!(auth
+            .optional_auth(&CookieJar::new(), &HeaderMap::new())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Session cookie works when no Bearer header is sent.
+        let from_cookie = auth
+            .optional_auth(&jar, &HeaderMap::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_cookie.user_id, "usr_1");
+        assert_eq!(from_cookie.auth_kind, "session");
+
+        // Invalid or empty Bearer headers fail closed with 401 even when a valid session cookie is present.
+        for raw_header in ["Bearer slb_invalid_token", "bearer   ", "Bearer"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, raw_header.parse().unwrap());
+            assert!(
+                matches!(
+                    auth.optional_auth(&jar, &headers).await,
+                    Err(SlabError::Unauthorized(_))
+                ),
+                "expected 401 for Authorization: {raw_header:?}"
+            );
+            assert!(matches!(
+                auth.optional_auth(&CookieJar::new(), &headers).await,
+                Err(SlabError::Unauthorized(_))
+            ));
+        }
+
+        // Non-Bearer Authorization headers do not block session cookie resolution.
+        let mut basic_headers = HeaderMap::new();
+        basic_headers.insert(header::AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        let with_basic = auth
+            .optional_auth(&jar, &basic_headers)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_basic.user_id, "usr_1");
+        assert_eq!(with_basic.auth_kind, "session");
     }
 
     #[tokio::test]
@@ -1948,11 +2015,10 @@ mod tests {
             header::AUTHORIZATION,
             format!("Bearer {}", pat.token).parse().unwrap(),
         );
-        assert!(auth
-            .optional_auth(&CookieJar::new(), &target_headers)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            auth.optional_auth(&CookieJar::new(), &target_headers).await,
+            Err(SlabError::Unauthorized(_))
+        ));
 
         // Other user's session and bearer token remain valid.
         assert!(auth

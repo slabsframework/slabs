@@ -9,11 +9,11 @@ Slabs puts explicit authentication helpers on `ctx.auth` and fixed-window rate l
 | `ctx.auth.optional_session(&jar).await?` | Active session cookie | Returns `Ok(None)` |
 | `ctx.auth.require_session(&jar).await?` | Valid session cookie | HTTP 401 `Unauthorized` |
 | `ctx.auth.require_admin(&jar).await?` | Valid session with `role == "admin"` | HTTP 401 or HTTP 403 `Forbidden` |
-| `ctx.auth.optional_auth(&jar, &headers).await?` | `Authorization: Bearer` token or session cookie | Returns `Ok(None)` |
+| `ctx.auth.optional_auth(&jar, &headers).await?` | `Authorization: Bearer` token or session cookie | Returns `Ok(None)` when anonymous; HTTP 401 on invalid Bearer token |
 | `ctx.auth.require_auth(&jar, &headers).await?` | Valid Bearer token or session cookie | HTTP 401 `Unauthorized` |
 | `ctx.auth.require_write_auth(&jar, &headers).await?` | Valid Bearer token (`permission == "write"`) or session | HTTP 401 or HTTP 403 `Forbidden` |
 
-When a request includes an `Authorization: Bearer ...` header, `optional_auth`, `require_auth`, and `require_write_auth` validate only that Bearer token. They never fall back to the session cookie if the Bearer token is invalid.
+When a request includes an `Authorization: Bearer ...` header, `optional_auth`, `require_auth`, and `require_write_auth` validate only that Bearer token. They never fall back to the session cookie and always return HTTP 401 (`Unauthorized`) if the Bearer token is empty, invalid, expired, or revoked.
 
 When `cookie_secure` is `true` (the default in `staging` and `production`), Slabs names the session cookie `__Host-slabs_session` (`Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain` attribute). In local development over HTTP (`cookie_secure == false`), the cookie name is `slabs_session`.
 
