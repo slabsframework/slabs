@@ -116,7 +116,7 @@ slabs manifest --write slabs-manifest.json
 # Diff the current app contract against a saved snapshot or git ref
 slabs manifest --diff slabs-manifest.json
 slabs manifest --diff origin/main
-# Fail CI if any route weakens its auth guard or newly enables skip_csrf
+# Fail CI if any route weakens its auth guard, newly enables skip_csrf, or drops a CSRF token check
 slabs manifest --diff origin/main --fail-on-auth-downgrade
 ```
 

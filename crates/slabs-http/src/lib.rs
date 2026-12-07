@@ -2780,13 +2780,24 @@ async fn csrf_middleware(State(state): State<CsrfState>, request: Request, next:
             .into_response();
     }
 
-    if let Some(origin_res) = origin_header {
-        let Ok(origin_raw) = origin_res else {
-            return SlabError::forbidden("invalid Origin header").into_response();
-        };
-        if !is_allowed_origin(origin_raw, headers, &state.ctx.config.cors_origins) {
-            return SlabError::forbidden("cross-origin request blocked").into_response();
+    let Some(origin_res) = origin_header else {
+        if headers.contains_key("sec-fetch-site") {
+            return next.run(request).await;
         }
+        // The Fetch standard has browsers send `Origin` on every POST, PUT, PATCH, and DELETE,
+        // and `Sec-Fetch-Site` is Baseline Widely Available. A cookie-bearing mutation with
+        // neither header comes from a client outside the supported browser baseline, so fail
+        // closed. Non-browser clients send `Authorization: Bearer`, which skips this check above.
+        return SlabError::forbidden(
+            "state-changing request without Sec-Fetch-Site or Origin header blocked",
+        )
+        .into_response();
+    };
+    let Ok(origin_raw) = origin_res else {
+        return SlabError::forbidden("invalid Origin header").into_response();
+    };
+    if !is_allowed_origin(origin_raw, headers, &state.ctx.config.cors_origins) {
+        return SlabError::forbidden("cross-origin request blocked").into_response();
     }
 
     next.run(request).await
@@ -4178,6 +4189,117 @@ mod tests {
                 .uri("/webhooks/stripe")
                 .header(header::COOKIE, "slabs_session=abc")
                 .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn csrf_middleware_fails_closed_when_cookie_mutation_has_no_fetch_metadata_or_origin() {
+        async fn ok_handler() -> &'static str {
+            "ok"
+        }
+
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_csrf_closed"));
+        let ctx = test_ctx(cfg).await;
+        let router = build_router(
+            ctx,
+            vec![
+                SlabDef::post("/api/items", ok_handler),
+                SlabDef::delete("/api/items/{id}", ok_handler),
+                SlabDef::get("/api/items", ok_handler),
+                SlabDef::post("/webhooks/{provider}", ok_handler).skip_csrf(),
+            ],
+            &[],
+        );
+        let bare = |method: Method, uri: &str| {
+            http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::COOKIE, "slabs_session=abc")
+                .header(header::HOST, "app.example.com")
+        };
+
+        // Cookie mutation with neither Sec-Fetch-Site nor Origin -> 403
+        for (method, uri) in [
+            (Method::POST, "/api/items"),
+            (Method::DELETE, "/api/items/1"),
+        ] {
+            let (status, _, body) =
+                send(&router, bare(method, uri).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert!(body.contains("without Sec-Fetch-Site or Origin"), "{body}");
+        }
+
+        // Sec-Fetch-Site alone (same-origin or same-site) -> 200
+        for site in ["same-origin", "same-site", "none"] {
+            let (status, _, _) = send(
+                &router,
+                bare(Method::POST, "/api/items")
+                    .header("sec-fetch-site", site)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "sec-fetch-site: {site}");
+        }
+
+        // Matching Origin alone, as sent by browsers without Fetch Metadata -> 200
+        let (status, _, _) = send(
+            &router,
+            bare(Method::POST, "/api/items")
+                .header(header::ORIGIN, "https://app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Safe methods, cookie-less requests, Bearer requests, and skip_csrf routes stay exempt
+        let (status, _, _) = send(
+            &router,
+            bare(Method::GET, "/api/items").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(
+            &router,
+            http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/items")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(
+            &router,
+            bare(Method::POST, "/api/items")
+                .header(header::AUTHORIZATION, "Bearer slb_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(
+            &router,
+            bare(Method::POST, "/webhooks/stripe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // SLABS_CSRF_ENFORCE=false disables the check
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_csrf_off"))
+            .with_csrf_enforce(false);
+        let ctx = test_ctx(cfg).await;
+        let router = build_router(ctx, vec![SlabDef::post("/api/items", ok_handler)], &[]);
+        let (status, _, _) = send(
+            &router,
+            bare(Method::POST, "/api/items")
                 .body(Body::empty())
                 .unwrap(),
         )

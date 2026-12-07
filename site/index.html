@@ -398,7 +398,7 @@
             <h3>Fail-closed defaults and explicit guards</h3>
             <ul class="cap-list">
               <li>Async Argon2id hashing, <code>__Host-slabs_session</code> cookies, 6-character magic links, and Bearer tokens.</li>
-              <li>Signed URLs and cookies, AES-256-GCM encryption, Fetch Metadata CSRF, opt-in CORS, and per-key rate limiting.</li>
+              <li>Signed URLs and cookies, AES-256-GCM encryption, fail-closed Fetch Metadata CSRF with per-action tokens, opt-in CORS, and per-key rate limiting.</li>
               <li><code>unsafe_code = "forbid"</code>, SSRF-hardened <code>ctx.http_client()</code>, and static <code>possible-idor</code> route scans in <code>slabs check</code>.</li>
             </ul>
             <div class="cap-crates">

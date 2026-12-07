@@ -26,8 +26,11 @@
 //!
 //! # CSRF protection
 //!
-//! Use [`csrf_token`] to mint a domain-separated, expiring HMAC-signed token bound to a session
-//! scope and [`verify_csrf`] to verify submitted tokens.
+//! `slabs-http` already blocks cross-site, cookie-authenticated mutations with Fetch Metadata and
+//! `Origin` checks. For actions that delete data or change permissions, also require a token:
+//! [`action_token`] mints an expiring HMAC-signed token bound to the session, HTTP method, and
+//! action path, and [`verify_action_token`] checks it in the handling slab. [`csrf_token`] and
+//! [`verify_csrf`] mint and verify tokens bound to an arbitrary scope, such as a session id.
 //!
 //! # Usage
 //!
@@ -1236,13 +1239,7 @@ pub fn email_link(label: &str, url: &str) -> Markup {
 /// Unix timestamp expiration, and signs `"{scope}\0{exp}\0{nonce}"` under domain `"csrf:v1"`.
 /// Returns `"{exp}.{nonce}.{sig}"`.
 pub fn csrf_token(auth: &Auth, scope: &str) -> String {
-    let mut nonce_bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = hex::encode(nonce_bytes);
-    let exp = Utc::now().timestamp() + 4 * 3600;
-    let payload = format!("{scope}\0{exp}\0{nonce}");
-    let sig = auth.sign_with_domain("csrf:v1", &payload);
-    format!("{exp}.{nonce}.{sig}")
+    sign_csrf(auth, CSRF_DOMAIN, scope)
 }
 
 /// Verify a submitted CSRF token against `scope`.
@@ -1250,6 +1247,73 @@ pub fn csrf_token(auth: &Auth, scope: &str) -> String {
 /// Returns a `403 Forbidden` [`SlabError`] if the token format, nonce, expiration, or
 /// domain-separated HMAC signature is invalid.
 pub fn verify_csrf(auth: &Auth, scope: &str, token: &str) -> SlabResult<()> {
+    verify_signed_csrf(auth, CSRF_DOMAIN, scope, token)
+}
+
+/// Generate an expiring CSRF token that authorizes one action: `method` on `path` for the
+/// session `session_id`.
+///
+/// Render it as a hidden `csrf_token` field in the form that confirms a destructive or
+/// permission-changing action, and check it with [`verify_action_token`] in the slab that handles
+/// the submission. Pass the concrete action path, such as `/organizations/org_1/delete`, so a
+/// token minted for one action or resource cannot authorize another. A query string or fragment
+/// and a trailing slash are ignored. Tokens expire after four hours, so render them on the page
+/// that confirms the action rather than on long-lived pages.
+///
+/// Action tokens are signed under their own domain (`"csrf-action:v1"`), so a [`csrf_token`]
+/// never verifies as an action token and an action token never verifies as a [`csrf_token`].
+#[must_use]
+pub fn action_token(auth: &Auth, session_id: &str, method: &http::Method, path: &str) -> String {
+    sign_csrf(
+        auth,
+        ACTION_CSRF_DOMAIN,
+        &action_scope(session_id, method, path),
+    )
+}
+
+/// Verify a submitted [`action_token`] for `method` on `path` in the session `session_id`.
+///
+/// Call it on line 1 of the handler, after the session guard, with the request path (for example
+/// from an `axum::http::Uri` extractor). Returns a `403 Forbidden` [`SlabError`] if the token is
+/// malformed, expired, tampered with, or minted for another session, method, or path.
+pub fn verify_action_token(
+    auth: &Auth,
+    session_id: &str,
+    method: &http::Method,
+    path: &str,
+    token: &str,
+) -> SlabResult<()> {
+    verify_signed_csrf(
+        auth,
+        ACTION_CSRF_DOMAIN,
+        &action_scope(session_id, method, path),
+        token,
+    )
+}
+
+const CSRF_DOMAIN: &str = "csrf:v1";
+const ACTION_CSRF_DOMAIN: &str = "csrf-action:v1";
+
+fn action_scope(session_id: &str, method: &http::Method, path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = match path.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    };
+    format!("{session_id}\0{method}\0{path}")
+}
+
+fn sign_csrf(auth: &Auth, domain: &str, scope: &str) -> String {
+    let mut nonce_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+    let exp = Utc::now().timestamp() + 4 * 3600;
+    let payload = format!("{scope}\0{exp}\0{nonce}");
+    let sig = auth.sign_with_domain(domain, &payload);
+    format!("{exp}.{nonce}.{sig}")
+}
+
+fn verify_signed_csrf(auth: &Auth, domain: &str, scope: &str, token: &str) -> SlabResult<()> {
     let mut parts = token.split('.');
     let (Some(exp_str), Some(nonce), Some(sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1266,7 +1330,7 @@ pub fn verify_csrf(auth: &Auth, scope: &str, token: &str) -> SlabResult<()> {
         return Err(SlabError::forbidden("csrf token expired"));
     }
     let payload = format!("{scope}\0{exp}\0{nonce}");
-    if auth.verify_with_domain("csrf:v1", &payload, sig) {
+    if auth.verify_with_domain(domain, &payload, sig) {
         Ok(())
     } else {
         Err(SlabError::forbidden("csrf token verification failed"))
@@ -1466,6 +1530,64 @@ mod tests {
         let sig = auth.sign_with_domain("csrf:v1", &format!("ses_123\0{expired_exp}\0{nonce}"));
         let expired = format!("{expired_exp}.{nonce}.{sig}");
         assert!(verify_csrf(&auth, "ses_123", &expired).is_err());
+    }
+
+    #[test]
+    fn action_token_binds_session_method_and_path_and_stays_apart_from_csrf_token() {
+        use http::Method;
+
+        let auth = Auth::for_signing("test-csrf-secret-key", false);
+        let path = "/organizations/org_1/delete";
+        let token = action_token(&auth, "ses_123", &Method::POST, path);
+
+        verify_action_token(&auth, "ses_123", &Method::POST, path, &token)
+            .expect("valid action token");
+        // Query strings, fragments, and a trailing slash do not change the action.
+        for variant in [
+            "/organizations/org_1/delete?next=/",
+            "/organizations/org_1/delete#confirm",
+            "/organizations/org_1/delete/",
+        ] {
+            verify_action_token(&auth, "ses_123", &Method::POST, variant, &token)
+                .expect("same action");
+        }
+
+        // Another session, method, action, or resource is rejected.
+        assert!(verify_action_token(&auth, "ses_other", &Method::POST, path, &token).is_err());
+        assert!(verify_action_token(&auth, "ses_123", &Method::DELETE, path, &token).is_err());
+        assert!(verify_action_token(
+            &auth,
+            "ses_123",
+            &Method::POST,
+            "/settings/account/delete",
+            &token
+        )
+        .is_err());
+        assert!(verify_action_token(
+            &auth,
+            "ses_123",
+            &Method::POST,
+            "/organizations/org_2/delete",
+            &token
+        )
+        .is_err());
+
+        // Session-scoped CSRF tokens and action tokens never verify as each other.
+        let session_token = csrf_token(&auth, "ses_123");
+        assert!(
+            verify_action_token(&auth, "ses_123", &Method::POST, path, &session_token).is_err()
+        );
+        assert!(verify_csrf(&auth, "ses_123", &token).is_err());
+
+        // A key rotated into SLABS_PREVIOUS_SECRET_KEYS still verifies outstanding tokens.
+        let rotated = Auth::for_signing("rotated-csrf-secret-key", false)
+            .with_previous_secret_keys(vec!["test-csrf-secret-key".to_string()]);
+        verify_action_token(&rotated, "ses_123", &Method::POST, path, &token)
+            .expect("previous key verifies");
+
+        // Root path keeps its slash.
+        let root = action_token(&auth, "ses_123", &Method::POST, "/");
+        verify_action_token(&auth, "ses_123", &Method::POST, "/?q=1", &root).expect("root action");
     }
 
     #[test]
