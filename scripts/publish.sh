@@ -29,6 +29,43 @@ workspace_version() {
   }' Cargo.toml | head -n 1
 }
 
+# crates.io limits how fast existing crates can take new versions and answers HTTP 429 until the
+# limit resets, so a 16-crate release can hit it partway through.
+PUBLISH_MAX_ATTEMPTS="${PUBLISH_MAX_ATTEMPTS:-10}"
+PUBLISH_RETRY_DELAY_SECS="${PUBLISH_RETRY_DELAY_SECS:-60}"
+
+is_published() {
+  STATUS="$(curl -s -o /dev/null -w "%{http_code}" -A "slabs-release-script" "https://crates.io/api/v1/crates/$1/$2")"
+  [ "$STATUS" = "200" ]
+}
+
+publish_with_retry() {
+  pkg="$1"
+  version="$2"
+  attempt=1
+  while :; do
+    if OUTPUT="$(cargo publish -p "$pkg" 2>&1)"; then
+      printf '%s\n' "$OUTPUT"
+      return 0
+    fi
+    printf '%s\n' "$OUTPUT" >&2
+    if is_published "$pkg" "$version"; then
+      echo "==> ${pkg}@${version} is on crates.io despite the error above; continuing"
+      return 0
+    fi
+    if ! printf '%s' "$OUTPUT" | grep -q 'status 429'; then
+      return 1
+    fi
+    if [ "$attempt" -ge "$PUBLISH_MAX_ATTEMPTS" ]; then
+      echo "error: crates.io still rate limited ${pkg} after ${attempt} attempts" >&2
+      return 1
+    fi
+    echo "==> crates.io rate limited ${pkg}; retrying in ${PUBLISH_RETRY_DELAY_SECS}s (attempt ${attempt} of ${PUBLISH_MAX_ATTEMPTS})"
+    sleep "$PUBLISH_RETRY_DELAY_SECS"
+    attempt=$((attempt + 1))
+  done
+}
+
 run_checks() {
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
@@ -51,14 +88,13 @@ publish_idempotent() {
 
   echo "Publishing Slabs workspace crates v${VERSION} (skipping already-published versions)..."
   for pkg in $CRATES; do
-    STATUS="$(curl -s -o /dev/null -w "%{http_code}" -A "slabs-release-script" "https://crates.io/api/v1/crates/${pkg}/${VERSION}")"
-    if [ "$STATUS" = "200" ]; then
+    if is_published "$pkg" "$VERSION"; then
       echo "==> Skipping ${pkg}@${VERSION} (already published on crates.io)"
       continue
     fi
 
     echo "==> Publishing ${pkg}@${VERSION}..."
-    cargo publish -p "$pkg"
+    publish_with_retry "$pkg" "$VERSION"
     # Give crates.io sparse index a moment to settle before dependent crates verify.
     sleep 5
   done

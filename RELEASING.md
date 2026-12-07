@@ -28,7 +28,7 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
    git push origin main
    ```
 
-Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies formatting, Clippy, Rustdoc, doctests, and `cargo nextest`, then runs `cargo publish --workspace` in dependency order. Pushing `main` (and publishing the GitHub Release) triggers [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to deploy `site/` and versioned `docs/` to GitHub Pages.
+Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies formatting, Clippy, Rustdoc, doctests, and `cargo nextest`, then runs `scripts/publish.sh --publish-only`, which publishes each crate in dependency order and skips versions already on crates.io. When crates.io rate limits a crate with HTTP 429, the script retries it up to 10 times, 60 seconds apart (`PUBLISH_MAX_ATTEMPTS`, `PUBLISH_RETRY_DELAY_SECS`). If the job still fails, rerun it, and it picks up where it stopped. Pushing `main` (and publishing the GitHub Release) triggers [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to deploy `site/` and versioned `docs/` to GitHub Pages.
 
 ## Post-release companion updates
 
