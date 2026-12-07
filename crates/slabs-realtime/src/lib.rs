@@ -53,6 +53,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt as _, Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use slabs_core::{SlabError, SlabResult};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
@@ -60,9 +61,9 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::BroadcastStream;
 
@@ -80,6 +81,74 @@ pub const MAX_WS_FRAME_BYTES: usize = 16 * 1024;
 
 type TopicMap = Arc<RwLock<HashMap<String, broadcast::Sender<RealtimeMessage>>>>;
 type PresenceMap = Arc<RwLock<HashMap<String, HashMap<u64, PresenceEntry>>>>;
+
+#[derive(Debug, Default)]
+struct ConnectionSlots {
+    total: usize,
+    per_key: HashMap<String, usize>,
+}
+
+/// RAII guard for a bounded SSE or `WebSocket` connection slot acquired via
+/// [`Realtime::acquire_sse_slot`] or [`Realtime::acquire_ws_slot`].
+///
+/// Dropping the guard decrements both the per-key and global active connection counters.
+/// Pass it to [`Realtime::sse_stream_guarded`] or [`WsStream::with_guard`] so the slot is
+/// released automatically when the client disconnects.
+#[derive(Debug)]
+pub struct ConnectionGuard {
+    slots: Arc<Mutex<ConnectionSlots>>,
+    key: String,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.total = guard.total.saturating_sub(1);
+        if let Some(count) = guard.per_key.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.per_key.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+fn acquire_connection_slot(
+    slots: &Arc<Mutex<ConnectionSlots>>,
+    key: &str,
+    max_per_key: usize,
+    max_global: usize,
+    retry_after_secs: u64,
+    message: &str,
+) -> SlabResult<ConnectionGuard> {
+    let mut guard = slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if max_global == 0 || max_per_key == 0 {
+        return Err(SlabError::too_many_requests(
+            retry_after_secs.max(1),
+            message,
+        ));
+    }
+    let current_key = guard.per_key.get(key).copied().unwrap_or(0);
+    if guard.total >= max_global || current_key >= max_per_key {
+        return Err(SlabError::too_many_requests(
+            retry_after_secs.max(1),
+            message,
+        ));
+    }
+    guard.total += 1;
+    *guard.per_key.entry(key.to_owned()).or_insert(0) += 1;
+    drop(guard);
+    Ok(ConnectionGuard {
+        slots: Arc::clone(slots),
+        key: key.to_owned(),
+    })
+}
 
 /// Message delivered over a realtime topic to SSE and `WebSocket` subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +296,7 @@ struct SseTopicStream {
     inner: BroadcastStream<RealtimeMessage>,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
     _guard: TopicGuard,
+    _conn_guard: Option<ConnectionGuard>,
 }
 
 impl Stream for SseTopicStream {
@@ -264,6 +334,8 @@ pub struct Realtime {
     presence: PresenceMap,
     next_presence_id: Arc<AtomicU64>,
     shutdown_tx: Arc<watch::Sender<bool>>,
+    sse_slots: Arc<Mutex<ConnectionSlots>>,
+    ws_slots: Arc<Mutex<ConnectionSlots>>,
 }
 
 impl Default for Realtime {
@@ -274,6 +346,8 @@ impl Default for Realtime {
             presence: Arc::new(RwLock::new(HashMap::new())),
             next_presence_id: Arc::new(AtomicU64::new(1)),
             shutdown_tx: Arc::new(shutdown_tx),
+            sse_slots: Arc::new(Mutex::new(ConnectionSlots::default())),
+            ws_slots: Arc::new(Mutex::new(ConnectionSlots::default())),
         }
     }
 }
@@ -307,6 +381,68 @@ impl Realtime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// Return the current number of active guarded SSE connections.
+    #[must_use]
+    pub fn active_sse_connections(&self) -> usize {
+        self.sse_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total
+    }
+
+    /// Return the current number of active guarded `WebSocket` connections.
+    #[must_use]
+    pub fn active_ws_connections(&self) -> usize {
+        self.ws_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total
+    }
+
+    /// Acquire a bounded SSE connection slot for `key` (typically a client IP or user ID).
+    ///
+    /// Returns HTTP 429 (`SlabError::TooManyRequests`) when either `key` already holds
+    /// `max_per_key` active SSE streams or the server already holds `max_global` active SSE
+    /// streams. Pass the returned [`ConnectionGuard`] to [`Realtime::sse_stream_guarded`] so
+    /// the slot is released automatically when the stream closes.
+    pub fn acquire_sse_slot(
+        &self,
+        key: &str,
+        max_per_key: usize,
+        max_global: usize,
+    ) -> SlabResult<ConnectionGuard> {
+        acquire_connection_slot(
+            &self.sse_slots,
+            key,
+            max_per_key,
+            max_global,
+            10,
+            "too many open live stream connections",
+        )
+    }
+
+    /// Acquire a bounded `WebSocket` connection slot for `key` (typically a client IP or user ID).
+    ///
+    /// Returns HTTP 429 (`SlabError::TooManyRequests`) when either `key` already holds
+    /// `max_per_key` active `WebSocket` connections or the server already holds `max_global`
+    /// active `WebSocket` connections. Pass the returned [`ConnectionGuard`] to
+    /// [`WsStream::with_guard`] so the slot is released automatically when the socket closes.
+    pub fn acquire_ws_slot(
+        &self,
+        key: &str,
+        max_per_key: usize,
+        max_global: usize,
+    ) -> SlabResult<ConnectionGuard> {
+        acquire_connection_slot(
+            &self.ws_slots,
+            key,
+            max_per_key,
+            max_global,
+            10,
+            "too many open websocket connections",
+        )
     }
 
     fn subscribe_inner(&self, topic: &str) -> (broadcast::Receiver<RealtimeMessage>, TopicGuard) {
@@ -494,6 +630,24 @@ impl Realtime {
     /// Lagged broadcast errors are skipped so slow clients remain connected, and the topic is
     /// cleaned up automatically when the SSE stream closes.
     pub fn sse_stream(&self, topic: &str) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        self.build_sse_stream(topic, None)
+    }
+
+    /// Build an Axum SSE response subscribed to `topic` that holds `guard` until the stream
+    /// disconnects, releasing the connection slot automatically on drop.
+    pub fn sse_stream_guarded(
+        &self,
+        topic: &str,
+        guard: ConnectionGuard,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        self.build_sse_stream(topic, Some(guard))
+    }
+
+    fn build_sse_stream(
+        &self,
+        topic: &str,
+        conn_guard: Option<ConnectionGuard>,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
         let (rx, guard) = self.subscribe_inner(topic);
         let mut shutdown_rx = self.shutdown_receiver();
         let stream = SseTopicStream {
@@ -502,6 +656,7 @@ impl Realtime {
                 wait_true(&mut shutdown_rx).await;
             }),
             _guard: guard,
+            _conn_guard: conn_guard,
         };
         Sse::new(stream).keep_alive(
             KeepAlive::new()
@@ -541,6 +696,8 @@ impl Realtime {
             max_frame_size: MAX_WS_FRAME_BYTES,
             ping_interval: Duration::from_secs(25),
             presence: None,
+            conn_guard: None,
+            message_rate_limit: None,
         }
     }
 }
@@ -616,6 +773,17 @@ impl ScopedRealtime {
     pub fn sse_stream(&self, topic: &str) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
         let full = self.topic(topic);
         self.realtime.sse_stream(&full)
+    }
+
+    /// Create an SSE response stream subscribed to the scoped `topic` that holds `guard` until
+    /// disconnect.
+    pub fn sse_stream_guarded(
+        &self,
+        topic: &str,
+        guard: ConnectionGuard,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        let full = self.topic(topic);
+        self.realtime.sse_stream_guarded(&full, guard)
     }
 
     /// Build a managed `WebSocket` stream subscribed to the scoped `topic`.
@@ -708,6 +876,8 @@ pub struct WsStream {
     max_frame_size: usize,
     ping_interval: Duration,
     presence: Option<(String, Value)>,
+    conn_guard: Option<ConnectionGuard>,
+    message_rate_limit: Option<(u64, Duration)>,
 }
 
 impl fmt::Debug for WsStream {
@@ -718,6 +888,8 @@ impl fmt::Debug for WsStream {
             .field("max_frame_size", &self.max_frame_size)
             .field("ping_interval", &self.ping_interval)
             .field("has_presence", &self.presence.is_some())
+            .field("has_conn_guard", &self.conn_guard.is_some())
+            .field("message_rate_limit", &self.message_rate_limit)
             .finish_non_exhaustive()
     }
 }
@@ -754,6 +926,23 @@ impl WsStream {
         self
     }
 
+    /// Hold a [`ConnectionGuard`] acquired from [`Realtime::acquire_ws_slot`] for the lifetime
+    /// of the upgraded `WebSocket` connection, releasing the slot automatically on disconnect.
+    #[must_use]
+    pub fn with_guard(mut self, guard: ConnectionGuard) -> Self {
+        self.conn_guard = Some(guard);
+        self
+    }
+
+    /// Cap inbound client `WebSocket` messages to at most `max_messages` per `window_secs`
+    /// fixed window on this connection. Excess messages within the window are dropped without
+    /// disconnecting the client.
+    #[must_use]
+    pub fn max_messages_per_window(mut self, max_messages: u64, window_secs: u64) -> Self {
+        self.message_rate_limit = Some((max_messages, Duration::from_secs(window_secs.max(1))));
+        self
+    }
+
     /// Upgrade the connection and invoke `handler` for every incoming non-control `WebSocket`
     /// [`Message`] (`Text` or `Binary`).
     pub fn on_message<F, Fut>(self, handler: F) -> Response
@@ -769,12 +958,23 @@ impl WsStream {
             max_frame_size,
             ping_interval,
             presence,
+            conn_guard,
+            message_rate_limit,
         } = self;
 
         ws.max_message_size(max_message_size)
             .max_frame_size(max_frame_size)
             .on_upgrade(move |socket| {
-                run_ws_loop(socket, realtime, topic, ping_interval, presence, handler)
+                run_ws_loop(
+                    socket,
+                    realtime,
+                    topic,
+                    ping_interval,
+                    presence,
+                    conn_guard,
+                    message_rate_limit,
+                    handler,
+                )
             })
     }
 
@@ -817,12 +1017,18 @@ pub fn format_ws_envelope(msg: &RealtimeMessage) -> String {
     .to_string()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling WebSocket upgrade state"
+)]
 async fn run_ws_loop<F, Fut>(
     socket: WebSocket,
     realtime: Realtime,
     topic: String,
     ping_interval_dur: Duration,
     presence: Option<(String, Value)>,
+    _conn_guard: Option<ConnectionGuard>,
+    message_rate_limit: Option<(u64, Duration)>,
     mut on_message: F,
 ) where
     F: FnMut(WsPeer, Message) -> Fut + Send + 'static,
@@ -892,6 +1098,8 @@ async fn run_ws_loop<F, Fut>(
 
     let reader = async move {
         let peer = peer;
+        let mut msg_window_start = Instant::now();
+        let mut msg_window_count = 0u64;
         loop {
             tokio::select! {
                 biased;
@@ -901,6 +1109,17 @@ async fn run_ws_loop<F, Fut>(
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(msg)) => {
+                        if let Some((max_msgs, window)) = message_rate_limit {
+                            let now = Instant::now();
+                            if now.saturating_duration_since(msg_window_start) >= window {
+                                msg_window_start = now;
+                                msg_window_count = 0;
+                            }
+                            if msg_window_count >= max_msgs {
+                                continue;
+                            }
+                            msg_window_count += 1;
+                        }
                         on_message(peer.clone(), msg).await;
                     }
                 },
@@ -1362,5 +1581,63 @@ mod tests {
         assert_eq!(msg_a.event, "refresh");
         assert_eq!(msg_a.data, "only-a");
         assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_slots_enforce_per_key_and_global_caps_and_release_on_drop() {
+        let rt = Realtime::new();
+
+        let g1 = rt.acquire_sse_slot("1.1.1.1", 2, 3).unwrap();
+        let g2 = rt.acquire_sse_slot("1.1.1.1", 2, 3).unwrap();
+        assert_eq!(rt.active_sse_connections(), 2);
+
+        // Per-key limit reached for 1.1.1.1
+        assert_eq!(
+            rt.acquire_sse_slot("1.1.1.1", 2, 3)
+                .unwrap_err()
+                .status_code(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Another IP can still acquire up to global cap (3)
+        let g3 = rt.acquire_sse_slot("2.2.2.2", 2, 3).unwrap();
+        assert_eq!(rt.active_sse_connections(), 3);
+        assert_eq!(
+            rt.acquire_sse_slot("3.3.3.3", 2, 3)
+                .unwrap_err()
+                .status_code(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Dropping releases slots cleanly
+        drop(g1);
+        assert_eq!(rt.active_sse_connections(), 2);
+        let g4 = rt.acquire_sse_slot("1.1.1.1", 2, 3).unwrap();
+        assert_eq!(rt.active_sse_connections(), 3);
+        drop((g2, g3, g4));
+        assert_eq!(rt.active_sse_connections(), 0);
+
+        // WS slots are tracked independently from SSE slots
+        let w1 = rt.acquire_ws_slot("1.1.1.1", 1, 2).unwrap();
+        assert_eq!(rt.active_ws_connections(), 1);
+        assert_eq!(rt.active_sse_connections(), 0);
+        assert!(rt.acquire_ws_slot("1.1.1.1", 1, 2).is_err());
+        drop(w1);
+        assert_eq!(rt.active_ws_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_guarded_releases_slot_when_stream_closes() {
+        use axum::response::IntoResponse as _;
+
+        let rt = Realtime::new();
+        let guard = rt.acquire_sse_slot("10.0.0.1", 1, 4).unwrap();
+        assert_eq!(rt.active_sse_connections(), 1);
+
+        let resp = rt.sse_stream_guarded("alerts", guard).into_response();
+        assert_eq!(rt.active_sse_connections(), 1);
+        rt.shutdown();
+        let _ = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(rt.active_sse_connections(), 0);
     }
 }

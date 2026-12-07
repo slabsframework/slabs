@@ -44,11 +44,18 @@
 //! - `SLABS_JOB_POLL_MS`: background worker poll interval in milliseconds. Defaults to `500`.
 //! - `SLABS_JOB_CONCURRENCY`: maximum concurrent background jobs. Defaults to `4`.
 //! - `SLABS_JOB_RETENTION_DAYS`: number of days completed background jobs are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `7`.
+//! - `SLABS_AUDIT_RETENTION_DAYS`: number of days audit log rows are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `90`.
+//! - `SLABS_MAIL_OUTBOX_RETENTION_DAYS`: number of days `slabs_mail_outbox` rows are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `30`.
+//! - `SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS`: number of days `slabs_webhook_deliveries` rows are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `14`.
+//! - `SLABS_MAIL_MAX_PER_HOUR`: optional global hourly cap on outbound emails enforced by `Mailer`. Unset disables the cap.
+//! - `SLABS_MAIL_MAX_PER_DAY`: optional global daily (24h) cap on outbound emails enforced by `Mailer`. Unset disables the cap.
+//! - `SLABS_MAIL_MAX_PER_SCOPE_DAY`: optional per-scope daily (24h) cap on non-auth emails enforced by `Mailer::send_with_quota` and counted from `slabs_mail_outbox.scope`. Unset disables the cap.
 //! - `SLABS_COOKIE_SECURE`: enables the `Secure` cookie attribute when `"1"` or `"true"`. Defaults to `true` in staging/production and `false` in dev/test.
 //! - `SLABS_WEBHOOKS_LIVE`: enables live outbound webhook HTTP requests when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_WEBHOOKS_ALLOW_LOCAL`: permits webhooks to target loopback addresses when `"1"` or `"true"`. Defaults to `false`.
 //! - `SLABS_CORS_ORIGINS`: comma-separated list of allowed CORS origins. Defaults to empty.
 //! - `SLABS_TRUST_PROXY`: trusts reverse-proxy forwarding headers when `"1"` or `"true"`. Defaults to `false`.
+//! - `SLABS_TRUSTED_PROXY_HEADER`: optional single edge header name to trust for client IP extraction when `SLABS_TRUST_PROXY=true` (for example `"fly-client-ip"` or `"cf-connecting-ip"`). Defaults to `Fly-Client-IP` then rightmost valid `X-Forwarded-For` (`CF-Connecting-IP` is ignored unless configured here).
 //! - `SLABS_METRICS_TOKEN`: optional bearer token guarding `/_slabs/metrics` and `/_slabs/incidents*`.
 //! - `SLABS_MAX_BODY_BYTES`: maximum HTTP request body size in bytes. Defaults to `4 MiB`.
 //! - `SLABS_MAX_BLOB_BYTES`: maximum blob upload size in bytes. Defaults to `10 MiB`.
@@ -762,6 +769,18 @@ impl Theme {
     }
 }
 
+const fn default_audit_retention_days() -> u64 {
+    90
+}
+
+const fn default_mail_outbox_retention_days() -> u64 {
+    30
+}
+
+const fn default_webhook_delivery_retention_days() -> u64 {
+    14
+}
+
 /// Runtime configuration loaded from `SLABS_*` and `DATABASE_URL` environment variables.
 #[derive(Clone, Serialize, Deserialize)]
 #[allow(
@@ -801,6 +820,24 @@ pub struct AppConfig {
     pub job_concurrency: usize,
     /// Completed jobs older than this many days are purged by automatic housekeeping (`SLABS_JOB_RETENTION_DAYS`, default `7`; `0` disables pruning).
     pub job_retention_days: u64,
+    /// Audit log rows older than this many days are purged by automatic housekeeping (`SLABS_AUDIT_RETENTION_DAYS`, default `90`; `0` disables pruning).
+    #[serde(default = "default_audit_retention_days")]
+    pub audit_retention_days: u64,
+    /// Mail outbox rows older than this many days are purged by automatic housekeeping (`SLABS_MAIL_OUTBOX_RETENTION_DAYS`, default `30`; `0` disables pruning).
+    #[serde(default = "default_mail_outbox_retention_days")]
+    pub mail_outbox_retention_days: u64,
+    /// Webhook delivery rows older than this many days are purged by automatic housekeeping (`SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS`, default `14`; `0` disables pruning).
+    #[serde(default = "default_webhook_delivery_retention_days")]
+    pub webhook_delivery_retention_days: u64,
+    /// Optional global hourly cap on outbound emails (`SLABS_MAIL_MAX_PER_HOUR`, default `None`).
+    #[serde(default)]
+    pub mail_max_per_hour: Option<i64>,
+    /// Optional global daily (24-hour) cap on outbound emails (`SLABS_MAIL_MAX_PER_DAY`, default `None`).
+    #[serde(default)]
+    pub mail_max_per_day: Option<i64>,
+    /// Optional per-scope daily (24-hour) cap on non-auth outbound emails (`SLABS_MAIL_MAX_PER_SCOPE_DAY`, default `None`).
+    #[serde(default)]
+    pub mail_max_per_scope_day: Option<u64>,
     /// Sets the `Secure` attribute on session cookies when `true` (`SLABS_COOKIE_SECURE`, default `env.is_prod_like()`).
     pub cookie_secure: bool,
     /// Enables live HTTP delivery for outbound webhooks when `true` (`SLABS_WEBHOOKS_LIVE`, default `false`).
@@ -811,6 +848,9 @@ pub struct AppConfig {
     pub cors_origins: Vec<String>,
     /// Whether to trust reverse-proxy forwarding headers (`SLABS_TRUST_PROXY`, default `false`).
     pub trust_proxy: bool,
+    /// Optional single trusted edge IP header name honored when `trust_proxy` is `true` (`SLABS_TRUSTED_PROXY_HEADER`, e.g. `"fly-client-ip"` or `"cf-connecting-ip"`).
+    #[serde(default)]
+    pub trusted_proxy_header: Option<String>,
     /// Optional bearer token protecting the metrics endpoint (`SLABS_METRICS_TOKEN`).
     #[serde(default, skip_serializing)]
     pub metrics_token: Option<String>,
@@ -881,11 +921,24 @@ impl fmt::Debug for AppConfig {
             .field("job_poll_interval_ms", &self.job_poll_interval_ms)
             .field("job_concurrency", &self.job_concurrency)
             .field("job_retention_days", &self.job_retention_days)
+            .field("audit_retention_days", &self.audit_retention_days)
+            .field(
+                "mail_outbox_retention_days",
+                &self.mail_outbox_retention_days,
+            )
+            .field(
+                "webhook_delivery_retention_days",
+                &self.webhook_delivery_retention_days,
+            )
+            .field("mail_max_per_hour", &self.mail_max_per_hour)
+            .field("mail_max_per_day", &self.mail_max_per_day)
+            .field("mail_max_per_scope_day", &self.mail_max_per_scope_day)
             .field("cookie_secure", &self.cookie_secure)
             .field("webhooks_live", &self.webhooks_live)
             .field("webhooks_allow_local", &self.webhooks_allow_local)
             .field("cors_origins", &self.cors_origins)
             .field("trust_proxy", &self.trust_proxy)
+            .field("trusted_proxy_header", &self.trusted_proxy_header)
             .field("metrics_token", &redacted_metrics_token)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_blob_bytes", &self.max_blob_bytes)
@@ -913,6 +966,7 @@ impl AppConfig {
     /// Every recognized `SLABS_*` environment variable read across Slabs crates and CLI.
     pub const KNOWN_SLABS_ENV_VARS: &'static [&'static str] = &[
         "SLABS_ASSETS_DIR",
+        "SLABS_AUDIT_RETENTION_DAYS",
         "SLABS_BIND",
         "SLABS_COOKIE_SECURE",
         "SLABS_CORS_ORIGINS",
@@ -931,6 +985,10 @@ impl AppConfig {
         "SLABS_JOB_RETENTION_DAYS",
         "SLABS_LOG_FORMAT",
         "SLABS_MAIL_FROM",
+        "SLABS_MAIL_MAX_PER_DAY",
+        "SLABS_MAIL_MAX_PER_HOUR",
+        "SLABS_MAIL_MAX_PER_SCOPE_DAY",
+        "SLABS_MAIL_OUTBOX_RETENTION_DAYS",
         "SLABS_MAX_BLOB_BYTES",
         "SLABS_MAX_BODY_BYTES",
         "SLABS_METRICS_TOKEN",
@@ -953,10 +1011,12 @@ impl AppConfig {
         "SLABS_SMTP_URL",
         "SLABS_STORAGE_DIR",
         "SLABS_THEME",
+        "SLABS_TRUSTED_PROXY_HEADER",
         "SLABS_TRUST_PROXY",
         "SLABS_URL",
         "SLABS_WEBHOOKS_ALLOW_LOCAL",
         "SLABS_WEBHOOKS_LIVE",
+        "SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS",
     ];
 
     /// Return sorted unrecognized `SLABS_*` variable names from an arbitrary key iterator.
@@ -1127,12 +1187,40 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(7),
+            audit_retention_days: std::env::var("SLABS_AUDIT_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(default_audit_retention_days),
+            mail_outbox_retention_days: std::env::var("SLABS_MAIL_OUTBOX_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(default_mail_outbox_retention_days),
+            webhook_delivery_retention_days: std::env::var("SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(default_webhook_delivery_retention_days),
+            mail_max_per_hour: std::env::var("SLABS_MAIL_MAX_PER_HOUR")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0),
+            mail_max_per_day: std::env::var("SLABS_MAIL_MAX_PER_DAY")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0),
+            mail_max_per_scope_day: std::env::var("SLABS_MAIL_MAX_PER_SCOPE_DAY")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0),
             cookie_secure: parse_bool_env("SLABS_COOKIE_SECURE")
                 .unwrap_or_else(|| env.is_prod_like()),
             webhooks_live: parse_bool_env("SLABS_WEBHOOKS_LIVE").unwrap_or(false),
             webhooks_allow_local: parse_bool_env("SLABS_WEBHOOKS_ALLOW_LOCAL").unwrap_or(false),
             cors_origins,
             trust_proxy: parse_bool_env("SLABS_TRUST_PROXY").unwrap_or(false),
+            trusted_proxy_header: std::env::var("SLABS_TRUSTED_PROXY_HEADER")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
             metrics_token,
             max_body_bytes: std::env::var("SLABS_MAX_BODY_BYTES")
                 .ok()
@@ -1196,11 +1284,18 @@ impl AppConfig {
             job_poll_interval_ms: 50,
             job_concurrency: 2,
             job_retention_days: 7,
+            audit_retention_days: default_audit_retention_days(),
+            mail_outbox_retention_days: default_mail_outbox_retention_days(),
+            webhook_delivery_retention_days: default_webhook_delivery_retention_days(),
+            mail_max_per_hour: None,
+            mail_max_per_day: None,
+            mail_max_per_scope_day: None,
             cookie_secure: false,
             webhooks_live: false,
             webhooks_allow_local: false,
             cors_origins: Vec::new(),
             trust_proxy: false,
+            trusted_proxy_header: None,
             metrics_token: None,
             max_body_bytes: 4 * 1024 * 1024,
             max_blob_bytes: 10 * 1024 * 1024,
@@ -1261,6 +1356,42 @@ impl AppConfig {
         self
     }
 
+    /// Pin a single reverse-proxy header name (e.g. `"fly-client-ip"` or `"cf-connecting-ip"`)
+    /// used for client IP extraction when `trust_proxy` is enabled.
+    ///
+    /// Passing an empty or whitespace-only string clears the pinned header.
+    #[must_use]
+    pub fn with_trusted_proxy_header(mut self, header: impl Into<String>) -> Self {
+        let normalized = header.into().trim().to_ascii_lowercase();
+        self.trusted_proxy_header = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        self
+    }
+
+    /// Override the optional global hourly cap on outbound emails (`SLABS_MAIL_MAX_PER_HOUR`).
+    #[must_use]
+    pub fn with_mail_max_per_hour(mut self, limit: Option<i64>) -> Self {
+        self.mail_max_per_hour = limit.filter(|&v| v > 0);
+        self
+    }
+
+    /// Override the optional global daily (24-hour) cap on outbound emails (`SLABS_MAIL_MAX_PER_DAY`).
+    #[must_use]
+    pub fn with_mail_max_per_day(mut self, limit: Option<i64>) -> Self {
+        self.mail_max_per_day = limit.filter(|&v| v > 0);
+        self
+    }
+
+    /// Override the optional per-scope daily (24-hour) cap on non-auth emails (`SLABS_MAIL_MAX_PER_SCOPE_DAY`).
+    #[must_use]
+    pub fn with_mail_max_per_scope_day(mut self, limit: Option<u64>) -> Self {
+        self.mail_max_per_scope_day = limit.filter(|&v| v > 0);
+        self
+    }
+
     /// Set the explicit cross-origin CORS allowlist in typed Rust code.
     #[must_use]
     pub fn with_cors_origins(mut self, cors_origins: Vec<String>) -> Self {
@@ -1300,6 +1431,30 @@ impl AppConfig {
     #[must_use]
     pub fn with_job_retention_days(mut self, job_retention_days: u64) -> Self {
         self.job_retention_days = job_retention_days;
+        self
+    }
+
+    /// Override how many days audit log rows are retained before automatic housekeeping prunes them (`0` disables pruning).
+    #[must_use]
+    pub fn with_audit_retention_days(mut self, audit_retention_days: u64) -> Self {
+        self.audit_retention_days = audit_retention_days;
+        self
+    }
+
+    /// Override how many days `slabs_mail_outbox` rows are retained before automatic housekeeping prunes them (`0` disables pruning).
+    #[must_use]
+    pub fn with_mail_outbox_retention_days(mut self, mail_outbox_retention_days: u64) -> Self {
+        self.mail_outbox_retention_days = mail_outbox_retention_days;
+        self
+    }
+
+    /// Override how many days `slabs_webhook_deliveries` rows are retained before automatic housekeeping prunes them (`0` disables pruning).
+    #[must_use]
+    pub fn with_webhook_delivery_retention_days(
+        mut self,
+        webhook_delivery_retention_days: u64,
+    ) -> Self {
+        self.webhook_delivery_retention_days = webhook_delivery_retention_days;
         self
     }
 

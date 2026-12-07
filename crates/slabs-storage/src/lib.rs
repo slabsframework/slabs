@@ -1224,6 +1224,63 @@ impl Storage {
         Ok(true)
     }
 
+    /// Return the total stored size in bytes of all blobs tagged with `scope`.
+    ///
+    /// Backed by `idx_slabs_blobs_scope_created` so apps can enforce per-scope storage quotas
+    /// before accepting new uploads.
+    pub async fn scope_usage_bytes(&self, scope: &str) -> SlabResult<i64> {
+        let (total,): (i64,) =
+            sqlx::query_as("SELECT COALESCE(SUM(byte_size), 0) FROM slabs_blobs WHERE scope = ?")
+                .bind(scope)
+                .fetch_one(self.db.reader())
+                .await?;
+        Ok(total)
+    }
+
+    /// Delete up to `limit` (clamped to `1..=1000`) blobs in `scope` created more than
+    /// `retention_days` days ago, removing both metadata rows and underlying files/objects.
+    ///
+    /// Passing `retention_days == 0` disables pruning and returns `Ok(0)`.
+    pub async fn purge_scoped_older_than(
+        &self,
+        scope: &str,
+        retention_days: u64,
+        limit: i64,
+    ) -> SlabResult<u64> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let days = i64::try_from(retention_days)
+            .map_err(|_| SlabError::bad_request("storage retention_days overflow"))?;
+        let cutoff = self
+            .clock
+            .now()
+            .checked_sub_signed(chrono::Duration::days(days))
+            .ok_or_else(|| SlabError::bad_request("storage retention_days overflow"))?;
+        let cutoff_str = cutoff.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let limit = limit.clamp(1, 1000);
+
+        let ids: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM slabs_blobs
+             WHERE scope = ? AND created_at < ?
+             ORDER BY created_at ASC
+             LIMIT ?",
+        )
+        .bind(scope)
+        .bind(&cutoff_str)
+        .bind(limit)
+        .fetch_all(self.db.reader())
+        .await?;
+
+        let mut deleted = 0u64;
+        for (id,) in ids {
+            if self.delete_scoped(&id, Some(scope)).await? {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Sign and send a path-style AWS Signature Version 4 (`SigV4`) S3 request and validate a
     /// successful status code.
     async fn send_s3_request(
@@ -1438,6 +1495,18 @@ impl ScopedStorage {
     /// Delete `blob_id` only if it belongs to this handle's `scope`.
     pub async fn delete(&self, blob_id: &str) -> SlabResult<bool> {
         self.storage.delete_scoped(blob_id, Some(&self.scope)).await
+    }
+
+    /// Return the total stored size in bytes of all blobs in this handle's `scope`.
+    pub async fn usage_bytes(&self) -> SlabResult<i64> {
+        self.storage.scope_usage_bytes(&self.scope).await
+    }
+
+    /// Delete up to `limit` blobs in this handle's `scope` older than `retention_days` days.
+    pub async fn purge_older_than(&self, retention_days: u64, limit: i64) -> SlabResult<u64> {
+        self.storage
+            .purge_scoped_older_than(&self.scope, retention_days, limit)
+            .await
     }
 }
 
@@ -2244,6 +2313,49 @@ mod image_tests {
         // Same-scope delete removes the blob.
         assert!(org_a.delete(&meta_a.id).await.unwrap());
         assert!(org_a.get(&meta_a.id).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn scope_usage_bytes_and_purge_scoped_older_than_enforce_quotas_and_retention() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let clock = Clock::fixed(chrono::Utc::now());
+        let root_dir = std::env::temp_dir().join(format!("slabs_scope_quota_{}", id::new("t")));
+        let storage = Storage::new(db, root_dir.clone()).with_clock(clock.clone());
+
+        let reports = storage.scoped("bug_report");
+        let other = storage.scoped("avatars");
+
+        let b1 = reports
+            .put("a.txt", Some("text/plain"), Bytes::from_static(b"12345"))
+            .await
+            .unwrap();
+        let _b2 = other
+            .put(
+                "b.txt",
+                Some("text/plain"),
+                Bytes::from_static(b"1234567890"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reports.usage_bytes().await.unwrap(), 5);
+        assert_eq!(other.usage_bytes().await.unwrap(), 10);
+
+        clock.advance(std::time::Duration::from_secs(10 * 86_400));
+        let b3 = reports
+            .put("c.txt", Some("text/plain"), Bytes::from_static(b"123"))
+            .await
+            .unwrap();
+        assert_eq!(reports.usage_bytes().await.unwrap(), 8);
+
+        let purged = reports.purge_older_than(7, 100).await.unwrap();
+        assert_eq!(purged, 1);
+        assert!(reports.get(&b1.id).await.unwrap().is_none());
+        assert!(reports.get(&b3.id).await.unwrap().is_some());
+        assert_eq!(reports.usage_bytes().await.unwrap(), 3);
+        assert_eq!(other.usage_bytes().await.unwrap(), 10);
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }

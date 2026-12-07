@@ -58,7 +58,7 @@
 //! # }
 //! ```
 
-use chrono::SecondsFormat;
+use chrono::{Duration as ChronoDuration, SecondsFormat};
 use lettre::{
     message::{header::ContentType, MultiPart},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
@@ -191,6 +191,9 @@ pub struct Mailer {
     http: Arc<OnceLock<reqwest::Client>>,
     smtp_pool: Arc<Mutex<Option<AsyncSmtpTransport<Tokio1Executor>>>>,
     allow_insecure_transport: bool,
+    max_per_hour: Option<i64>,
+    max_per_day: Option<i64>,
+    max_per_scope_day: Option<u64>,
 }
 
 impl Mailer {
@@ -216,6 +219,9 @@ impl Mailer {
             http: Arc::new(OnceLock::new()),
             smtp_pool: Arc::new(Mutex::new(None)),
             allow_insecure_transport: false,
+            max_per_hour: None,
+            max_per_day: None,
+            max_per_scope_day: None,
         }
     }
 
@@ -223,6 +229,26 @@ impl Mailer {
     #[must_use]
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Configure optional outbound email spend caps enforced across [`Mailer::send`],
+    /// [`Mailer::send_with_quota`], and [`Mailer::check_quota`].
+    ///
+    /// - `max_per_hour`: global rolling 1-hour cap backed by `slabs_mail_outbox`.
+    /// - `max_per_day`: global rolling 24-hour cap backed by `slabs_mail_outbox`.
+    /// - `max_per_scope_day`: per-scope 24-hour cap applied to non-auth emails in
+    ///   [`Mailer::send_with_quota`].
+    #[must_use]
+    pub fn with_quotas(
+        mut self,
+        max_per_hour: Option<i64>,
+        max_per_day: Option<i64>,
+        max_per_scope_day: Option<u64>,
+    ) -> Self {
+        self.max_per_hour = max_per_hour.filter(|&v| v > 0);
+        self.max_per_day = max_per_day.filter(|&v| v > 0);
+        self.max_per_scope_day = max_per_scope_day.filter(|&v| v > 0);
         self
     }
 
@@ -277,13 +303,121 @@ impl Mailer {
         &self.transport
     }
 
+    async fn check_global_quota(&self) -> SlabResult<bool> {
+        let now = self.clock.now();
+        if let Some(max_hr) = self.max_per_hour {
+            let hour_cutoff =
+                (now - ChronoDuration::hours(1)).to_rfc3339_opts(SecondsFormat::Micros, true);
+            let (count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM slabs_mail_outbox WHERE sent_at >= ?")
+                    .bind(&hour_cutoff)
+                    .fetch_one(self.db.reader())
+                    .await?;
+            if count >= max_hr {
+                return Ok(false);
+            }
+        }
+        if let Some(max_day) = self.max_per_day {
+            let day_cutoff =
+                (now - ChronoDuration::hours(24)).to_rfc3339_opts(SecondsFormat::Micros, true);
+            let (count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM slabs_mail_outbox WHERE sent_at >= ?")
+                    .bind(&day_cutoff)
+                    .fetch_one(self.db.reader())
+                    .await?;
+            if count >= max_day {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Count the emails recorded for `scope` in `slabs_mail_outbox` over the last 24 hours and
+    /// compare them against `max_per_scope_day`.
+    async fn scope_quota_available(&self, scope: &str) -> SlabResult<bool> {
+        let Some(limit) = self.max_per_scope_day else {
+            return Ok(true);
+        };
+        let day_cutoff = (self.clock.now() - ChronoDuration::hours(24))
+            .to_rfc3339_opts(SecondsFormat::Micros, true);
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM slabs_mail_outbox WHERE scope = ? AND sent_at >= ?",
+        )
+        .bind(scope)
+        .bind(&day_cutoff)
+        .fetch_one(self.db.reader())
+        .await?;
+        Ok(u64::try_from(count).unwrap_or(0) < limit)
+    }
+
+    /// Check whether an outbound email is within configured global hourly/daily caps and (when
+    /// `!is_auth_email` and `scope` is `Some`) the per-scope daily cap without consuming quota.
+    pub async fn check_quota(&self, scope: Option<&str>, is_auth_email: bool) -> SlabResult<bool> {
+        if !self.check_global_quota().await? {
+            return Ok(false);
+        }
+        match scope {
+            Some(scope_key) if !is_auth_email => self.scope_quota_available(scope_key).await,
+            _ => Ok(true),
+        }
+    }
+
+    /// Deliver `email` if configured spend caps permit it, returning `Ok(None)` when a quota
+    /// cap suppresses delivery instead of failing the caller.
+    ///
+    /// Pass `is_auth_email = true` for login/magic-link/password-reset emails so they bypass
+    /// per-scope notification caps while still respecting global hourly/daily spend ceilings.
+    /// Non-auth emails sent with a `scope` are recorded under that scope in `slabs_mail_outbox`,
+    /// so the per-scope count survives restarts. Caps are checked before delivery, so concurrent
+    /// sends can overshoot a cap by the number of sends in flight.
+    pub async fn send_with_quota(
+        &self,
+        email: Email,
+        scope: Option<&str>,
+        is_auth_email: bool,
+    ) -> SlabResult<Option<SentEmail>> {
+        if !self.check_global_quota().await? {
+            tracing::warn!(
+                scope = scope.unwrap_or("global"),
+                is_auth_email,
+                "outbound email suppressed by global hourly/daily mail quota"
+            );
+            return Ok(None);
+        }
+
+        let quota_scope = if is_auth_email { None } else { scope };
+        if let Some(scope_key) = quota_scope {
+            if !self.scope_quota_available(scope_key).await? {
+                tracing::warn!(
+                    scope = scope_key,
+                    "outbound email suppressed by per-scope daily mail quota"
+                );
+                return Ok(None);
+            }
+        }
+
+        self.send_unchecked(email, quota_scope).await.map(Some)
+    }
+
     /// Deliver `email` via the active transport and insert a row into `slabs_mail_outbox`.
     ///
+    /// Enforces configured global hourly/daily quotas (`SLABS_MAIL_MAX_PER_HOUR`,
+    /// `SLABS_MAIL_MAX_PER_DAY`) with HTTP 429 (`SlabError::TooManyRequests`) when exceeded.
     /// Rejects `\r`, `\n`, and `\0` in `from`, `to`, and `subject` with HTTP 400.
     /// Returns an error without inserting into `slabs_mail_outbox` if Resend or SMTP delivery fails.
     /// For live transports (`Resend` and `Smtp`), stores `"[redacted]"` for `text_body` and `None`
     /// for `html_body` in `slabs_mail_outbox`.
     pub async fn send(&self, email: Email) -> SlabResult<SentEmail> {
+        if !self.check_global_quota().await? {
+            return Err(SlabError::too_many_requests(
+                300,
+                "outbound email quota exceeded",
+            ));
+        }
+        self.send_unchecked(email, None).await
+    }
+
+    async fn send_unchecked(&self, email: Email, scope: Option<&str>) -> SlabResult<SentEmail> {
         let from_addr = if email.from.is_empty() {
             self.default_from.clone()
         } else {
@@ -386,8 +520,8 @@ impl Mailer {
         };
 
         sqlx::query(
-            "INSERT INTO slabs_mail_outbox (id, from_addr, to_addr, subject, text_body, html_body, sent_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO slabs_mail_outbox (id, from_addr, to_addr, subject, text_body, html_body, sent_at, scope)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.from_addr)
@@ -396,6 +530,7 @@ impl Mailer {
         .bind(&record.text_body)
         .bind(&record.html_body)
         .bind(&record.sent_at)
+        .bind(scope)
         .execute(self.db.pool())
         .await?;
 
@@ -423,6 +558,28 @@ impl Mailer {
         .fetch_all(self.db.reader())
         .await?;
         Ok(rows)
+    }
+
+    /// Delete `slabs_mail_outbox` rows older than `retention_days` days using `self.clock`.
+    ///
+    /// Passing `0` disables pruning and returns `Ok(0)`.
+    pub async fn purge_older_than(&self, retention_days: u64) -> SlabResult<u64> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let days = i64::try_from(retention_days)
+            .map_err(|_| SlabError::bad_request("mail retention_days overflow"))?;
+        let cutoff = self
+            .clock
+            .now()
+            .checked_sub_signed(ChronoDuration::days(days))
+            .ok_or_else(|| SlabError::bad_request("mail retention_days overflow"))?;
+        let cutoff_str = cutoff.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let res = sqlx::query("DELETE FROM slabs_mail_outbox WHERE sent_at < ?")
+            .bind(&cutoff_str)
+            .execute(self.db.pool())
+            .await?;
+        Ok(res.rows_affected())
     }
 }
 
@@ -688,5 +845,73 @@ mod tests {
         let smtp_dbg = format!("{smtp:?}");
         assert!(!smtp_dbg.contains("hunter2"));
         assert!(smtp_dbg.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn mailer_quotas_and_purge_enforce_spend_caps_and_retention() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let clock = Clock::fixed(chrono::Utc::now());
+        let mailer = Mailer::new(db.clone(), "noreply@example.com")
+            .with_clock(clock.clone())
+            .with_quotas(Some(3), Some(5), Some(1));
+
+        let make_email = |to: &str| Email {
+            from: String::new(),
+            to: to.into(),
+            subject: "Alert".into(),
+            text_body: "body".into(),
+            html_body: None,
+        };
+
+        // Non-auth email in scope_a succeeds once, second is suppressed by per-scope daily cap.
+        assert!(mailer
+            .send_with_quota(make_email("a@example.com"), Some("scope_a"), false)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!mailer.check_quota(Some("scope_a"), false).await.unwrap());
+        assert!(mailer
+            .send_with_quota(make_email("a@example.com"), Some("scope_a"), false)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Auth email in scope_a bypasses per-scope cap and succeeds.
+        assert!(mailer.check_quota(Some("scope_a"), true).await.unwrap());
+        assert!(mailer
+            .send_with_quota(make_email("a@example.com"), Some("scope_a"), true)
+            .await
+            .unwrap()
+            .is_some());
+
+        // The per-scope count lives in `slabs_mail_outbox`, so a restarted Mailer still enforces it.
+        let restarted = Mailer::new(db.clone(), "noreply@example.com")
+            .with_clock(clock.clone())
+            .with_quotas(None, None, Some(1));
+        assert!(!restarted.check_quota(Some("scope_a"), false).await.unwrap());
+
+        // Another scope consumes the 3rd hourly slot.
+        assert!(mailer
+            .send_with_quota(make_email("b@example.com"), Some("scope_b"), false)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Global hourly cap (3) now suppresses send_with_quota and returns 429 on send().
+        assert!(mailer
+            .send_with_quota(make_email("c@example.com"), Some("scope_c"), true)
+            .await
+            .unwrap()
+            .is_none());
+        let err = mailer.send(make_email("c@example.com")).await.unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+        // Advancing 31 days resets quotas and allows purge_older_than(30) to remove all 3 old rows.
+        clock.advance(Duration::from_secs(31 * 86_400));
+        assert!(mailer.check_quota(Some("scope_a"), false).await.unwrap());
+        let purged = mailer.purge_older_than(30).await.unwrap();
+        assert_eq!(purged, 3);
+        assert!(mailer.list_sent(10).await.unwrap().is_empty());
     }
 }

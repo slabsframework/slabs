@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.15.6`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.16.0`.
 
 ## CLI global options
 
@@ -78,7 +78,7 @@ let config = slabs::AppConfig::from_env("campfire")
     .with_trust_proxy(true);
 ```
 
-Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_notify_email`, `with_incident_notify_emails`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_trusted_proxy_header`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_audit_retention_days`, `with_mail_outbox_retention_days`, `with_webhook_delivery_retention_days`, `with_mail_max_per_hour`, `with_mail_max_per_day`, `with_mail_max_per_scope_day`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_notify_email`, `with_incident_notify_emails`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
 
 ### Unknown `SLABS_*` environment variable detection
 
@@ -108,10 +108,14 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_JOB_POLL_MS` | `500` | Background job worker poll interval in milliseconds (minimum `50`). |
 | `SLABS_JOB_CONCURRENCY` | `4` | Maximum concurrent background job worker tasks (minimum `1`). |
 | `SLABS_JOB_RETENTION_DAYS` | `7` | Days completed (`status = 'done'`) rows in `slabs_jobs` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. Pending, running, and dead-letter jobs are never purged. |
+| `SLABS_AUDIT_RETENTION_DAYS` | `90` | Days rows in `slabs_audit_log` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
+| `SLABS_MAIL_OUTBOX_RETENTION_DAYS` | `30` | Days rows in `slabs_mail_outbox` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
+| `SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS` | `14` | Days rows in `slabs_webhook_deliveries` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
 | `SLABS_COOKIE_SECURE` | `true` in `staging`/`production`, `false` in `development`/`test` | Sets `Secure` on cookies, names the session cookie `__Host-slabs_session`, and enables the `Strict-Transport-Security` header. |
 | `SLABS_CSRF_ENFORCE` | `true` | Enables Fetch Metadata (`Sec-Fetch-Site`) and `Origin` CSRF checks on cookie-authenticated mutations. |
 | `SLABS_CORS_ORIGINS` | Unset (no CORS headers) | Comma-separated allowlist of browser origins permitted for cross-origin requests and WebSockets. |
-| `SLABS_TRUST_PROXY` | `false` | Allows `client_ip` to read `CF-Connecting-IP`, `Fly-Client-IP`, and the rightmost valid IP in `X-Forwarded-For`. Enable only behind a trusted reverse proxy. |
+| `SLABS_TRUST_PROXY` | `false` | Allows `client_ip` and `ClientIp` to read reverse-proxy IP headers. Enable only behind a trusted reverse proxy. |
+| `SLABS_TRUSTED_PROXY_HEADER` | Unset | Pins the single edge header name trusted when `SLABS_TRUST_PROXY=true` (such as `fly-client-ip` or `cf-connecting-ip`). When unset, `client_ip` checks `Fly-Client-IP` then rightmost valid `X-Forwarded-For` and ignores `CF-Connecting-IP`. |
 | `SLABS_METRICS_TOKEN` | Unset | Bearer token protecting `GET /_slabs/metrics` and the four `/_slabs/incidents*` endpoints, and read by `slabs incidents`. In `staging` and `production`, these endpoints return `404` when unset. |
 | `SLABS_MAX_BODY_BYTES` | `4194304` (4 MiB) | Default maximum HTTP request body size enforced per route via `DefaultBodyLimit` and `RequestBodyLimitLayer`. Override per slab with `SlabDef::max_body_bytes(limit)`. |
 | `SLABS_MAX_BLOB_BYTES` | `10485760` (10 MiB) | Maximum blob upload size enforced by `slabs-storage` (`put`, `put_scoped`, `put_stream`, and `put_scoped_stream`, aborting streams immediately on overflow). |
@@ -143,6 +147,9 @@ Selection priority order is `SLABS_RESEND_API_KEY`, then `SLABS_SMTP_URL`, then 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SLABS_MAIL_FROM` | `noreply@{app_name}.local` | Default sender address used by `ctx.mail.default_from()` when `Email::from` is empty. Set to a verified domain address when using Resend or SMTP in production. |
+| `SLABS_MAIL_MAX_PER_HOUR` | Unset | Optional global rolling 1-hour cap on outbound emails enforced by `Mailer::send` (returns HTTP 429) and `Mailer::send_with_quota` (returns `Ok(None)`). |
+| `SLABS_MAIL_MAX_PER_DAY` | Unset | Optional global rolling 24-hour cap on outbound emails enforced by `Mailer::send` and `Mailer::send_with_quota`. |
+| `SLABS_MAIL_MAX_PER_SCOPE_DAY` | Unset | Optional per-scope 24-hour cap applied to non-auth emails in `Mailer::send_with_quota` (`is_auth_email = false`). Counts come from the `scope` column of `slabs_mail_outbox`, so they survive restarts. |
 | `SLABS_RESEND_API_KEY` | Unset | Enables Resend HTTP API delivery (`MailTransport::Resend`). |
 | `SLABS_RESEND_URL` | `https://api.resend.com/emails` | Overrides the Resend API endpoint URL. |
 | `SLABS_SMTP_URL` | Unset | Enables SMTP delivery via `lettre` (such as `smtps://user:pass@smtp.host`). |

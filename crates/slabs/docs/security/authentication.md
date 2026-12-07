@@ -326,9 +326,9 @@ async fn handle(
 
 ## Enforce rate limits with proxy-aware client IPs
 
-Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler, or call `ctx.rate_limit.check_pair(ip_key, ip_limit, account_key, account_limit, window_secs)?` to enforce both per-IP and per-account budgets in one step. When a key exceeds its limit within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
+Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler, or use `check_in(namespace, key, max_requests, window_secs)?` and `check_cost_in(namespace, key, cost, max_requests, window_secs)?` to isolate namespaces and charge weighted costs per operation. Call `ctx.rate_limit.check_pair(ip_key, ip_limit, account_key, account_limit, window_secs)?` to enforce both per-IP and per-account budgets in one step. When a key exceeds its limit within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
 
-For unauthenticated endpoints such as login or password reset, extract the caller IP with the `ClientIp` extractor (which delegates to `client_ip(&headers, peer, ctx.config.trust_proxy)`):
+For unauthenticated endpoints such as login or password reset, extract the caller IP with the `ClientIp` extractor (which delegates to `client_ip_with_header(&headers, peer, ctx.config.trust_proxy, ctx.config.trusted_proxy_header.as_deref())`):
 
 ```rust
 async fn handle(
@@ -349,6 +349,6 @@ async fn handle(
 }
 ```
 
-When `SLABS_TRUST_PROXY=false` (the default), `client_ip` ignores forwarding headers and uses the socket peer address so callers cannot spoof `X-Forwarded-For`. When `SLABS_TRUST_PROXY=true` behind a trusted reverse proxy (such as `kamal-proxy`, Fly Proxy, or Caddy), `client_ip` reads `CF-Connecting-IP`, `Fly-Client-IP`, or the rightmost valid IP in `X-Forwarded-For`.
+When `SLABS_TRUST_PROXY=false` (the default), `client_ip` ignores forwarding headers and uses the socket peer address so callers cannot spoof `X-Forwarded-For`. When `SLABS_TRUST_PROXY=true`, set `SLABS_TRUSTED_PROXY_HEADER` to pin the single edge header your reverse proxy overwrites (such as `fly-client-ip` on Fly.io or `cf-connecting-ip` behind Cloudflare). When `SLABS_TRUSTED_PROXY_HEADER` is unset, `client_ip` checks `Fly-Client-IP` and the rightmost valid IP in `X-Forwarded-For` while ignoring `CF-Connecting-IP`.
 
-`RateLimiter` stores fixed-window counters in process memory (capped at 50,000 entries) and prunes expired keys every 5 seconds.
+`RateLimiter` stores fixed-window counters in isolated namespaces (up to 64 namespaces with 16,384 keys each) and shares `ctx.clock` for deterministic time travel in tests. When a namespace is full, it drops expired entries first, then evicts keys that are still under their limit, starting with the ones that have used the smallest share of it and, among equals, the newest. Keys that have reached their limit are never evicted, and an older key always outlasts newer keys with the same usage, so an attacker cannot reset a throttle by flooding the namespace with new IPs or emails. If every key in a full namespace is at its limit, new keys in that namespace get HTTP 429 until a window expires; other namespaces keep working. Windows longer than 31 days are clamped to 31 days.

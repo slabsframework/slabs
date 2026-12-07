@@ -6,8 +6,8 @@ Extend your Slabs app so changes made in one browser tab appear immediately in e
 
 `AppCtx.realtime` is an in-process broadcast hub backed by `tokio::sync::broadcast`. Each named topic (such as `"board:brd_123"` or `"room:rm_456"`) holds a 256-message ring buffer.
 
-- `ctx.realtime.sse_stream(topic)` returns an Axum `Sse` response with a 15-second `"ping"` keep-alive comment. Slow receivers skip lagged events instead of disconnecting.
-- `ctx.realtime.ws_stream(ws, topic)` drives a managed bidirectional `WebSocket` in one structured async loop with automatic size limits (`MAX_WS_MESSAGE_BYTES` / `MAX_WS_FRAME_BYTES`), 25-second ping keep-alives, optional presence tracking, and zero manual `tokio::spawn` tasks.
+- `ctx.realtime.sse_stream(topic)` returns an Axum `Sse` response with a 15-second `"ping"` keep-alive comment. Slow receivers skip lagged events instead of disconnecting. Pair `ctx.realtime.acquire_sse_slot(&ip, max_per_ip, max_global)?` with `ctx.realtime.sse_stream_guarded(topic, guard)` on public streams to cap concurrent open connections.
+- `ctx.realtime.ws_stream(ws, topic)` drives a managed bidirectional `WebSocket` in one structured async loop with automatic size limits (`MAX_WS_MESSAGE_BYTES` / `MAX_WS_FRAME_BYTES`), 25-second ping keep-alives, optional presence tracking, optional connection slot guards (`.with_guard(ctx.realtime.acquire_ws_slot(...)?)`), optional inbound message throttling (`.max_messages_per_window(10, 10)`), and zero manual `tokio::spawn` tasks.
 - `ctx.realtime.publish_html(topic, event, html)` pushes an HTML fragment to every subscriber on `topic`.
 - `ctx.realtime.track_presence(topic, user_id, meta)` registers an online participant and returns a `PresenceGuard` that removes the entry automatically when the connection drops.
 - `html::document(...)` loads `/_slabs/vendor/htmx.min.js`, `/_slabs/vendor/htmx-ext-sse.js`, and `/_slabs/vendor/idiomorph-ext.min.js`, and attaches `hx-ext="morph"` on `<body>`.
@@ -193,11 +193,14 @@ async fn handle(
     }
 
     let session = ctx.auth.require_session(&jar).await?;
+    let guard = ctx.realtime.acquire_ws_slot(&session.user_id, 4, 256)?;
     let topic = format!("room:{room_id}");
 
     Ok(ctx
         .realtime
         .ws_stream(ws, &topic)
+        .with_guard(guard)
+        .max_messages_per_window(10, 10)
         .presence(&session.user_id, json!({ "user_id": session.user_id }))
         .on_text(move |peer, text| async move {
             if text.trim() == "typing" {

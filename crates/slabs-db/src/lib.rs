@@ -176,9 +176,11 @@ CREATE TABLE IF NOT EXISTS slabs_mail_outbox (
     subject TEXT NOT NULL,
     text_body TEXT NOT NULL,
     html_body TEXT,
-    sent_at TEXT NOT NULL
+    sent_at TEXT NOT NULL,
+    scope TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_mail_outbox_sent_at ON slabs_mail_outbox(sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_slabs_mail_outbox_scope_sent ON slabs_mail_outbox(scope, sent_at) WHERE scope IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS slabs_blobs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -217,6 +219,7 @@ CREATE TABLE IF NOT EXISTS slabs_webhook_deliveries (
     delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_webhook_deliveries_webhook ON slabs_webhook_deliveries(webhook_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_slabs_webhook_deliveries_created_at ON slabs_webhook_deliveries(created_at);
 
 CREATE TABLE IF NOT EXISTS slabs_idempotency_keys (
     scope TEXT NOT NULL,
@@ -468,6 +471,28 @@ impl AuditLog {
         .fetch_all(self.db.reader())
         .await?;
         Ok(rows)
+    }
+
+    /// Delete `slabs_audit_log` rows older than `retention_days` days using `self.clock`.
+    ///
+    /// Passing `0` disables pruning and returns `Ok(0)`.
+    pub async fn purge_older_than(&self, retention_days: u64) -> SlabResult<u64> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let days = i64::try_from(retention_days)
+            .map_err(|_| SlabError::bad_request("audit retention_days overflow"))?;
+        let cutoff = self
+            .clock
+            .now()
+            .checked_sub_signed(chrono::Duration::days(days))
+            .ok_or_else(|| SlabError::bad_request("audit retention_days overflow"))?;
+        let cutoff_str = format_utc_micros(cutoff);
+        let res = sqlx::query("DELETE FROM slabs_audit_log WHERE created_at < ?")
+            .bind(&cutoff_str)
+            .execute(self.db.pool())
+            .await?;
+        Ok(res.rows_affected())
     }
 }
 
@@ -1225,14 +1250,16 @@ impl SqliteAdapter {
     }
 
     /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 12 system tables idempotently,
-    /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, and `slabs_incidents`
-    /// tables in place when needed.
+    /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, `slabs_mail_outbox`,
+    /// and `slabs_incidents` tables in place when needed.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
         self.ensure_sqlite_column("slabs_jobs", "locked_until", "TEXT")
             .await?;
         self.ensure_sqlite_column("slabs_idempotency_keys", "expires_at", "TEXT")
             .await?;
         self.ensure_sqlite_column("slabs_blobs", "scope", "TEXT")
+            .await?;
+        self.ensure_sqlite_column("slabs_mail_outbox", "scope", "TEXT")
             .await?;
         self.ensure_sqlite_column(
             "slabs_incidents",

@@ -4,6 +4,24 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-07
+
+### Added
+
+- **Pinned proxy IP header configuration (`slabs-core`, `slabs-http`, `slabs-framework`):** Added `AppConfig::trusted_proxy_header` (`SLABS_TRUSTED_PROXY_HEADER`, `AppConfig::with_trusted_proxy_header`) and `client_ip_with_header`. `ClientIp` now honors only the pinned edge header when configured. When no header is pinned and `SLABS_TRUST_PROXY=true`, `client_ip` checks `Fly-Client-IP` and the rightmost valid `X-Forwarded-For` entry while ignoring `CF-Connecting-IP` unless explicitly configured.
+- **Namespaced, weighted, clock-aware rate limiting (`slabs-http`):** Upgraded `RateLimiter` with `RateLimiter::with_clock` (wired to `AppCtx.clock`), `check_in`, `check_cost`, and `check_cost_in`. Each namespace keeps its own map of up to 16,384 keys (up to 64 namespaces). A full namespace drops expired keys, then evicts keys still under their limit, starting with the smallest share used and, among equals, the newest. Throttled keys are never evicted and older keys outlast newer ones with the same usage, so flooding fresh IPs or emails cannot reset a throttle. When every key in a full namespace is throttled, only new keys in that namespace get HTTP 429. Windows are clamped to 31 days.
+- **Bounded SSE and WebSocket connection slots and inbound WS throttling (`slabs-realtime`, `slabs-framework`):** Added `ConnectionGuard` (re-exported in `slabs::prelude::*`), `Realtime::acquire_sse_slot`, `Realtime::acquire_ws_slot`, `Realtime::active_sse_connections`, `Realtime::active_ws_connections`, `Realtime::sse_stream_guarded`, `ScopedRealtime::sse_stream_guarded`, `WsStream::with_guard`, and `WsStream::max_messages_per_window`. Guards release per-key and global slots automatically on disconnect.
+- **Outbound email spend caps and retention (`slabs-core`, `slabs-mail`, `slabs-http`):** Added `SLABS_MAIL_MAX_PER_HOUR`, `SLABS_MAIL_MAX_PER_DAY`, and `SLABS_MAIL_MAX_PER_SCOPE_DAY` (`AppConfig::with_mail_max_per_hour`, `with_mail_max_per_day`, `with_mail_max_per_scope_day`), `Mailer::with_quotas`, `Mailer::check_quota`, `Mailer::send_with_quota`, and `Mailer::purge_older_than`. Auth emails can bypass per-scope caps while respecting global hourly and daily ceilings. Per-scope counts are stored in a new nullable `slabs_mail_outbox.scope` column (added in place by `Db::init_system_tables`), so they survive restarts.
+- **Atomic webhook registration quotas, action allowlists, and single-webhook deletion (`slabs-webhooks`, `slabs-framework`):** Added `RegisterWebhookOptions` (re-exported in `slabs::prelude::*`), `Webhooks::register_with_options`, `Webhooks::delete`, `Webhooks::delete_in_tx`, `Webhooks::purge_deliveries_older_than`, and matching methods on `ScopedWebhooks`, plus `idx_slabs_webhook_deliveries_created_at` in `slabs-db`.
+- **Automatic system-table retention and scoped blob quotas (`slabs-core`, `slabs-db`, `slabs-storage`, `slabs-http`):** Added `SLABS_AUDIT_RETENTION_DAYS` (default `90`), `SLABS_MAIL_OUTBOX_RETENTION_DAYS` (default `30`), and `SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS` (default `14`), `AuditLog::purge_older_than`, `Storage::scope_usage_bytes`, `Storage::purge_scoped_older_than`, `ScopedStorage::usage_bytes`, `ScopedStorage::purge_older_than`, and automatic housekeeping sweeps for `slabs_audit_log`, `slabs_mail_outbox`, and `slabs_webhook_deliveries` in `AppCtx::run_housekeeping_once` (`HousekeepingReport`).
+- **Bounded in-memory L1 cache tier (`slabs-cache`):** Added `Cache::with_max_memory_entries` (default `256`), `set_memory`, `get_memory`, `set_memory_json`, `get_memory_json`, and `delete_memory` (mirrored on `ScopedCache`). `Cache::delete`, `ScopedCache::clear_scope`, and `Cache::purge_expired` invalidate both SQLite and in-memory entries together.
+
+### Changed
+
+- **Safer default proxy header trust (`slabs-http`):** `client_ip` no longer trusts `CF-Connecting-IP` unless `SLABS_TRUSTED_PROXY_HEADER=cf-connecting-ip` is configured.
+- **Default retention for system tables (`slabs-http`):** Hourly housekeeping now deletes `slabs_audit_log` rows older than 90 days, `slabs_mail_outbox` rows older than 30 days, and `slabs_webhook_deliveries` rows older than 14 days. Set `SLABS_AUDIT_RETENTION_DAYS`, `SLABS_MAIL_OUTBOX_RETENTION_DAYS`, or `SLABS_WEBHOOK_DELIVERY_RETENTION_DAYS` to `0` before upgrading to keep those rows.
+- **Stricter webhook registration (`slabs-webhooks`):** `Webhooks::register` now trims and deduplicates subscribed actions and rejects names longer than 80 characters with HTTP 422.
+
 ## [0.15.6] - 2026-12-07
 
 ### Added

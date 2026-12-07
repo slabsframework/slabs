@@ -64,7 +64,7 @@ use axum::{
     routing::{delete, get, patch, post, put, MethodRouter},
     Json, Router,
 };
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures_util::{future::BoxFuture, FutureExt as _};
 use hmac::{Hmac, Mac as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -105,8 +105,10 @@ mod error_pages;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const MAX_RATE_LIMIT_ENTRIES: usize = 50_000;
-const RATE_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_RATE_LIMIT_NAMESPACES: usize = 64;
+const MAX_RATE_LIMIT_KEYS_PER_NAMESPACE: usize = 16_384;
+const MAX_RATE_LIMIT_WINDOW_SECS: u64 = 31 * 24 * 60 * 60;
+const RATE_LIMIT_EVICTION_BATCH: usize = MAX_RATE_LIMIT_KEYS_PER_NAMESPACE / 16;
 const INCIDENT_PROTOCOL_VERSION: &str = "slabs.incident.v1";
 const MAX_TRACKED_ROUTES: usize = 2048;
 const HOUSEKEEPING_STARTUP_DELAY_SECS: u64 = 5;
@@ -132,93 +134,230 @@ impl MakeRequestId for MakeUlidRequestId {
     }
 }
 
-#[derive(Debug)]
-struct RateLimiterState {
-    buckets: HashMap<String, (u64, Instant)>,
-    last_prune: Instant,
+#[derive(Debug, Clone, Copy)]
+struct RateLimitBucket {
+    used: u64,
+    limit: u64,
+    expires_at: DateTime<Utc>,
 }
 
-impl Default for RateLimiterState {
-    fn default() -> Self {
-        Self {
-            buckets: HashMap::new(),
-            last_prune: Instant::now(),
-        }
+impl RateLimitBucket {
+    const fn is_exhausted(&self) -> bool {
+        self.used >= self.limit
     }
+
+    /// Share of the limit already used, as a fixed-point fraction for ordering evictions.
+    fn usage_ratio(&self) -> u128 {
+        (u128::from(self.used) << 32) / u128::from(self.limit.max(1))
+    }
+}
+
+#[derive(Debug, Default)]
+struct RateLimiterState {
+    namespaces: HashMap<String, HashMap<String, RateLimitBucket>>,
 }
 
 /// Explicit in-memory fixed-window rate limiter for auth and sensitive slabs.
 ///
-/// Bounded to at most 50,000 tracked keys with throttled expiration pruning (at most once every
-/// 5 seconds) and lock-poison recovery.
-#[derive(Debug, Clone, Default)]
+/// Keys live in isolated namespaces (up to 64 namespaces with 16,384 keys each), so traffic on
+/// one endpoint cannot evict or lock out the buckets of another. When a namespace is full,
+/// expired buckets are dropped first, then the least-used bucket that is still under its limit.
+/// Buckets that have reached their limit are never evicted, so flooding a namespace with fresh
+/// keys cannot reset a throttled caller. If every bucket in a full namespace is at its limit,
+/// new keys in that namespace are rejected with HTTP 429 until windows expire. Windows are
+/// clamped to `1..=31` days. Shares the application [`Clock`] so tests can advance time
+/// deterministically.
+#[derive(Debug, Clone)]
 pub struct RateLimiter {
+    clock: Clock,
     state: Arc<Mutex<RateLimiterState>>,
 }
 
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RateLimiter {
-    /// Create a new empty in-memory rate limiter.
+    /// Create a new empty in-memory rate limiter backed by [`Clock::system`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_clock(Clock::system())
     }
 
-    /// Increment the counter for `key` and return the remaining quota for the current window.
+    /// Create a new empty in-memory rate limiter backed by an injectable [`Clock`].
+    #[must_use]
+    pub fn with_clock(clock: Clock) -> Self {
+        Self {
+            clock,
+            state: Arc::new(Mutex::new(RateLimiterState::default())),
+        }
+    }
+
+    /// Increment the counter for `key` in the default namespace by `1` and return the remaining
+    /// quota for the current window.
     ///
     /// Returns HTTP 429 (`SlabError::TooManyRequests`) with a `Retry-After` duration when `key`
-    /// reaches `max_requests` within `window_secs`, or when the map reaches its 50,000-key cap.
+    /// reaches `max_requests` within `window_secs`.
     pub fn check(&self, key: &str, max_requests: u64, window_secs: u64) -> SlabResult<u64> {
-        let now = Instant::now();
-        let window = Duration::from_secs(window_secs.max(1));
+        self.check_cost_in("", key, 1, max_requests, window_secs)
+    }
+
+    /// Charge `cost` units against `key` in the default namespace and return the remaining quota
+    /// for the current window.
+    pub fn check_cost(
+        &self,
+        key: &str,
+        cost: u64,
+        max_requests: u64,
+        window_secs: u64,
+    ) -> SlabResult<u64> {
+        self.check_cost_in("", key, cost, max_requests, window_secs)
+    }
+
+    /// Increment the counter for `key` inside an isolated `namespace` by `1` and return the
+    /// remaining quota for the current window.
+    ///
+    /// Each namespace keeps its own key cap, so high-cardinality traffic on a public endpoint
+    /// cannot evict or starve auth and admin buckets.
+    pub fn check_in(
+        &self,
+        namespace: &str,
+        key: &str,
+        max_requests: u64,
+        window_secs: u64,
+    ) -> SlabResult<u64> {
+        self.check_cost_in(namespace, key, 1, max_requests, window_secs)
+    }
+
+    /// Charge `cost` units against `key` inside an isolated `namespace` and return the remaining
+    /// quota for the current window.
+    ///
+    /// A `cost` of `0` reports the remaining quota without charging it.
+    pub fn check_cost_in(
+        &self,
+        namespace: &str,
+        key: &str,
+        cost: u64,
+        max_requests: u64,
+        window_secs: u64,
+    ) -> SlabResult<u64> {
+        let now = self.clock.now();
+        let window_secs = window_secs.clamp(1, MAX_RATE_LIMIT_WINDOW_SECS);
+        // Clamped to 31 days, so the conversion and the addition below cannot overflow.
+        let window = ChronoDuration::seconds(i64::try_from(window_secs).unwrap_or(i64::MAX));
+        let retry_after = |expires_at: DateTime<Utc>| {
+            u64::try_from((expires_at - now).num_seconds().max(1)).unwrap_or(window_secs)
+        };
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let can_prune =
-            now.saturating_duration_since(guard.last_prune) >= RATE_LIMIT_PRUNE_INTERVAL;
-
-        if let Some(entry) = guard.buckets.get_mut(key) {
-            if entry.1 <= now {
-                entry.0 = 0;
-                entry.1 = now + window;
-            }
-            if entry.0 >= max_requests {
-                let retry_after = entry.1.saturating_duration_since(now).as_secs().max(1);
+        if !guard.namespaces.contains_key(namespace)
+            && guard.namespaces.len() >= MAX_RATE_LIMIT_NAMESPACES
+        {
+            guard.namespaces.retain(|_, buckets| {
+                buckets.retain(|_, bucket| bucket.expires_at > now);
+                !buckets.is_empty()
+            });
+            if guard.namespaces.len() >= MAX_RATE_LIMIT_NAMESPACES {
+                // Namespaces are chosen by application code, so running out of them is a
+                // programming error rather than an attack; refuse instead of dropping live state.
+                tracing::error!(
+                    namespace,
+                    max = MAX_RATE_LIMIT_NAMESPACES,
+                    "rate limiter namespace cap reached"
+                );
                 return Err(SlabError::too_many_requests(
-                    retry_after,
+                    window_secs,
                     "rate limit exceeded, please try again shortly",
                 ));
             }
-            entry.0 += 1;
-            return Ok(max_requests - entry.0);
         }
 
-        if guard.buckets.len() >= MAX_RATE_LIMIT_ENTRIES {
-            if can_prune {
-                guard.buckets.retain(|_, (_, expires_at)| *expires_at > now);
-                guard.last_prune = now;
+        let buckets = guard.namespaces.entry(namespace.to_owned()).or_default();
+
+        if let Some(bucket) = buckets.get_mut(key) {
+            if bucket.expires_at <= now {
+                bucket.used = 0;
+                bucket.expires_at = now + window;
             }
-            if guard.buckets.len() >= MAX_RATE_LIMIT_ENTRIES {
+            bucket.limit = max_requests;
+            if bucket.used.saturating_add(cost) > max_requests
+                || (cost == 0 && bucket.used >= max_requests)
+            {
                 return Err(SlabError::too_many_requests(
-                    RATE_LIMIT_PRUNE_INTERVAL.as_secs().max(1),
+                    retry_after(bucket.expires_at),
                     "rate limit exceeded, please try again shortly",
                 ));
             }
-        } else if guard.buckets.len() > 10_000 && can_prune {
-            guard.buckets.retain(|_, (_, expires_at)| *expires_at > now);
-            guard.last_prune = now;
+            bucket.used += cost;
+            return Ok(max_requests - bucket.used);
         }
 
-        if max_requests == 0 {
+        if max_requests == 0 || cost > max_requests {
             return Err(SlabError::too_many_requests(
-                window.as_secs().max(1),
+                window_secs,
                 "rate limit exceeded, please try again shortly",
             ));
         }
 
-        guard.buckets.insert(key.to_string(), (1, now + window));
-        Ok(max_requests - 1)
+        if cost == 0 {
+            return Ok(max_requests);
+        }
+
+        if buckets.len() >= MAX_RATE_LIMIT_KEYS_PER_NAMESPACE {
+            buckets.retain(|_, bucket| bucket.expires_at > now);
+        }
+        if buckets.len() >= MAX_RATE_LIMIT_KEYS_PER_NAMESPACE {
+            // Evict a batch of buckets that are still under their limit, starting with the ones
+            // that have used the smallest share of it and, among equals, the newest. An attacker's
+            // own flood keys are therefore always evicted before an older bucket with the same
+            // usage, and at most half of the candidates go per batch, so every evicted bucket
+            // leaves behind at least one bucket that has used as much of its limit. When fewer
+            // than two candidates remain, the new key is refused instead. Batching means a flood
+            // pays for one scan per batch instead of one per request.
+            let mut candidates: Vec<(u128, std::cmp::Reverse<DateTime<Utc>>, String)> = buckets
+                .iter()
+                .filter(|(_, bucket)| !bucket.is_exhausted())
+                .map(|(k, bucket)| {
+                    (
+                        bucket.usage_ratio(),
+                        std::cmp::Reverse(bucket.expires_at),
+                        k.clone(),
+                    )
+                })
+                .collect();
+            let batch = RATE_LIMIT_EVICTION_BATCH.min(candidates.len() / 2);
+            if batch == 0 {
+                let soonest = buckets
+                    .values()
+                    .map(|bucket| bucket.expires_at)
+                    .min()
+                    .unwrap_or(now + window);
+                return Err(SlabError::too_many_requests(
+                    retry_after(soonest),
+                    "rate limit exceeded, please try again shortly",
+                ));
+            }
+            candidates.select_nth_unstable(batch - 1);
+            candidates.truncate(batch);
+            for (_, _, evict_key) in candidates {
+                buckets.remove(&evict_key);
+            }
+        }
+
+        buckets.insert(
+            key.to_owned(),
+            RateLimitBucket {
+                used: cost,
+                limit: max_requests,
+                expires_at: now + window,
+            },
+        );
+        Ok(max_requests - cost)
     }
 
     /// Enforce both a per-IP rate limit and a per-account rate limit in a single call.
@@ -258,7 +397,12 @@ impl FromRequestParts<AppCtx> for ClientIp {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0);
-        let ip = client_ip(&parts.headers, peer, state.config.trust_proxy);
+        let ip = client_ip_with_header(
+            &parts.headers,
+            peer,
+            state.config.trust_proxy,
+            state.config.trusted_proxy_header.as_deref(),
+        );
         std::future::ready(if ip == "unknown" {
             Ok(Self("127.0.0.1".to_string()))
         } else {
@@ -412,32 +556,74 @@ impl<T: Serialize> IntoResponse for HtmlOrJson<T> {
 
 /// Resolve the client's IP address for logging and rate-limit keys.
 ///
-/// When `trust_proxy` is `true`, inspects `CF-Connecting-IP`, `Fly-Client-IP`, and the rightmost
-/// valid IP address in `X-Forwarded-For` before falling back to `peer`. When `trust_proxy` is
-/// `false`, proxy headers are ignored and only `peer` is used. Returns `"unknown"` when no valid
-/// IP can be determined.
+/// When `trust_proxy` is `true`, inspects `Fly-Client-IP` and then the rightmost valid IP address
+/// in `X-Forwarded-For` before falling back to `peer`. `CF-Connecting-IP` is intentionally ignored
+/// unless explicitly pinned via [`client_ip_with_header`] or `SLABS_TRUSTED_PROXY_HEADER`, so
+/// non-Cloudflare deployments cannot have their rate limits bypassed by a spoofed header.
+/// When `trust_proxy` is `false`, proxy headers are ignored and only `peer` is used. Returns
+/// `"unknown"` when no valid IP can be determined.
 #[must_use]
 pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> String {
+    client_ip_with_header(headers, peer, trust_proxy, None)
+}
+
+/// Resolve the client's IP address with an optional pinned reverse-proxy header name (such as
+/// `"fly-client-ip"` or `"cf-connecting-ip"`).
+///
+/// - When `trust_proxy` is `false`, proxy headers are ignored and only `peer` is used.
+/// - When `trust_proxy` is `true` and `trusted_header` is `Some(header_name)`, only that single
+///   header is inspected (using rightmost valid IP if `header_name` is `"x-forwarded-for"`,
+///   otherwise parsing the trimmed single header value as an [`IpAddr`]) before falling back to
+///   `peer`.
+/// - When `trust_proxy` is `true` and `trusted_header` is `None`, checks `Fly-Client-IP` then the
+///   rightmost valid IP in `X-Forwarded-For`, ignoring `CF-Connecting-IP` unless explicitly pinned.
+#[must_use]
+pub fn client_ip_with_header(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy: bool,
+    trusted_header: Option<&str>,
+) -> String {
     if trust_proxy {
-        for header_name in ["cf-connecting-ip", "fly-client-ip"] {
-            if let Some(ip) = headers
-                .get(header_name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return ip.to_string();
-            }
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            for part in xff.rsplit(',') {
-                if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                    return ip.to_string();
+        if let Some(header_name) = trusted_header.map(str::trim).filter(|s| !s.is_empty()) {
+            if header_name.eq_ignore_ascii_case("x-forwarded-for") {
+                if let Some(ip) = parse_rightmost_xff(headers) {
+                    return ip;
                 }
+            } else if let Some(ip) = parse_single_ip_header(headers, header_name) {
+                return ip;
+            }
+        } else {
+            if let Some(ip) = parse_single_ip_header(headers, "fly-client-ip") {
+                return ip;
+            }
+            if let Some(ip) = parse_rightmost_xff(headers) {
+                return ip;
             }
         }
     }
 
     peer.map_or_else(|| "unknown".to_string(), |addr| addr.ip().to_string())
+}
+
+fn parse_single_ip_header(headers: &HeaderMap, header_name: &str) -> Option<String> {
+    headers
+        .get(header_name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
+}
+
+fn parse_rightmost_xff(headers: &HeaderMap) -> Option<String> {
+    let xff = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())?;
+    for part in xff.rsplit(',') {
+        if let Ok(ip) = part.trim().parse::<IpAddr>() {
+            return Some(ip.to_string());
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -780,6 +966,11 @@ impl AppCtx {
         };
         let mail = Mailer::with_transport(db.clone(), mail_from, mail_transport)
             .with_env(config.env)
+            .with_quotas(
+                config.mail_max_per_hour,
+                config.mail_max_per_day,
+                config.mail_max_per_scope_day,
+            )
             .with_clock(clock.clone());
         let storage_backend = if config.env == AppEnv::Test {
             StorageBackend::Local {
@@ -802,7 +993,7 @@ impl AppCtx {
             .with_allow_local(config.webhooks_allow_local)
             .with_clock(clock.clone());
         let assets = Assets::from_dir(&config.assets_dir);
-        let rate_limit = RateLimiter::new();
+        let rate_limit = RateLimiter::with_clock(clock.clone());
         let audit = AuditLog::new(db.clone()).with_clock(clock.clone());
         let notify_config = IncidentNotifierConfig {
             app_name: config.app_name.clone(),
@@ -1033,6 +1224,36 @@ impl AppCtx {
                 tracing::error!(error = %err, "housekeeping failed to purge completed jobs");
             }
         }
+        match self
+            .audit
+            .purge_older_than(self.config.audit_retention_days)
+            .await
+        {
+            Ok(n) => report.purged_audit_logs = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to purge audit logs");
+            }
+        }
+        match self
+            .mail
+            .purge_older_than(self.config.mail_outbox_retention_days)
+            .await
+        {
+            Ok(n) => report.purged_mail_outbox = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to purge mail outbox");
+            }
+        }
+        match self
+            .webhooks
+            .purge_deliveries_older_than(self.config.webhook_delivery_retention_days)
+            .await
+        {
+            Ok(n) => report.purged_webhook_deliveries = n,
+            Err(err) => {
+                tracing::error!(error = %err, "housekeeping failed to purge webhook deliveries");
+            }
+        }
         if self.config.incident_stale_days > 0 {
             match self
                 .incidents
@@ -1062,6 +1283,9 @@ impl AppCtx {
                 expired_cache = report.expired_cache,
                 expired_idempotency_keys = report.expired_idempotency_keys,
                 purged_jobs = report.purged_jobs,
+                purged_audit_logs = report.purged_audit_logs,
+                purged_mail_outbox = report.purged_mail_outbox,
+                purged_webhook_deliveries = report.purged_webhook_deliveries,
                 closed_stale_incidents = report.closed_stale_incidents,
                 purged_bug_report_blobs = report.purged_bug_report_blobs,
                 "system table housekeeping sweep completed"
@@ -1176,6 +1400,12 @@ pub struct HousekeepingReport {
     pub expired_idempotency_keys: u64,
     /// Old completed rows removed from `slabs_jobs`.
     pub purged_jobs: u64,
+    /// Old rows removed from `slabs_audit_log`.
+    pub purged_audit_logs: u64,
+    /// Old rows removed from `slabs_mail_outbox`.
+    pub purged_mail_outbox: u64,
+    /// Old rows removed from `slabs_webhook_deliveries`.
+    pub purged_webhook_deliveries: u64,
     /// Stale active incidents auto-resolved in `slabs_incidents`.
     pub closed_stale_incidents: u64,
     /// Stale or orphaned `bug_report`-scoped blobs deleted from `slabs_blobs` and object storage.
@@ -1191,6 +1421,9 @@ impl HousekeepingReport {
             + self.expired_cache
             + self.expired_idempotency_keys
             + self.purged_jobs
+            + self.purged_audit_logs
+            + self.purged_mail_outbox
+            + self.purged_webhook_deliveries
             + self.closed_stale_incidents
             + self.purged_bug_report_blobs
     }
@@ -4049,7 +4282,7 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_respects_trust_proxy_and_rightmost_xff() {
+    fn client_ip_respects_trust_proxy_pinned_header_and_ignores_unpinned_cf_header() {
         let peer: SocketAddr = "10.0.0.5:12345".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -4060,8 +4293,25 @@ mod tests {
         assert_eq!(client_ip(&headers, Some(peer), false), "10.0.0.5");
         assert_eq!(client_ip(&headers, Some(peer), true), "203.0.113.9");
 
+        // Spoofed CF-Connecting-IP must be ignored unless explicitly pinned.
         headers.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.7"));
-        assert_eq!(client_ip(&headers, Some(peer), true), "198.51.100.7");
+        assert_eq!(client_ip(&headers, Some(peer), true), "203.0.113.9");
+        assert_eq!(
+            client_ip_with_header(&headers, Some(peer), true, Some("cf-connecting-ip")),
+            "198.51.100.7"
+        );
+
+        // Fly-Client-IP wins by default when unpinned, and pinned header ignores other headers.
+        headers.insert("fly-client-ip", HeaderValue::from_static("192.0.2.44"));
+        assert_eq!(client_ip(&headers, Some(peer), true), "192.0.2.44");
+        assert_eq!(
+            client_ip_with_header(&headers, Some(peer), true, Some("fly-client-ip")),
+            "192.0.2.44"
+        );
+        assert_eq!(
+            client_ip_with_header(&headers, Some(peer), true, Some("x-forwarded-for")),
+            "203.0.113.9"
+        );
     }
 
     #[tokio::test]
@@ -5891,6 +6141,236 @@ mod tests {
             .is_some());
         assert!(storage_dir.join(&stale_blob.storage_key).exists());
         assert!(storage_dir.join(&orphan_blob.storage_key).exists());
+
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[test]
+    fn rate_limiter_namespaces_cost_and_clock_expiration_work() {
+        let clock = Clock::fixed(Utc::now());
+        let rl = RateLimiter::with_clock(clock.clone());
+
+        // Namespaces are isolated even for identical keys.
+        assert_eq!(rl.check_in("auth", "1.2.3.4", 2, 60).unwrap(), 1);
+        assert_eq!(rl.check_in("auth", "1.2.3.4", 2, 60).unwrap(), 0);
+        assert_eq!(
+            rl.check_in("auth", "1.2.3.4", 2, 60)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Same key in a different namespace still has full quota.
+        assert_eq!(rl.check_in("public", "1.2.3.4", 2, 60).unwrap(), 1);
+
+        // Weighted cost charging works cleanly.
+        assert_eq!(rl.check_cost_in("probe", "1.2.3.4", 3, 5, 60).unwrap(), 2);
+        assert_eq!(
+            rl.check_cost_in("probe", "1.2.3.4", 3, 5, 60)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(rl.check_cost_in("probe", "1.2.3.4", 2, 5, 60).unwrap(), 0);
+
+        // Advancing the injected clock resets the window deterministically.
+        clock.advance(Duration::from_secs(61));
+        assert_eq!(rl.check_in("auth", "1.2.3.4", 2, 60).unwrap(), 1);
+        assert_eq!(rl.check_cost_in("probe", "1.2.3.4", 3, 5, 60).unwrap(), 2);
+    }
+
+    #[test]
+    fn rate_limiter_flood_never_evicts_throttled_buckets() {
+        let clock = Clock::fixed(Utc::now());
+        let rl = RateLimiter::with_clock(clock);
+
+        rl.check_in("login", "victim", 1, 60).unwrap();
+        assert!(rl.check_in("login", "victim", 1, 60).is_err());
+
+        // Fill the namespace past its cap with fresh keys that stay under their limit.
+        for i in 0..(MAX_RATE_LIMIT_KEYS_PER_NAMESPACE + 2 * RATE_LIMIT_EVICTION_BATCH) {
+            rl.check_in("login", &format!("flood-{i}"), 5, 60).unwrap();
+        }
+
+        // The throttled bucket survives, and other namespaces are untouched.
+        assert!(rl.check_in("login", "victim", 1, 60).is_err());
+        assert!(rl.check_in("signup", "victim", 1, 60).is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_flood_with_matching_usage_cannot_evict_older_nearly_exhausted_bucket() {
+        let clock = Clock::fixed(Utc::now());
+        let rl = RateLimiter::with_clock(clock.clone());
+
+        // The victim has used 4 of 5 attempts.
+        for _ in 0..4 {
+            rl.check_in("login", "victim", 5, 900).unwrap();
+        }
+        clock.advance(Duration::from_secs(1));
+
+        // The attacker fills the namespace with newer keys that also used 4 of 5.
+        for i in 0..(MAX_RATE_LIMIT_KEYS_PER_NAMESPACE + 2 * RATE_LIMIT_EVICTION_BATCH) {
+            let key = format!("flood-{i}");
+            for _ in 0..4 {
+                rl.check_in("login", &key, 5, 900).unwrap();
+            }
+        }
+
+        // The victim's bucket survived with one attempt left.
+        assert_eq!(rl.check_in("login", "victim", 5, 900).unwrap(), 0);
+        assert!(rl.check_in("login", "victim", 5, 900).is_err());
+    }
+
+    #[test]
+    fn rate_limiter_rejects_new_keys_when_namespace_is_full_of_throttled_buckets() {
+        let clock = Clock::fixed(Utc::now());
+        let rl = RateLimiter::with_clock(clock.clone());
+
+        for i in 0..MAX_RATE_LIMIT_KEYS_PER_NAMESPACE {
+            rl.check_in("login", &format!("k{i}"), 1, 60).unwrap();
+        }
+        let err = rl.check_in("login", "newcomer", 1, 60).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(rl.check_in("public", "newcomer", 1, 60).is_ok());
+
+        clock.advance(Duration::from_secs(61));
+        assert!(rl.check_in("login", "newcomer", 1, 60).is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_keeps_the_last_unthrottled_bucket_when_namespace_is_full() {
+        let rl = RateLimiter::new();
+
+        rl.check_in("login", "victim", 5, 60).unwrap();
+        for i in 1..MAX_RATE_LIMIT_KEYS_PER_NAMESPACE {
+            rl.check_in("login", &format!("k{i}"), 1, 60).unwrap();
+        }
+        let err = rl.check_in("login", "newcomer", 1, 60).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rl.check_in("login", "victim", 5, 60).unwrap(), 3);
+    }
+
+    #[test]
+    fn rate_limiter_clamps_huge_windows_instead_of_panicking() {
+        let rl = RateLimiter::new();
+        assert_eq!(rl.check("k", 2, u64::MAX).unwrap(), 1);
+        let err = rl.check("k", 1, u64::MAX).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_prunes_audit_mail_and_webhook_deliveries_by_retention() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "slabs_http_retention_{}",
+            slabs_core::id::new("test")
+        ));
+        let config = AppConfig::for_test("retention", storage_dir.clone())
+            .with_audit_retention_days(90)
+            .with_mail_outbox_retention_days(30)
+            .with_webhook_delivery_retention_days(14);
+        let ctx = AppCtx::connect(config).await.unwrap();
+        ctx.db.init_system_tables().await.unwrap();
+
+        let old_ts = "2020-01-01T00:00:00.000000Z";
+        let mut tx = ctx.db.begin().await.unwrap();
+        let audit_id = ctx
+            .audit
+            .record_in_tx(
+                &mut tx,
+                Some("usr_1"),
+                "test.old",
+                "item",
+                "itm_1",
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        let _fresh_audit = ctx
+            .audit
+            .record_in_tx(
+                &mut tx,
+                Some("usr_1"),
+                "test.new",
+                "item",
+                "itm_2",
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE slabs_audit_log SET created_at = ? WHERE id = ?")
+            .bind(old_ts)
+            .bind(&audit_id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let old_mail = ctx
+            .mail
+            .send(Email {
+                from: String::new(),
+                to: "old@example.com".into(),
+                subject: "Old".into(),
+                text_body: "old".into(),
+                html_body: None,
+            })
+            .await
+            .unwrap();
+        let _fresh_mail = ctx
+            .mail
+            .send(Email {
+                from: String::new(),
+                to: "new@example.com".into(),
+                subject: "New".into(),
+                text_body: "new".into(),
+                html_body: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE slabs_mail_outbox SET sent_at = ? WHERE id = ?")
+            .bind(old_ts)
+            .bind(&old_mail.id)
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let hook = ctx
+            .webhooks
+            .register("org_1", "Hook", "https://example.com/hook", &["ev".into()])
+            .await
+            .unwrap();
+        let mut tx = ctx.db.begin().await.unwrap();
+        let old_deliv = ctx
+            .webhooks
+            .dispatch_in_tx(&mut tx, "org_1", "ev", &json!({ "old": true }))
+            .await
+            .unwrap();
+        let _fresh_deliv = ctx
+            .webhooks
+            .dispatch_in_tx(&mut tx, "org_1", "ev", &json!({ "new": true }))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE slabs_webhook_deliveries SET created_at = ? WHERE id = ?")
+            .bind(old_ts)
+            .bind(&old_deliv[0])
+            .execute(ctx.db.pool())
+            .await
+            .unwrap();
+
+        let report = ctx.run_housekeeping_once().await;
+        assert_eq!(report.purged_audit_logs, 1);
+        assert_eq!(report.purged_mail_outbox, 1);
+        assert_eq!(report.purged_webhook_deliveries, 1);
+        assert_eq!(ctx.audit.list_recent(10).await.unwrap().len(), 1);
+        assert_eq!(ctx.mail.list_sent(10).await.unwrap().len(), 1);
+        assert_eq!(
+            ctx.webhooks
+                .list_deliveries(&hook.id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&storage_dir);
     }

@@ -336,6 +336,43 @@ pub struct WebhookDelivery {
     pub delivered_at: Option<String>,
 }
 
+/// Options governing [`Webhooks::register_with_options`] and [`ScopedWebhooks::register_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct RegisterWebhookOptions {
+    /// Optional maximum number of webhooks allowed in a single `scope_id`.
+    /// Checked atomically inside a `BEGIN IMMEDIATE` transaction before inserting.
+    pub max_per_scope: Option<i64>,
+    /// Optional explicit allowlist of subscribable action names.
+    /// When set, any action not in this list (including `"*"`) is rejected with HTTP 422.
+    pub allowed_actions: Option<Vec<String>>,
+}
+
+impl RegisterWebhookOptions {
+    /// Create default options with no per-scope cap and no action allowlist.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enforce an atomic per-scope webhook count cap (`max_per_scope`).
+    #[must_use]
+    pub const fn max_per_scope(mut self, limit: i64) -> Self {
+        self.max_per_scope = Some(limit);
+        self
+    }
+
+    /// Restrict `subscribed_actions` to an explicit allowlist of action names.
+    #[must_use]
+    pub fn allowed_actions<I, S>(mut self, actions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_actions = Some(actions.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
 /// Manager for webhook subscriptions, transactional outbox dispatch, and signed HTTP delivery.
 ///
 /// Records HMAC-SHA256-signed deliveries inside SQLite transactions and posts them with
@@ -599,6 +636,31 @@ impl Webhooks {
         url: &str,
         subscribed_actions: &[String],
     ) -> SlabResult<WebhookRecord> {
+        self.register_with_options(
+            scope_id,
+            name,
+            url,
+            subscribed_actions,
+            &RegisterWebhookOptions::default(),
+        )
+        .await
+    }
+
+    /// Insert an active webhook subscription into `slabs_webhooks` with optional atomic per-scope
+    /// quota enforcement (`options.max_per_scope`) and action allowlist validation
+    /// (`options.allowed_actions`).
+    ///
+    /// Trims and deduplicates `subscribed_actions`, rejects invalid URLs with HTTP 422, rejects
+    /// disallowed actions with HTTP 422, and returns HTTP 409 (`SlabError::Conflict`) when
+    /// `options.max_per_scope` is already reached for `scope_id`.
+    pub async fn register_with_options(
+        &self,
+        scope_id: &str,
+        name: &str,
+        url: &str,
+        subscribed_actions: &[String],
+        options: &RegisterWebhookOptions,
+    ) -> SlabResult<WebhookRecord> {
         let name = name.trim();
         if name.is_empty() {
             return Err(SlabError::validation(
@@ -606,8 +668,36 @@ impl Webhooks {
                 "webhook name cannot be empty",
             ));
         }
+        if name.chars().count() > 80 {
+            return Err(SlabError::validation(
+                "name",
+                "webhook name must be at most 80 characters",
+            ));
+        }
         let url = self.validate_url(url)?;
-        if subscribed_actions.is_empty() {
+
+        let mut cleaned_actions = Vec::with_capacity(subscribed_actions.len());
+        for raw in subscribed_actions {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(allowed) = &options.allowed_actions {
+                if !allowed.iter().any(|a| a == trimmed) {
+                    return Err(SlabError::validation(
+                        "subscribed_actions",
+                        format!("unsupported webhook action `{trimmed}`"),
+                    ));
+                }
+            }
+            if !cleaned_actions
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+            {
+                cleaned_actions.push(trimmed.to_owned());
+            }
+        }
+        if cleaned_actions.is_empty() {
             return Err(SlabError::validation(
                 "subscribed_actions",
                 "must subscribe to at least one action",
@@ -618,24 +708,53 @@ impl Webhooks {
         let mut secret_bytes = [0u8; 24];
         OsRng.fill_bytes(&mut secret_bytes);
         let signing_secret = format!("whsec_{}", hex::encode(secret_bytes));
-        let actions_json = serde_json::to_string(subscribed_actions)
+        let actions_json = serde_json::to_string(&cleaned_actions)
             .map_err(|e| SlabError::internal(format!("serialize actions: {e}")))?;
         let created_at = utc_timestamp(self.clock.now());
 
-        sqlx::query(
-            "INSERT INTO slabs_webhooks
-                (id, scope_id, name, url, signing_secret, subscribed_actions_json, active, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
-        )
-        .bind(&webhook_id)
-        .bind(scope_id)
-        .bind(name)
-        .bind(&url)
-        .bind(&signing_secret)
-        .bind(&actions_json)
-        .bind(&created_at)
-        .execute(self.db.pool())
-        .await?;
+        if let Some(max_hooks) = options.max_per_scope {
+            let mut tx = self.db.begin().await?;
+            let (existing_count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM slabs_webhooks WHERE scope_id = ?")
+                    .bind(scope_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if existing_count >= max_hooks {
+                return Err(SlabError::conflict(format!(
+                    "maximum of {max_hooks} webhooks per scope reached"
+                )));
+            }
+            sqlx::query(
+                "INSERT INTO slabs_webhooks
+                    (id, scope_id, name, url, signing_secret, subscribed_actions_json, active, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+            )
+            .bind(&webhook_id)
+            .bind(scope_id)
+            .bind(name)
+            .bind(&url)
+            .bind(&signing_secret)
+            .bind(&actions_json)
+            .bind(&created_at)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO slabs_webhooks
+                    (id, scope_id, name, url, signing_secret, subscribed_actions_json, active, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+            )
+            .bind(&webhook_id)
+            .bind(scope_id)
+            .bind(name)
+            .bind(&url)
+            .bind(&signing_secret)
+            .bind(&actions_json)
+            .bind(&created_at)
+            .execute(self.db.pool())
+            .await?;
+        }
 
         Ok(WebhookRecord {
             id: webhook_id,
@@ -902,6 +1021,36 @@ impl Webhooks {
         Ok(rows)
     }
 
+    /// Delete a single webhook (and cascaded deliveries) belonging to `scope_id`.
+    ///
+    /// Returns `Ok(true)` if a matching webhook was deleted or `Ok(false)` if not found in `scope_id`.
+    pub async fn delete(&self, scope_id: &str, webhook_id: &str) -> SlabResult<bool> {
+        let res = sqlx::query("DELETE FROM slabs_webhooks WHERE id = ? AND scope_id = ?")
+            .bind(webhook_id)
+            .bind(scope_id)
+            .execute(self.db.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete a single webhook (and cascaded deliveries) belonging to `scope_id` inside an open
+    /// transaction.
+    ///
+    /// Returns `Ok(true)` if a matching webhook was deleted or `Ok(false)` if not found in `scope_id`.
+    pub async fn delete_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        scope_id: &str,
+        webhook_id: &str,
+    ) -> SlabResult<bool> {
+        let res = sqlx::query("DELETE FROM slabs_webhooks WHERE id = ? AND scope_id = ?")
+            .bind(webhook_id)
+            .bind(scope_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Delete every webhook (and cascaded deliveries) belonging to `scope_id` inside an open
     /// transaction and return the number of deleted webhook rows.
     pub async fn delete_for_scope_in_tx(
@@ -912,6 +1061,28 @@ impl Webhooks {
         let res = sqlx::query("DELETE FROM slabs_webhooks WHERE scope_id = ?")
             .bind(scope_id)
             .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Delete `slabs_webhook_deliveries` rows older than `retention_days` days using `self.clock`.
+    ///
+    /// Passing `0` disables pruning and returns `Ok(0)`.
+    pub async fn purge_deliveries_older_than(&self, retention_days: u64) -> SlabResult<u64> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let days = i64::try_from(retention_days)
+            .map_err(|_| SlabError::bad_request("webhook delivery retention_days overflow"))?;
+        let cutoff = self
+            .clock
+            .now()
+            .checked_sub_signed(ChronoDuration::days(days))
+            .ok_or_else(|| SlabError::bad_request("webhook delivery retention_days overflow"))?;
+        let cutoff_str = utc_timestamp(cutoff);
+        let res = sqlx::query("DELETE FROM slabs_webhook_deliveries WHERE created_at < ?")
+            .bind(&cutoff_str)
+            .execute(self.db.pool())
             .await?;
         Ok(res.rows_affected())
     }
@@ -980,6 +1151,36 @@ impl ScopedWebhooks {
     ) -> SlabResult<WebhookRecord> {
         self.webhooks
             .register(&self.scope_id, name, url, actions)
+            .await
+    }
+
+    /// Register a new active webhook subscription within this scope with quota and action-allowlist
+    /// options.
+    pub async fn register_with_options(
+        &self,
+        name: &str,
+        url: &str,
+        actions: &[String],
+        options: &RegisterWebhookOptions,
+    ) -> SlabResult<WebhookRecord> {
+        self.webhooks
+            .register_with_options(&self.scope_id, name, url, actions, options)
+            .await
+    }
+
+    /// Delete a single webhook in this scope by ID.
+    pub async fn delete(&self, webhook_id: &str) -> SlabResult<bool> {
+        self.webhooks.delete(&self.scope_id, webhook_id).await
+    }
+
+    /// Delete a single webhook in this scope by ID inside an open transaction.
+    pub async fn delete_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        webhook_id: &str,
+    ) -> SlabResult<bool> {
+        self.webhooks
+            .delete_in_tx(tx, &self.scope_id, webhook_id)
             .await
     }
 
@@ -1455,5 +1656,106 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(org_a.list().await.unwrap().is_empty());
         assert_eq!(org_b.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn register_with_options_enforces_atomic_cap_action_allowlist_and_delete() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let clock = Clock::fixed(Utc::now());
+        let jobs = Jobs::new(db.clone()).with_clock(clock.clone());
+        let webhooks = Webhooks::new(db.clone(), jobs).with_clock(clock.clone());
+
+        let opts = RegisterWebhookOptions::new()
+            .max_per_scope(2)
+            .allowed_actions(["monitor.down", "monitor.up"]);
+
+        // Disallowed action (including wildcard) rejected with 422.
+        let err = webhooks
+            .register_with_options(
+                "usr_1",
+                "Bad",
+                "https://example.com/hook",
+                &["*".into()],
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let h1 = webhooks
+            .register_with_options(
+                "usr_1",
+                "Hook 1",
+                "https://example.com/h1",
+                &["monitor.down".into(), "monitor.down".into()],
+                &opts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(h1.subscribed_actions_json, r#"["monitor.down"]"#);
+
+        let _h2 = webhooks
+            .register_with_options(
+                "usr_1",
+                "Hook 2",
+                "https://example.com/h2",
+                &["monitor.up".into()],
+                &opts,
+            )
+            .await
+            .unwrap();
+
+        // 3rd webhook in same scope hits 409 Conflict.
+        let cap_err = webhooks
+            .register_with_options(
+                "usr_1",
+                "Hook 3",
+                "https://example.com/h3",
+                &["monitor.up".into()],
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cap_err.status_code(), axum::http::StatusCode::CONFLICT);
+
+        // Wrong scope cannot delete h1.
+        assert!(!webhooks.delete("usr_2", &h1.id).await.unwrap());
+        // Owning scope can delete h1 inside a tx and then register another.
+        let mut tx = db.begin().await.unwrap();
+        assert!(webhooks
+            .delete_in_tx(&mut tx, "usr_1", &h1.id)
+            .await
+            .unwrap());
+        tx.commit().await.unwrap();
+
+        let h3 = webhooks
+            .register_with_options(
+                "usr_1",
+                "Hook 3",
+                "https://example.com/h3",
+                &["monitor.up".into()],
+                &opts,
+            )
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        webhooks
+            .dispatch_in_tx(&mut tx, "usr_1", "monitor.up", &json!({ "ok": true }))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        clock.advance(Duration::from_secs(15 * 86_400));
+        let purged = webhooks.purge_deliveries_older_than(14).await.unwrap();
+        assert_eq!(purged, 2);
+        assert!(webhooks
+            .list_deliveries(&h3.id, 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }
