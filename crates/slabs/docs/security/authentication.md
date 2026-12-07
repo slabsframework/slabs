@@ -38,7 +38,7 @@ To prevent pull requests from weakening existing route protection, add a manifes
 slabs manifest --diff origin/main --fail-on-auth-downgrade
 ```
 
-This command exits non-zero whenever a changed slab weakens its auth guard (for example `require_admin -> require_session` or `require_session -> public`) or newly enables `.skip_csrf()`.
+This command exits non-zero whenever a changed slab weakens its auth guard (for example `require_admin -> require_session` or `require_session -> public`), newly enables `.skip_csrf()`, or stops calling `html::verify_action_token` or `html::verify_csrf`.
 
 ## Hash and verify passwords asynchronously with Argon2id
 
@@ -187,12 +187,79 @@ let jar = jar.add(ctx.auth.clear_session_cookie());
 
 Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `slabs-html`, and `slabs-storage`:
 
-- Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
+- Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. It also rejects requests that carry neither `Sec-Fetch-Site` nor `Origin`. Every browser in the Baseline Widely Available set sends one of them, so such a request comes from an older browser or a non-browser client. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
-- For explicit double-submit form tokens, call `html::csrf_token(&ctx.auth, &session.id)` when rendering and `html::verify_csrf(&ctx.auth, &session.id, &form.csrf_token)?` on submission.
+- For actions that delete data or change permissions, also require an action token, as described in the next section. For a token bound to another scope, call `html::csrf_token(&ctx.auth, scope)` when rendering and `html::verify_csrf(&ctx.auth, scope, &form.csrf_token)?` on submission.
 - `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
 - `json_script("boot-data", &payload)?` renders `<script type="application/json">` and `json_ld(&value)?` renders `<script type="application/ld+json">`. Both escape `<`, `>`, `&`, U+2028, and U+2029 so user data cannot break out of the script tag.
 - `BlobMeta::into_safe_response(bytes, allow_inline_passive)` and `BlobMeta::into_safe_stream_response(body, allow_inline_passive)` set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Length` (on streamed responses), and force `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
+
+## Require an action token for destructive actions
+
+The Fetch Metadata check stops forms posted from other sites. It does not stop a form that arrives on your own pages through injected HTML, because that request is same-origin. Maud escaping and `html::render_markdown` prevent the injection, and an action token is a second check for the actions where a forged request does the most damage. Use one for account or organization deletion, member removal, role changes, and ownership transfer.
+
+`html::action_token` signs the session id, the HTTP method, and the action path. A token minted for one action or one resource does not verify on another. Tokens expire after four hours, so render them on the page that confirms the action.
+
+Render the token in the confirming form:
+
+```rust
+use axum::http::Method;
+use slabs::prelude::*;
+
+fn delete_account_form(ctx: &AppCtx, session: &Session) -> Markup {
+    let action = "/settings/account/delete";
+    let token = html::action_token(&ctx.auth, &session.id, &Method::POST, action);
+    maud! {
+        form method="post" action=(action) {
+            input type="hidden" name="csrf_token" value=(token);
+            button type="submit" class="btn-destructive" { "Delete account" }
+        }
+    }
+}
+```
+
+Verify it right after the session guard in the slab that handles the submission:
+
+```rust
+use axum::{
+    extract::State,
+    http::{Method, Uri},
+    response::{IntoResponse, Redirect, Response},
+};
+use axum_extra::extract::CookieJar;
+use serde::Deserialize;
+use slabs::prelude::*;
+
+pub fn slab() -> SlabDef {
+    SlabDef::post("/settings/account/delete", handle).name("settings.delete_account")
+}
+
+#[derive(Deserialize)]
+struct DeleteAccountForm {
+    #[serde(default)]
+    csrf_token: String,
+}
+
+async fn handle(
+    State(ctx): State<AppCtx>,
+    jar: CookieJar,
+    uri: Uri,
+    SlabForm(input): SlabForm<DeleteAccountForm>,
+) -> SlabResult<Response> {
+    let session = ctx.auth.require_session(&jar).await?;
+    html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?;
+
+    let mut tx = ctx.db.begin().await?;
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(&session.user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Redirect::to("/").into_response())
+}
+```
+
+`slabs manifest` marks these slabs with `(csrf_token)` next to the auth guard, and `slabs manifest --diff <ref> --fail-on-auth-downgrade` fails when a slab stops verifying its token.
 
 ## Mint and verify purpose-bound signed tokens
 

@@ -13,6 +13,10 @@
 //! [`TestResponse::session_cookie`] and pass it into subsequent `*_with_cookie` calls to persist
 //! an authenticated session across requests.
 //!
+//! Requests behave like same-origin browser requests: [`TestApp::request`] and every helper built
+//! on it add `Sec-Fetch-Site: same-origin` unless the request already sets `Sec-Fetch-Site` or
+//! `Origin`. Send a request without either header through [`TestApp::request_raw`].
+//!
 //! # Background jobs and mail
 //!
 //! Run queued background jobs synchronously with [`TestApp::drain_jobs`], invoke a named job
@@ -67,6 +71,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 use tower::ServiceExt;
+
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 /// Isolated in-process application instance for parallel Transaction Script tests.
 ///
@@ -142,8 +148,26 @@ impl TestApp {
         }
     }
 
-    /// Send a raw HTTP [`Request`] through the router and collect the full [`TestResponse`].
-    pub async fn request(&self, req: Request<Body>) -> TestResponse {
+    /// Send an HTTP [`Request`] through the router as a same-origin browser would, and collect the
+    /// full [`TestResponse`].
+    ///
+    /// Adds `Sec-Fetch-Site: same-origin` when the request carries neither `Sec-Fetch-Site` nor
+    /// `Origin`, so cookie-authenticated mutations pass the Fetch Metadata CSRF check. Set either
+    /// header yourself to test cross-site requests, or use [`TestApp::request_raw`] to send a
+    /// request with neither.
+    pub async fn request(&self, mut req: Request<Body>) -> TestResponse {
+        let headers = req.headers_mut();
+        if !headers.contains_key(SEC_FETCH_SITE) && !headers.contains_key(header::ORIGIN) {
+            headers.insert(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"));
+        }
+        self.request_raw(req).await
+    }
+
+    /// Send an HTTP [`Request`] exactly as built, without the `Sec-Fetch-Site: same-origin` header
+    /// that [`TestApp::request`] adds, and collect the full [`TestResponse`].
+    ///
+    /// Use it to assert how a slab treats clients that send no Fetch Metadata or `Origin` header.
+    pub async fn request_raw(&self, req: Request<Body>) -> TestResponse {
         let response = self
             .router
             .clone()
@@ -1108,6 +1132,50 @@ mod tests {
             .await
             .assert_ok()
             .assert_contains("true:slabs");
+    }
+
+    #[tokio::test]
+    async fn requests_send_same_origin_fetch_metadata_unless_raw_or_overridden() {
+        let migrator = empty_migrator();
+        let app = TestApp::boot(
+            "test-fetch-metadata",
+            &migrator,
+            vec![SlabDef::post("/echo", echo_form).name("test.echo").public()],
+            vec![],
+        )
+        .await;
+        let cookie = app.acting_as("usr_alice", "member").await;
+
+        app.post_form_with_cookie("/echo", &cookie, "name=slabs")
+            .await
+            .assert_ok();
+        app.client()
+            .with_cookie("slabs_session", "abc")
+            .post_form("/echo", "name=slabs")
+            .await
+            .assert_ok();
+
+        let cross_site = Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::from("name=slabs"))
+            .unwrap();
+        app.request(cross_site).await.assert_forbidden();
+
+        let bare = Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &cookie)
+            .body(Body::from("name=slabs"))
+            .unwrap();
+        app.request_raw(bare)
+            .await
+            .assert_forbidden()
+            .assert_contains("without Sec-Fetch-Site or Origin");
     }
 
     #[tokio::test]

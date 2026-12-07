@@ -6,11 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security
+
+- **CSRF checks reject cookie mutations without `Sec-Fetch-Site` or `Origin` (`slabs-http`):** `csrf_middleware` now returns HTTP 403 for a cookie-authenticated `POST`, `PUT`, `PATCH`, or `DELETE` that carries neither header. It used to let these requests through. Every browser in the Baseline Widely Available set sends at least one of the two headers, so the requests that now fail come from older browsers or from non-browser clients holding a session cookie. Such clients should send `Authorization: Bearer`, which skips the check. `SLABS_CSRF_ENFORCE=false` still turns off every CSRF check.
+
 ### Added
 
 - **Canonical and robots tags on `Page` (`slabs-html`, `slabs-framework`):** `Page::canonical(url)` renders `<link rel="canonical">` and `Page::robots(Robots)` renders `<meta name="robots">`. `Robots::Index` emits `index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1`, `Robots::NoIndex` emits `noindex, follow`, and `Robots::NoIndexNoFollow` emits `noindex, nofollow`. `Robots::as_str` returns the same directives for an `X-Robots-Tag` header. `Robots` is re-exported from `slabs` and `slabs::prelude`.
 - **`<head>` markup slot on `Page` (`slabs-html`):** `Page::head(markup)` appends Maud markup inside `<head>`, after `<title>` and the canonical link and before stylesheets and scripts. Apps can now add Open Graph tags, `hreflang` alternates, and preload hints without string-patching the rendered document. Each call appends in order, so a layout and a slab can both add tags.
 - **JSON-LD structured data helper (`slabs-html`, `slabs-framework`):** `json_ld(&value)` renders `<script type="application/ld+json">` with the same `<`, `>`, `&`, U+2028, and U+2029 escaping as `json_script`, so user-supplied titles cannot close the tag. It is re-exported from `slabs` and `slabs::prelude`.
+- **Action tokens (`slabs-html`, `slabs-framework`):** Added `html::action_token` and `html::verify_action_token`. They sign the session id, HTTP method, and action path under their own signing domain, so a token minted for one action or resource does not verify on another, and neither helper accepts a `csrf_token`. Use them on slabs that delete data or change permissions, where they also stop forged forms that arrive through injected HTML on your own pages.
+- **`csrf_token` column in `slabs manifest` (`slabs-cli`):** Slabs that call `verify_action_token` or `verify_csrf` outside tests show `(csrf_token)` next to their auth guard and carry `"csrf_token": true` in JSON snapshots. `slabs manifest --diff` reports a removed check as `[SECURITY] csrf_token check removed`, and `--fail-on-auth-downgrade` exits non-zero on it.
+- **`TestApp::request_raw` (`slabs-test`):** Sends a request exactly as built, for tests that assert how a slab treats clients without `Sec-Fetch-Site` or `Origin`.
+
+### Changed
+
+- **Test requests send `Sec-Fetch-Site: same-origin` (`slabs-test`):** `TestApp::request`, every `TestApp` helper, and `TestClient` add the header when a request sets neither `Sec-Fetch-Site` nor `Origin`, so existing cookie-authenticated tests keep passing under the stricter CSRF check. Tests that set either header themselves are unchanged.
+- **Review checklist requires action tokens on destructive slabs (`skills/review-slab`, `skills/build-ui`):** The `review-slab` skill now asks for `verify_action_token` on slabs that delete accounts or organizations, remove members, change roles, or transfer ownership. The `build-ui` dialog recipe renders the token in its confirmation forms. Run `slabs skills sync` after upgrading.
 
 ## [0.16.1] - 2026-12-07
 

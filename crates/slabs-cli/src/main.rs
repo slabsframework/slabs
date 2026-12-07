@@ -24,8 +24,8 @@
 //! - `slabs manifest [--json] [--write <path>] [--diff <snapshot_or_git_ref>] [--fail-on-auth-downgrade]`:
 //!   deterministically parse discovered slabs and jobs into a route, auth, table, and job contract
 //!   table or JSON snapshot, and diff against a saved snapshot or git ref with `[SECURITY]`
-//!   auth-weakening flags (exiting non-zero with `--fail-on-auth-downgrade` if auth weakens or
-//!   `skip_csrf` is newly enabled).
+//!   auth-weakening flags (exiting non-zero with `--fail-on-auth-downgrade` if auth weakens,
+//!   `skip_csrf` is newly enabled, or a slab stops verifying a CSRF token).
 //! - `slabs doctor`: check the local Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`,
 //!   `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and run the static security scan summary.
 //! - `slabs deploy init --target <kamal|fly|vps>`: generate zero-downtime `SQLite` + `Litestream`
@@ -160,7 +160,7 @@ enum Commands {
         /// Diff the current manifest against a JSON snapshot file or a git ref (for example `HEAD` or `origin/main`)
         #[arg(long)]
         diff: Option<String>,
-        /// Exit non-zero if `--diff` reports any `[SECURITY]` auth guard downgrade or newly enabled `skip_csrf`
+        /// Exit non-zero if `--diff` reports any `[SECURITY]` auth guard downgrade, newly enabled `skip_csrf`, or removed `csrf_token` check
         #[arg(long)]
         fail_on_auth_downgrade: bool,
     },
@@ -9378,6 +9378,7 @@ struct SlabContract {
     path: String,
     auth: String,
     skip_csrf: bool,
+    csrf_token: bool,
     tables_read: Vec<String>,
     tables_written: Vec<String>,
     jobs_enqueued: Vec<String>,
@@ -9448,6 +9449,7 @@ impl StaticManifest {
                     "path": s.path,
                     "auth": s.auth,
                     "skip_csrf": s.skip_csrf,
+                    "csrf_token": s.csrf_token,
                     "tables_read": s.tables_read,
                     "tables_written": s.tables_written,
                     "jobs_enqueued": s.jobs_enqueued,
@@ -9488,6 +9490,10 @@ impl StaticManifest {
                     auth: json_opt_str(item, "auth"),
                     skip_csrf: item
                         .get("skip_csrf")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    csrf_token: item
+                        .get("csrf_token")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     tables_read: json_str_vec(item, "tables_read"),
@@ -9901,6 +9907,8 @@ fn parse_slab_contract(rel_file: &str, feature: &str, stem: &str, content: &str)
 
     let auth = detect_auth_guard(&non_test_code).to_string();
     let skip_csrf = non_test_code.contains(".skip_csrf(");
+    let csrf_token =
+        non_test_code.contains("verify_action_token(") || non_test_code.contains("verify_csrf(");
 
     let sql_queries = extract_sql_queries_from_source(content, true);
     let (tables_read, tables_written) = extract_tables_from_sql_queries(&sql_queries);
@@ -9928,6 +9936,7 @@ fn parse_slab_contract(rel_file: &str, feature: &str, stem: &str, content: &str)
         path,
         auth,
         skip_csrf,
+        csrf_token,
         tables_read,
         tables_written,
         jobs_enqueued,
@@ -10187,6 +10196,17 @@ fn diff_manifests(baseline: &StaticManifest, current: &StaticManifest) -> Manife
                         ));
                     }
                 }
+                if base.csrf_token != curr.csrf_token {
+                    if base.csrf_token && !curr.csrf_token {
+                        security_warnings
+                            .push("[SECURITY] csrf_token check removed: true -> false".to_string());
+                    } else {
+                        changes.push(format!(
+                            "csrf_token: {} -> {}",
+                            base.csrf_token, curr.csrf_token
+                        ));
+                    }
+                }
                 if base.tables_read != curr.tables_read {
                     changes.push(format!(
                         "tables_read: [{}] -> [{}]",
@@ -10309,11 +10329,13 @@ fn format_manifest_table(manifest: &StaticManifest) -> String {
             .slabs
             .iter()
             .map(|s| {
-                let auth_col = if s.skip_csrf {
-                    format!("{} (skip_csrf)", s.auth)
-                } else {
-                    s.auth.clone()
-                };
+                let mut auth_col = s.auth.clone();
+                if s.skip_csrf {
+                    auth_col.push_str(" (skip_csrf)");
+                }
+                if s.csrf_token {
+                    auth_col.push_str(" (csrf_token)");
+                }
                 let jobs_col = if s.jobs_enqueued.is_empty() {
                     "-".to_string()
                 } else {
@@ -11434,7 +11456,8 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Every slab either calls `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle` or explicitly declares `.public()` on `SlabDef` (enforced as a hard `missing-auth-guard` error by `slabs check`). Protected slabs verify resource ownership or tenant scoping against `session.user_id`; review every `possible-idor` warning from `[security]` and add `// slabs:allow-unscoped: <reason>` only for genuinely public or shared resources.
 - Auth, magic-link, and expensive endpoints call `ctx.rate_limit.check(...)`.
 - Upload and webhook slabs set explicit `.max_body_bytes(...)` limits and stream large blobs via `ctx.storage.put_stream(...)` / `get_stream(...)` instead of buffering entire payloads in RAM.
-- State-changing HTML form endpoints rely on Slabs Fetch Metadata CSRF checks and do not disable origin protections.
+- State-changing endpoints rely on the Slabs Fetch Metadata and `Origin` CSRF checks. Only endpoints that authenticate a non-browser caller another way, such as signed inbound webhooks, declare `.skip_csrf()`.
+- Slabs that delete data or change permissions verify an action token. Examples are account or organization deletion, member removal, role changes, and ownership transfer. The confirming form renders `html::action_token(&ctx.auth, &session.id, &Method::POST, path)` in a hidden `csrf_token` field. The handler calls `html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?` right after the session guard. In `slabs manifest`, each of these slabs shows `(csrf_token)` next to its auth guard.
 - User-authored Markdown is rendered with `html::render_markdown(&text)` rather than `PreEscaped(`. Any legitimate `PreEscaped(` outside `#[cfg(test)]` has a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
 - Blob download slabs set safe `Content-Disposition` headers for untrusted uploads and do not serve user HTML or SVG inline under the app origin.
 - No hardcoded secrets (Stripe live keys, Resend API keys, PEM private keys, or production placeholder secrets) exist anywhere in source or config files.
@@ -11445,7 +11468,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 
 - No `.unwrap()` or `.expect(` calls appear outside `#[cfg(test)]` in `slabs/` or `jobs/`.
 - Every new or changed slab includes a co-located `#[cfg(test)] mod tests` block with at least one `#[test]` or `#[tokio::test]` using `crate::test_app().await` (enforced by fail-on-zero-tests in `slabs check --changed` / `--slab`).
-- Run `slabs manifest --diff origin/main --fail-on-auth-downgrade` (or `--diff HEAD --fail-on-auth-downgrade`) to review added, removed, and changed routes, tables, and jobs and fail automatically on any `[SECURITY]` auth guard downgrade or newly enabled `skip_csrf`.
+- Run `slabs manifest --diff origin/main --fail-on-auth-downgrade` (or `--diff HEAD --fail-on-auth-downgrade`) to review added, removed, and changed routes, tables, and jobs and fail automatically on any `[SECURITY]` auth guard downgrade, newly enabled `skip_csrf`, or removed `csrf_token` check.
 - Run `slabs fmt --check` (instead of `cargo fmt --check` alone, which skips `slabs/` and `jobs/`).
 - Run `slabs doctor` and `slabs check --no-docs --strict-explain` (add `--verbose` to expand all collapsed `[security]` warnings; runs `[security]` including `possible-idor`, `[sql]` schema + `?`/`.bind(...)` count + `[SCHEMA]` drift, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
 - When HTML pages, public routes, HTMX/SSE interactions, or `assets/behaviors/*.js` files changed, verify `tests/bombadil/*.ts` covers the new UI/security invariants and run `slabs verify ui`.
@@ -13649,6 +13672,103 @@ mod tests {}
         assert!(rendered.contains("~ CHANGED"));
         assert!(rendered.contains("[SECURITY] auth weakened: require_session -> public"));
         assert!(rendered.contains("[SECURITY] skip_csrf enabled: false -> true"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_reports_csrf_token_checks_and_flags_their_removal() {
+        let tmp = temp_test_dir("manifest_csrf_token");
+        fs::create_dir_all(tmp.join("slabs/settings")).unwrap();
+        fs::create_dir_all(tmp.join("jobs")).unwrap();
+
+        let with_check = r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/settings/account/delete", handle).name("settings.delete_account")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar, uri: Uri, SlabForm(input): SlabForm<Form>) {
+    let session = ctx.auth.require_session(&jar).await?;
+    html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ?");
+}
+#[cfg(test)]
+mod tests {}
+"#;
+        let legacy_check = r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/settings/sessions/revoke", handle).name("settings.revoke_sessions")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar, SlabForm(input): SlabForm<Form>) {
+    let session = ctx.auth.require_session(&jar).await?;
+    html::verify_csrf(&ctx.auth, &session.id, &input.csrf_token)?;
+}
+#[cfg(test)]
+mod tests {}
+"#;
+        // A token check that only appears inside tests does not count.
+        let test_only_check = r#"
+pub fn slab() -> SlabDef {
+    SlabDef::post("/settings/profile", handle).name("settings.update_profile")
+}
+async fn handle(ctx: AppCtx, jar: CookieJar) {
+    let _session = ctx.auth.require_session(&jar).await?;
+}
+#[cfg(test)]
+mod tests {
+    fn helper() { let _ = html::verify_action_token(&auth, "ses", &Method::POST, "/", "t"); }
+}
+"#;
+        fs::write(tmp.join("slabs/settings/delete_account.rs"), with_check).unwrap();
+        fs::write(tmp.join("slabs/settings/revoke_sessions.rs"), legacy_check).unwrap();
+        fs::write(
+            tmp.join("slabs/settings/update_profile.rs"),
+            test_only_check,
+        )
+        .unwrap();
+
+        let baseline = build_manifest(&tmp).unwrap();
+        let token_check = |manifest: &StaticManifest, file: &str| {
+            manifest
+                .slabs
+                .iter()
+                .find(|s| s.file == file)
+                .unwrap()
+                .csrf_token
+        };
+        assert!(token_check(&baseline, "slabs/settings/delete_account.rs"));
+        assert!(token_check(&baseline, "slabs/settings/revoke_sessions.rs"));
+        assert!(!token_check(&baseline, "slabs/settings/update_profile.rs"));
+        assert_eq!(
+            StaticManifest::from_json(&baseline.to_json()).unwrap(),
+            baseline
+        );
+        assert!(format_manifest_table(&baseline).contains("require_session (csrf_token)"));
+
+        // Dropping the check is a [SECURITY] downgrade; adding one is an ordinary change.
+        fs::write(
+            tmp.join("slabs/settings/delete_account.rs"),
+            with_check.replace(
+                "    html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?;\n",
+                "",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("slabs/settings/update_profile.rs"),
+            with_check.replace("/settings/account/delete", "/settings/profile"),
+        )
+        .unwrap();
+        let current = build_manifest(&tmp).unwrap();
+        let diff = diff_manifests(&baseline, &current);
+        let rendered = format_manifest_diff(&diff);
+        assert!(rendered.contains("[SECURITY] csrf_token check removed: true -> false"));
+        assert!(rendered.contains("csrf_token: false -> true"));
+        let warnings: usize = diff
+            .changed_slabs
+            .iter()
+            .map(|c| c.security_warnings.len())
+            .sum();
+        assert_eq!(warnings, 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }
