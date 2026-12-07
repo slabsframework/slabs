@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 
 - **Generated CI installs the matching slabs CLI (`slabs-cli`):** The CI workflow that `slabs new app` writes installs the `slabs-cli` release that matches `slabs-framework` in the app's `Cargo.lock`, where it used to install the newest one, and a failed install now fails the job. It used to be ignored, so `slabs verify ui` then failed on a missing or mismatched CLI.
-- **Newer action majors in generated workflows (`slabs-cli`):** New apps' CI uses `actions/checkout` v7 and `actions/upload-artifact` v7, the same majors as this repository's workflows, and the Fly.io deploy workflow uses `docker/setup-buildx-action` v4 and `docker/build-push-action` v7. All of them run on Node 24, which self-hosted runners support from Actions Runner 2.327.1.
+- **Newer action majors in generated workflows (`slabs-cli`):** New apps' CI uses `actions/checkout` v7, the same major as this repository's workflows, and `actions/upload-artifact` v7, and the Fly.io deploy workflow uses `docker/setup-buildx-action` v4 and `docker/build-push-action` v7. All of them run on Node 24, which self-hosted runners support from Actions Runner 2.327.1.
 
 ### Fixed
 

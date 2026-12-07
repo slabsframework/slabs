@@ -2150,9 +2150,10 @@ disallowed-methods = [
 
 // Actions in the CI workflow that `slabs new app` writes, each pinned to a full
 // commit hash so its owner cannot change what runs in a new app's CI. Refresh
-// them before every release, as RELEASING.md describes, on the same major
-// versions as this repository's own workflows. rust-toolchain has no release
-// tags, so its pin is the head of its stable branch.
+// them to the newest tag before every release, as RELEASING.md describes. An
+// action that this repository's own workflows also use stays on their major.
+// rust-toolchain has no release tags, so its pin is the head of its stable
+// branch.
 const CI_USES_CHECKOUT: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 const CI_USES_RUST_TOOLCHAIN: &str =
     "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable";

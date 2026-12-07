@@ -15,14 +15,18 @@ The release workflow publishes with crates.io trusted publishing, so the reposit
 1. Update `[workspace.package].version` and every internal `slabs-*` version under `[workspace.dependencies]` in `Cargo.toml`.
 2. Update `docs/` (`docs/src/`, `docs/versions.json`, `docs/scripts/build-llms.sh`, `docs/theme/theme-switcher.js`) and `site/index.html` for the new version, run `sh docs/scripts/sync-crate-docs.sh` to sync `docs/src/` into `crates/slabs/docs/`, and regenerate `crates/slabs/docs/INDEX.md`.
    Also bump the version in the SEO and agent discovery metadata: the JSON-LD `softwareVersion` and `version` fields and the footer in `site/index.html`, "Current release" in `site/llms.txt`, `version` in `site/.well-known/ai-catalog.json`, and the opening paragraph and "Slabs at a glance" table in `docs/src/introduction.md`. Run `git grep -n 'OLD_VERSION' -- site docs/src docs/scripts` to catch stragglers; the only expected hit is the archived-release list in `docs/src/introduction.md`.
-3. Refresh the actions pinned in the workflows that `slabs new app` and `slabs deploy init --target fly` write. Every app created from this release starts with these hashes, so they should be current when it ships. For each `CI_USES_*` const in `crates/slabs-cli/src/main.rs`, find the newest tag in the same major version (`superfly/flyctl-actions` tags have no `v` prefix) and resolve it to its commit:
+3. Refresh the actions pinned in the workflows that `slabs new app` and `slabs deploy init --target fly` write. Every app created from this release starts with these hashes, so they should be current when it ships. A pin one major behind also makes Dependabot open a pull request in every new app on its first push. For each `CI_USES_*` const in `crates/slabs-cli/src/main.rs`, find the newest tag, including a new major version, and resolve it to its commit:
 
    ```bash
-   gh api repos/actions/checkout/git/matching-refs/tags/v7. --paginate --jq '.[].ref'
-   gh api repos/actions/checkout/commits/v7.0.1 --jq .sha
+   gh api repos/docker/build-push-action/git/matching-refs/tags/v --paginate --jq '.[].ref' | sort -V | tail -1
+   gh api repos/docker/build-push-action/commits/v7.4.0 --jq .sha
    ```
 
-   An action that this repository's workflows also use stays on the same major as `.github/workflows/`. When Dependabot moves one here to a new major, move its const too; `generated_checkout_follows_this_repositorys_major_version` fails while the `actions/checkout` majors differ.
+   `superfly/flyctl-actions` dropped the `v` prefix after `v1.4`, so match `tags/1` there, or the next major, instead of `tags/v`.
+
+   Before moving an action to a new major, read its release notes for removed inputs, changed defaults, and a higher minimum runner version, and fix the generated workflow if it relies on any of them. Say in `CHANGELOG.md` what the move changes for apps, such as the Actions Runner version that self-hosted runners need.
+
+   An action that this repository's workflows also use, such as `actions/checkout`, stays on the major that `.github/workflows/` uses. Its new major arrives here first through Dependabot, and the const follows; `generated_checkout_follows_this_repositorys_major_version` fails while the `actions/checkout` majors differ.
 
    Point `dtolnay/rust-toolchain` at the head of its `stable` branch (`gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha`), in `CI_USES_RUST_TOOLCHAIN` and in every workflow under `.github/workflows/`. Dependabot cannot bump it, because the action publishes no release tags. Copy the new hashes into the workflow example in `docs/src/getting-started/development.md` and run `sh docs/scripts/sync-crate-docs.sh`; the `development_guide_shows_the_generated_ci_workflow` test fails until the two match.
 
