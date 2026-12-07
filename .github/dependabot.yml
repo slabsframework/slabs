@@ -29,3 +29,17 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+    # Under lockfile-only, Dependabot still tries a release outside the
+    # Cargo.toml range, cannot write it, and fails the whole run. List each
+    # breaking release of a direct dependency here until the upgrade is done
+    # by hand, then drop the entry. A failed "Dependabot Updates" run that
+    # reports "No files changed!" means a new one needs adding.
+    ignore:
+      - dependency-name: base64
+        versions: [">= 0.23"]
+      - dependency-name: hmac
+        versions: [">= 0.13"]
+      - dependency-name: rand_core
+        versions: [">= 0.7"]
+      - dependency-name: sha2
+        versions: [">= 0.11"]
