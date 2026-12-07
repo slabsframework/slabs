@@ -87,7 +87,7 @@ pub fn set_theme_cookie(auth: &Auth, jar: CookieJar, theme: Theme) -> SlabResult
     let cookie = auth.sign_cookie(
         THEME_COOKIE_NAME,
         theme.as_str(),
-        std::time::Duration::from_secs(365 * 24 * 3600),
+        std::time::Duration::from_hours(365 * 24),
     )?;
     Ok(jar.add(cookie))
 }

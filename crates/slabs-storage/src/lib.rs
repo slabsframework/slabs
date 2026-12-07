@@ -2343,7 +2343,7 @@ mod image_tests {
         assert_eq!(reports.usage_bytes().await.unwrap(), 5);
         assert_eq!(other.usage_bytes().await.unwrap(), 10);
 
-        clock.advance(std::time::Duration::from_secs(10 * 86_400));
+        clock.advance(std::time::Duration::from_hours(10 * 24));
         let b3 = reports
             .put("c.txt", Some("text/plain"), Bytes::from_static(b"123"))
             .await

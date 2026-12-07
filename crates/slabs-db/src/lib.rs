@@ -67,7 +67,7 @@ use slabs_core::{SlabError, SlabResult};
 use sqlx::{
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    Sqlite, SqlitePool, Transaction,
+    AssertSqlSafe, SqlSafeStr, Sqlite, SqlitePool, Transaction,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -1236,15 +1236,20 @@ impl SqliteAdapter {
     /// Ensures an existing `SQLite` system table has `column` (adding it if absent).
     async fn ensure_sqlite_column(
         &self,
-        table: &str,
-        column: &str,
-        column_def: &str,
+        table: &'static str,
+        column: &'static str,
+        column_def: &'static str,
     ) -> SlabResult<()> {
+        // `table`, `column`, and `column_def` are framework literals, never request data.
         let query = format!("SELECT name FROM pragma_table_info('{table}')");
-        let cols: Vec<(String,)> = sqlx::query_as(&query).fetch_all(&self.write_pool).await?;
+        let cols: Vec<(String,)> = sqlx::query_as(AssertSqlSafe(query))
+            .fetch_all(&self.write_pool)
+            .await?;
         if !cols.is_empty() && !cols.iter().any(|(name,)| name == column) {
             let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
-            sqlx::raw_sql(&alter).execute(&self.write_pool).await?;
+            sqlx::raw_sql(AssertSqlSafe(alter))
+                .execute(&self.write_pool)
+                .await?;
         }
         Ok(())
     }
@@ -1398,7 +1403,8 @@ impl SqliteAdapter {
             return Ok(());
         }
         let mut tx = self.begin().await?;
-        sqlx::raw_sql(&sql).execute(&mut *tx).await?;
+        // The file is the application's own migration or schema SQL, not request data.
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1549,8 +1555,9 @@ impl SqliteAdapter {
             ));
         }
 
+        // Callers pass static queries from their own source (tests and `slabs check --explain`).
         let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
-        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&explain_sql)
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(AssertSqlSafe(explain_sql))
             .fetch_all(self.reader())
             .await?;
         Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
@@ -1569,7 +1576,9 @@ impl SqliteAdapter {
             ));
         }
 
-        let _stmt = sqlx::Executor::prepare(self.reader(), trimmed).await?;
+        // Prepared only, never executed. Callers pass static queries from their own source.
+        let _stmt =
+            sqlx::Executor::prepare(self.reader(), AssertSqlSafe(trimmed).into_sql_str()).await?;
         Ok(())
     }
 }
@@ -2851,7 +2860,7 @@ mod tests {
 
         // Re-executing dump_schema_sql() + init_system_tables() into a fresh DB succeeds cleanly
         let fresh = Db::connect("sqlite::memory:").await.unwrap();
-        sqlx::raw_sql(&domain_sql)
+        sqlx::raw_sql(AssertSqlSafe(domain_sql))
             .execute(fresh.writer())
             .await
             .unwrap();

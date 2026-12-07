@@ -30,7 +30,7 @@ All 16 crates live under `crates/` and share one workspace version in the root [
 
 ## Local setup
 
-Install the pinned Rust toolchain (1.85+), standalone Tailwind CSS v4 binary, and `cargo-nextest` with [mise](https://mise.jdx.dev/):
+Install the pinned Rust toolchain (1.94+), standalone Tailwind CSS v4 binary, and `cargo-nextest` with [mise](https://mise.jdx.dev/):
 
 ```bash
 mise install

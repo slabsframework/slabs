@@ -66,7 +66,7 @@ If you want `rustc` to verify SQL column types and bind types at compile time, o
 In your app's `Cargo.toml`, add `"macros"` to the `sqlx` feature list:
 
 ```toml
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "sqlite",

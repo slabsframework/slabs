@@ -1749,7 +1749,7 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        clock.advance(Duration::from_secs(15 * 86_400));
+        clock.advance(Duration::from_hours(15 * 24));
         let purged = webhooks.purge_deliveries_older_than(14).await.unwrap();
         assert_eq!(purged, 2);
         assert!(webhooks

@@ -908,7 +908,7 @@ mod tests {
         assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
 
         // Advancing 31 days resets quotas and allows purge_older_than(30) to remove all 3 old rows.
-        clock.advance(Duration::from_secs(31 * 86_400));
+        clock.advance(Duration::from_hours(31 * 24));
         assert!(mailer.check_quota(Some("scope_a"), false).await.unwrap());
         let purged = mailer.purge_older_than(30).await.unwrap();
         assert_eq!(purged, 3);

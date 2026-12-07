@@ -2273,7 +2273,7 @@ mod tests {
             .issue_magic_link("lock@example.com", "sign_in", 30)
             .await
             .unwrap();
-        clock.advance(StdDuration::from_secs(16 * 60));
+        clock.advance(StdDuration::from_mins(16));
         let ok = rotated
             .consume_magic_link("lock@example.com", "sign_in", &fresh.code)
             .await
@@ -2567,7 +2567,7 @@ mod tests {
         );
 
         // Two days later the one-day token has expired but is still stored.
-        clock.advance(StdDuration::from_secs(2 * 24 * 60 * 60));
+        clock.advance(StdDuration::from_hours(2 * 24));
         assert_eq!(
             auth.count_active_access_tokens("usr_target").await.unwrap(),
             2

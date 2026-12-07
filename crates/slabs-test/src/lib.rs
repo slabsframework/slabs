@@ -1058,12 +1058,9 @@ mod tests {
     use slabs_core::SlabResult;
 
     fn empty_migrator() -> Migrator {
-        Migrator {
-            migrations: std::borrow::Cow::Borrowed(&[]),
-            ignore_missing: true,
-            locking: true,
-            no_tx: false,
-        }
+        let mut migrator = Migrator::with_migrations(Vec::new());
+        migrator.set_ignore_missing(true);
+        migrator
     }
 
     async fn whoami(
@@ -1254,7 +1251,7 @@ mod tests {
         app.get_with_cookie("/whoami", &cookie).await.assert_ok();
 
         // Advance 8 days: 7-day session expires.
-        app.advance_time(Duration::from_secs(8 * 24 * 3600));
+        app.advance_time(Duration::from_hours(8 * 24));
         app.get_with_cookie("/whoami", &cookie)
             .await
             .assert_unauthorized();
