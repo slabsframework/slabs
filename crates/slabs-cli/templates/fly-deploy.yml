@@ -1,0 +1,92 @@
+# Deploys `{app}` to Fly.io after CI passes on main.
+#
+# The image builds on the GitHub runner and Fly.io only releases it. Fly.io's
+# shared remote builder throttles long Rust compiles: after a Cargo.lock
+# change, a build there took 42 minutes, against about 4 minutes here.
+#
+# One-time setup:
+#   fly apps create {app}
+#   fly secrets set --app {app} SLABS_SECRET_KEY="$(openssl rand -hex 32)"
+#   fly tokens create deploy --app {app}
+# Save the token as the FLY_API_TOKEN repository secret.
+
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  # A manual run deploys the newest commit on the branch you pick, without
+  # waiting for CI.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # On workflow_run events, github.sha is the newest commit on the default
+    # branch. Deploying only when CI's commit matches it means a late CI
+    # result, or a re-run of an old one, never releases an older commit.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_sha == github.sha)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    # Deploys run one at a time and never cancel a release halfway.
+    concurrency:
+      group: fly-deploy-{app}
+      cancel-in-progress: false
+    env:
+      FLY_APP: {app}
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      IMAGE: registry.fly.io/{app}:${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: {CI_USES_CHECKOUT}
+        with:
+          ref: ${{ env.SHA }}
+      - uses: {CI_USES_SETUP_FLYCTL}
+
+      # Only the steps that call flyctl get the deploy token.
+      - name: Log in to the Fly.io registry
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: flyctl auth docker
+
+      - uses: {CI_USES_SETUP_BUILDX}
+      - name: Build and push the image
+        timeout-minutes: 30
+        uses: {CI_USES_BUILD_PUSH}
+        with:
+          context: .
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE }}
+          labels: GH_SHA=${{ env.SHA }}
+          build-args: SLABS_GIT_SHA=${{ env.SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # SQLite allows one writer, so the old machine stops before the new one
+      # starts, and the first deploy creates a single machine.
+      - name: Release the image
+        timeout-minutes: 10
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: flyctl deploy --app "$FLY_APP" --image "$IMAGE" --strategy immediate --ha=false
+
+      - name: Check that production runs the new commit
+        timeout-minutes: 5
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          live="$(flyctl image show --app "$FLY_APP" --json | jq -r '.[].Tag' | sort -u)"
+          if [ "$live" != "$SHA" ]; then
+            echo "::error::$FLY_APP runs ${live//$'\n'/, } instead of $SHA."
+            exit 1
+          fi
+          curl -fsS --retry 6 --retry-delay 5 --retry-all-errors "https://$FLY_APP.fly.dev/health/ready"

@@ -30,7 +30,8 @@
 //!   `.dockerignore`, `SLABS_ENV`/`SLABS_SECRET_KEY`, and run the static security scan summary.
 //! - `slabs deploy init --target <kamal|fly|vps>`: generate zero-downtime `SQLite` + `Litestream`
 //!   deployment templates for `Kamal` 2, `Fly.io`, or a bare Linux VPS with `Caddy` and hardened
-//!   `systemd`.
+//!   `systemd`. The `Fly.io` target also writes a GitHub Actions workflow that builds the image
+//!   on the runner and releases it on `Fly.io`.
 //! - `slabs db migrate --database-url <url> [--no-dump]`: apply SQL migrations in
 //!   `<app_dir>/migrations` for `SQLite` and refresh `<app_dir>/schema.sql` locally.
 //! - `slabs db dump-schema [--database-url <url>]`: write `<app_dir>/schema.sql` deterministically
@@ -382,6 +383,7 @@ enum NewKind {
 #[derive(Subcommand, Debug)]
 enum DeployAction {
     /// Generate `SQLite` + `Litestream` deployment configuration files for `kamal`, `fly`, or `vps`
+    /// (`fly` also writes `.github/workflows/deploy.yml`)
     Init {
         /// Deployment target platform
         #[arg(long, value_enum)]
@@ -791,6 +793,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let created = scaffold_deploy(&cli.app_dir, &app_name, target, force)?;
                 for path in created {
                     println!("Created deployment template: {}", path.display());
+                }
+                if target == DeployTarget::Fly {
+                    println!(
+                        "Next: run `fly tokens create deploy --app {app_name}` and save the token as the FLY_API_TOKEN repository secret so .github/workflows/deploy.yml can deploy."
+                    );
                 }
             }
         },
@@ -2153,6 +2160,14 @@ const CI_USES_INSTALL_ACTION: &str =
     "taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16";
 const CI_USES_UPLOAD_ARTIFACT: &str =
     "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2";
+// The Fly.io deploy workflow that `slabs deploy init --target fly` writes uses
+// CI_USES_CHECKOUT and these, pinned and refreshed the same way.
+const CI_USES_SETUP_FLYCTL: &str =
+    "superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6";
+const CI_USES_SETUP_BUILDX: &str =
+    "docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0";
+const CI_USES_BUILD_PUSH: &str =
+    "docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2";
 
 const APP_DEPENDABOT_YML: &str = r#"version: 2
 updates:
@@ -3235,51 +3250,51 @@ fn scaffold_deploy(
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_app_name(app_name)?;
     let db_name = infer_package_name(app_dir).unwrap_or_else(|_| app_name.to_string());
-    let mut created = Vec::new();
-    match target {
-        DeployTarget::Kamal => {
-            let path = app_dir.join("config/deploy.yml");
-            write_deploy_file(&path, &render_kamal_config(app_name, &db_name), force)?;
-            created.push(path);
+    let files = match target {
+        DeployTarget::Kamal => vec![(
+            app_dir.join("config/deploy.yml"),
+            render_kamal_config(app_name, &db_name),
+        )],
+        DeployTarget::Fly => vec![
+            (
+                app_dir.join("fly.toml"),
+                render_fly_config(app_name, &db_name),
+            ),
+            (
+                app_dir.join(".github/workflows/deploy.yml"),
+                render_fly_deploy_workflow(app_name),
+            ),
+        ],
+        DeployTarget::Vps => vec![
+            (
+                app_dir.join("deploy/Caddyfile"),
+                render_vps_caddyfile(app_name),
+            ),
+            (
+                app_dir.join(format!("deploy/{app_name}.service")),
+                render_vps_systemd_unit(app_name, &db_name),
+            ),
+        ],
+    };
+    // Check every file before writing any, so a refusal never leaves a half-written set.
+    if !force {
+        if let Some((path, _)) = files.iter().find(|(path, _)| path.exists()) {
+            return Err(format!(
+                "deployment file already exists (pass `--force` to overwrite): {}",
+                path.display()
+            )
+            .into());
         }
-        DeployTarget::Fly => {
-            let path = app_dir.join("fly.toml");
-            write_deploy_file(&path, &render_fly_config(app_name, &db_name), force)?;
-            created.push(path);
+    }
+    let mut created = Vec::with_capacity(files.len());
+    for (path, content) in files {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        DeployTarget::Vps => {
-            let caddy_path = app_dir.join("deploy/Caddyfile");
-            let service_path = app_dir.join(format!("deploy/{app_name}.service"));
-            write_deploy_file(&caddy_path, &render_vps_caddyfile(app_name), force)?;
-            write_deploy_file(
-                &service_path,
-                &render_vps_systemd_unit(app_name, &db_name),
-                force,
-            )?;
-            created.push(caddy_path);
-            created.push(service_path);
-        }
+        fs::write(&path, content)?;
+        created.push(path);
     }
     Ok(created)
-}
-
-fn write_deploy_file(
-    path: &Path,
-    content: &str,
-    force: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if path.exists() && !force {
-        return Err(format!(
-            "deployment file already exists (pass `--force` to overwrite): {}",
-            path.display()
-        )
-        .into());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
 }
 
 fn render_kamal_config(app: &str, db_name: &str) -> String {
@@ -3398,6 +3413,20 @@ kill_timeout = "20s"
     path = "/health/ready"
 "#
     )
+}
+
+/// GitHub Actions workflow that builds the image on the runner and releases it on Fly.io.
+/// The template lives in its own file because its `${{ }}` expressions would need doubled
+/// braces inside `format!`.
+const FLY_DEPLOY_WORKFLOW: &str = include_str!("../templates/fly-deploy.yml");
+
+fn render_fly_deploy_workflow(app: &str) -> String {
+    FLY_DEPLOY_WORKFLOW
+        .replace("{app}", app)
+        .replace("{CI_USES_CHECKOUT}", CI_USES_CHECKOUT)
+        .replace("{CI_USES_SETUP_FLYCTL}", CI_USES_SETUP_FLYCTL)
+        .replace("{CI_USES_SETUP_BUILDX}", CI_USES_SETUP_BUILDX)
+        .replace("{CI_USES_BUILD_PUSH}", CI_USES_BUILD_PUSH)
 }
 
 fn render_vps_caddyfile(app: &str) -> String {
@@ -12211,6 +12240,8 @@ slabs deploy init --target fly
 slabs deploy init --target vps
 ```
 
+On Fly.io, build the image in CI, not on Fly.io's builder. `slabs deploy init --target fly` also writes `.github/workflows/deploy.yml`, which builds the image on a GitHub runner after CI passes on `main`, pushes `registry.fly.io/<app>:<sha>` with `SLABS_GIT_SHA` set, releases it with `flyctl deploy --image`, and checks that Fly.io runs the new commit. A `Cargo.lock` change recompiles every dependency, and Fly.io's builders are too slow for it: on 2026-12-07 one build took 42 minutes on the shared remote builder (8 shared CPUs with a combined baseline of 0.5 CPU, 7.35 of them throttled), and the Depot builder was still compiling after 28 minutes. The same build took about 4 minutes on a GitHub runner, and the full deploy about 5. Save a `fly tokens create deploy --app <app>` token as the `FLY_API_TOKEN` repository secret, and delete any other workflow that runs `flyctl deploy` on push.
+
 Always tag Docker images with the immutable git commit SHA (never `:latest`) and pass `SLABS_GIT_SHA` so metrics and incidents report the exact deployed revision:
 
 ```bash
@@ -12962,9 +12993,15 @@ ENV SLABS_ENV=development
         assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, false).is_err());
         assert!(scaffold_deploy(&tmp, "my-app", DeployTarget::Kamal, true).is_ok());
 
-        // Fly (SQLite)
+        // Fly (SQLite + GitHub Actions deploy workflow)
         let fly_files = scaffold_deploy(&tmp, "my-app", DeployTarget::Fly, false).unwrap();
-        assert_eq!(fly_files.len(), 1);
+        assert_eq!(
+            fly_files,
+            vec![
+                tmp.join("fly.toml"),
+                tmp.join(".github/workflows/deploy.yml")
+            ]
+        );
         let fly = fs::read_to_string(tmp.join("fly.toml")).unwrap();
         assert!(fly.contains("path = \"/health/ready\""));
         assert!(fly.contains("kill_signal = \"SIGTERM\""));
@@ -13010,6 +13047,91 @@ ENV SLABS_ENV=development
         assert!(custom_kamal.contains("DATABASE_URL: sqlite:///data/beacon.db?mode=rwc"));
         let _ = fs::remove_dir_all(&custom);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fly_deploy_workflow_builds_on_the_runner_after_ci_passes() {
+        let tmp = temp_test_dir("fly_deploy_workflow");
+        let app_dir = tmp.join("demo_app");
+        scaffold_app("demo_app", &app_dir).unwrap();
+        scaffold_deploy(&app_dir, "demo-app", DeployTarget::Fly, false).unwrap();
+        let workflow = fs::read_to_string(app_dir.join(".github/workflows/deploy.yml")).unwrap();
+
+        // `workflow_run` matches workflows by name, so it must name the generated CI workflow.
+        let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
+        let ci_name = ci
+            .lines()
+            .find_map(|line| line.strip_prefix("name: "))
+            .unwrap();
+        assert!(workflow.contains(&format!("workflows: [{ci_name}]")));
+        assert!(workflow.contains("types: [completed]"));
+        assert!(workflow.contains("branches: [main]"));
+        assert!(workflow.contains("workflow_dispatch:"));
+        assert!(workflow.contains("github.event.workflow_run.conclusion == 'success'"));
+        assert!(workflow.contains("github.event.workflow_run.event == 'push'"));
+        assert!(workflow.contains("github.event.workflow_run.head_sha == github.sha"));
+
+        assert_workflow_actions_pinned(
+            &workflow,
+            &[
+                CI_USES_CHECKOUT,
+                CI_USES_SETUP_FLYCTL,
+                CI_USES_SETUP_BUILDX,
+                CI_USES_BUILD_PUSH,
+            ],
+        );
+        assert!(workflow.contains("cache-from: type=gha\n"));
+        assert!(workflow.contains("cache-to: type=gha,mode=max\n"));
+        assert!(workflow.contains("provenance: false"));
+        assert!(workflow.contains("sbom: false"));
+        assert!(workflow.contains("run: flyctl auth docker"));
+        assert!(workflow.contains(
+            "IMAGE: registry.fly.io/demo-app:${{ github.event.workflow_run.head_sha || github.sha }}"
+        ));
+        assert!(workflow.contains("labels: GH_SHA=${{ env.SHA }}"));
+        assert!(workflow.contains("build-args: SLABS_GIT_SHA=${{ env.SHA }}"));
+        assert!(workflow.contains("timeout-minutes: 30\n        uses: docker/build-push-action@"));
+        assert!(workflow.contains(
+            "timeout-minutes: 10\n        env:\n          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}\n        run: flyctl deploy --app \"$FLY_APP\" --image \"$IMAGE\" --strategy immediate"
+        ));
+        assert!(workflow.contains("flyctl image show --app \"$FLY_APP\" --json"));
+        assert!(workflow.contains("--retry-all-errors \"https://$FLY_APP.fly.dev/health/ready\""));
+        assert!(workflow.contains("group: fly-deploy-demo-app\n      cancel-in-progress: false"));
+        assert!(!workflow.contains("{app}"));
+        assert!(!workflow.contains("{CI_USES_"));
+        assert!(!workflow.contains('\t'));
+
+        // The deploy token belongs to the three flyctl steps, never to the job.
+        let token_lines: Vec<&str> = workflow
+            .lines()
+            .filter(|line| line.contains("FLY_API_TOKEN: "))
+            .collect();
+        assert_eq!(token_lines.len(), 3);
+        assert!(token_lines
+            .iter()
+            .all(|line| *line == "          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}"));
+
+        // An existing workflow blocks the whole target without `--force`, and nothing is written.
+        let fresh = temp_test_dir("fly_deploy_workflow_force");
+        fs::create_dir_all(fresh.join(".github/workflows")).unwrap();
+        fs::write(fresh.join(".github/workflows/deploy.yml"), "custom\n").unwrap();
+        let err = scaffold_deploy(&fresh, "demo-app", DeployTarget::Fly, false).unwrap_err();
+        assert!(err.to_string().contains(".github/workflows/deploy.yml"));
+        assert!(!fresh.join("fly.toml").exists());
+        assert_eq!(
+            fs::read_to_string(fresh.join(".github/workflows/deploy.yml")).unwrap(),
+            "custom\n"
+        );
+        scaffold_deploy(&fresh, "demo-app", DeployTarget::Fly, true).unwrap();
+        assert!(fresh.join("fly.toml").is_file());
+        assert!(
+            fs::read_to_string(fresh.join(".github/workflows/deploy.yml"))
+                .unwrap()
+                .contains("name: Deploy")
+        );
+
+        let _ = fs::remove_dir_all(&fresh);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -13367,7 +13489,22 @@ ENV SLABS_ENV=development
     /// Asserts that every action in a generated workflow runs from a full
     /// commit hash, with its version in a trailing comment.
     fn assert_ci_actions_pinned(ci: &str) {
-        let uses: Vec<&str> = ci
+        assert_workflow_actions_pinned(
+            ci,
+            &[
+                CI_USES_CHECKOUT,
+                CI_USES_RUST_TOOLCHAIN,
+                CI_USES_INSTALL_ACTION,
+                CI_USES_UPLOAD_ARTIFACT,
+            ],
+        );
+        assert!(ci.contains("          tool: nextest\n"));
+    }
+
+    /// Asserts that a workflow uses exactly `expected`, in order, each from a full
+    /// commit hash with its version in a trailing comment.
+    fn assert_workflow_actions_pinned(workflow: &str, expected: &[&str]) {
+        let uses: Vec<&str> = workflow
             .lines()
             .filter_map(|line| {
                 let line = line.trim_start();
@@ -13375,15 +13512,7 @@ ENV SLABS_ENV=development
                     .or_else(|| line.strip_prefix("uses: "))
             })
             .collect();
-        assert_eq!(
-            uses,
-            [
-                CI_USES_CHECKOUT,
-                CI_USES_RUST_TOOLCHAIN,
-                CI_USES_INSTALL_ACTION,
-                CI_USES_UPLOAD_ARTIFACT,
-            ]
-        );
+        assert_eq!(uses, expected);
         for action in uses {
             let (_, pin) = action.split_once('@').unwrap();
             let (sha, version) = pin.split_once(" # ").unwrap();
@@ -13391,7 +13520,6 @@ ENV SLABS_ENV=development
             assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{action}");
             assert!(!version.is_empty(), "{action}");
         }
-        assert!(ci.contains("          tool: nextest\n"));
     }
 
     fn assert_dependabot_watches_actions(app_dir: &Path) {

@@ -57,6 +57,8 @@ slabs deploy init --target fly
 slabs deploy init --target vps
 ```
 
+On Fly.io, build the image in CI, not on Fly.io's builder. `slabs deploy init --target fly` also writes `.github/workflows/deploy.yml`, which builds the image on a GitHub runner after CI passes on `main`, pushes `registry.fly.io/<app>:<sha>` with `SLABS_GIT_SHA` set, releases it with `flyctl deploy --image`, and checks that Fly.io runs the new commit. A `Cargo.lock` change recompiles every dependency, and Fly.io's builders are too slow for it: on 2026-12-07 one build took 42 minutes on the shared remote builder (8 shared CPUs with a combined baseline of 0.5 CPU, 7.35 of them throttled), and the Depot builder was still compiling after 28 minutes. The same build took about 4 minutes on a GitHub runner, and the full deploy about 5. Save a `fly tokens create deploy --app <app>` token as the `FLY_API_TOKEN` repository secret, and delete any other workflow that runs `flyctl deploy` on push.
+
 Always tag Docker images with the immutable git commit SHA (never `:latest`) and pass `SLABS_GIT_SHA` so metrics and incidents report the exact deployed revision:
 
 ```bash
