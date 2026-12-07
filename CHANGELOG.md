@@ -4,6 +4,15 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.5] - 2026-12-07
+
+### Added
+
+- **Mechanism-agnostic scoping primitives (`slabs-cache`, `slabs-realtime`, `slabs-webhooks`, `slabs-storage`, `slabs-http`, `slabs-framework`):** Added `AppCtx::scoped(scope)` -> `ScopedCtx` (re-exported in `slabs::prelude::*`) along with `.scoped(scope)` on `Cache` (`ScopedCache` with collision-free length-prefixed keys and `clear_scope`), `Realtime` (`ScopedRealtime`), `Webhooks` (`ScopedWebhooks`, `list_for_scope`, `delete_for_scope_in_tx`), and `Storage` (`ScopedStorage`, `delete_scoped`, and `put_resized_image_scoped` behind `features = ["images"]`). Works with any tenancy architecture (shared-DB row column, URL prefix, subdomain, or database-per-tenant) while leaving unscoped APIs untouched for single-tenant apps.
+- **Signed cookie removal helper (`slabs-auth`):** Added `Auth::clear_cookie(name)` matching `Auth::sign_cookie` attributes (`Path=/`, `HttpOnly`, `SameSite=Lax`, `Secure`, `Max-Age=0`).
+- **Stateful test client and multi-cookie helpers (`slabs-test`):** Added `TestApp::client()` -> `TestClient` (persisting `Set-Cookie` headers, applying removals, and attaching default headers such as `Host`) plus `TestResponse::cookie(name)`, `TestResponse::cookie_value(name)`, and `TestResponse::cookies()`.
+- **Opt-in row-level tenancy guardrail (`slabs-cli`, `docs`):** Added optional `[package.metadata.slabs.tenancy]` (`column`, optional `tables`, `extra_tables`, `exempt_tables`) in `slabs check` to flag unscoped `SELECT`/`WITH`/`UPDATE`/`DELETE` queries on tenant-scoped tables in non-`.public()` slabs (`unscoped-tenant-query`, with per-query `// slabs:allow-unscoped: <reason>` opt-out), added `organization_id`/`workspace_id`/`tenant_id`/`organization_members` to `possible-idor` scoping identifiers, and added the pattern-neutral `digging-deeper/multi-tenancy.md` guide (`slabs docs read multi-tenancy`).
+
 ## [0.15.4] - 2026-12-07
 
 ### Added
