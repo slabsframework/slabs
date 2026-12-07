@@ -35,6 +35,7 @@ Read any topic directly with `slabs docs read <topic>` or open the files below.
 ## Digging Deeper
 
 - `digging-deeper/transactions-and-jobs.md`: Write an atomic transaction with a background job
+- `digging-deeper/multi-tenancy.md`: Multi-tenancy primitives
 - `digging-deeper/incidents-and-performance.md`: Track incidents, bug reports, and performance
 
 ## Security

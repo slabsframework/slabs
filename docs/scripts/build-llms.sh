@@ -86,6 +86,7 @@ emit_section "Database" \
 
 emit_section "Digging Deeper" \
     "digging-deeper/transactions-and-jobs.md" \
+    "digging-deeper/multi-tenancy.md" \
     "digging-deeper/incidents-and-performance.md"
 
 emit_section "Security" \

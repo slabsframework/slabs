@@ -30,6 +30,7 @@
 # Digging Deeper
 
 - [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md)
+- [Multi-tenancy primitives](digging-deeper/multi-tenancy.md)
 - [Incidents and performance](digging-deeper/incidents-and-performance.md)
 
 # Security

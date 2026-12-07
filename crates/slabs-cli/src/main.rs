@@ -3585,10 +3585,12 @@ async fn run_selective_slabs_check(
     let mut report = SecurityReport::default();
     for slab in slabs {
         let pkg_name = infer_package_name_raw(&slab.crate_dir.join("Cargo.toml"));
-        scan_rust_file(
+        let tenancy = TenancyConfig::load(&slab.crate_dir);
+        scan_rust_file_with_tenancy(
             &slab.file,
             FileArea::Slabs,
             pkg_name.as_deref(),
+            tenancy.as_ref(),
             &mut report,
         )?;
     }
@@ -5785,6 +5787,10 @@ fn rule_guidance(rule: &str) -> (&'static str, &'static str) {
             "scope the query by `session.user_id` / tenant ownership (or add `// slabs:allow-unscoped: <reason>`)",
             "authentication",
         ),
+        "unscoped-tenant-query" => (
+            "filter this tenant-table query by the configured tenant column (or add `// slabs:allow-unscoped: <reason>` right above the query)",
+            "multi-tenancy",
+        ),
         "missing-auth-guard" => (
             "call `ctx.auth.require_session(&jar).await?` (or `require_admin` / `require_auth`) on line 1, or mark the route `.public()`",
             "authentication",
@@ -5995,11 +6001,18 @@ fn scan_security(
         }
 
         let mut slab_files: Vec<PathBuf> = Vec::new();
+        let tenancy = TenancyConfig::load(&crate_dir);
         for (file, area) in scan_targets {
             if area == FileArea::Slabs {
                 slab_files.push(file.clone());
             }
-            scan_rust_file(&file, area, pkg_name.as_deref(), &mut report)?;
+            scan_rust_file_with_tenancy(
+                &file,
+                area,
+                pkg_name.as_deref(),
+                tenancy.as_ref(),
+                &mut report,
+            )?;
         }
         if !slab_files.is_empty() {
             scan_route_contracts(&crate_dir, &slab_files, &mut report)?;
@@ -6246,10 +6259,240 @@ fn scan_cargo_toml(
 
 const OVERSIZED_SLAB_LINE_LIMIT: usize = 600;
 
+/// Opt-in row-level tenancy guardrail configuration parsed from `[package.metadata.slabs.tenancy]`
+/// in an application's `Cargo.toml` paired with `schema.sql`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TenancyConfig {
+    column: String,
+    tenant_tables: BTreeSet<String>,
+}
+
+struct ParsedTenancyMetadata {
+    column: String,
+    explicit_tables: BTreeSet<String>,
+    extra_tables: BTreeSet<String>,
+    exempt_tables: BTreeSet<String>,
+}
+
+impl TenancyConfig {
+    fn load(crate_dir: &Path) -> Option<Self> {
+        let manifest_path = crate_dir.join("Cargo.toml");
+        let manifest = fs::read_to_string(manifest_path).ok()?;
+        let parsed = parse_tenancy_metadata(&manifest)?;
+
+        let mut tenant_tables = if parsed.explicit_tables.is_empty() {
+            let schema_path = crate_dir.join("schema.sql");
+            fs::read_to_string(schema_path)
+                .map(|sql| discover_tenant_tables_from_schema(&sql, &parsed.column))
+                .unwrap_or_default()
+        } else {
+            parsed.explicit_tables
+        };
+        tenant_tables.extend(parsed.extra_tables);
+        for exempt in &parsed.exempt_tables {
+            tenant_tables.remove(exempt);
+        }
+
+        Some(Self {
+            column: parsed.column,
+            tenant_tables,
+        })
+    }
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let quote = trimmed.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].trim().to_ascii_lowercase())
+}
+
+fn parse_toml_string_array(raw: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '#' {
+            for ch in chars.by_ref() {
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let quote = c;
+            let mut buf = String::new();
+            for ch in chars.by_ref() {
+                if ch == quote {
+                    break;
+                }
+                buf.push(ch);
+            }
+            let clean = buf.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                out.insert(clean);
+            }
+        }
+    }
+    out
+}
+
+fn parse_tenancy_metadata(cargo_toml: &str) -> Option<ParsedTenancyMetadata> {
+    let mut in_section = false;
+    let mut column: Option<String> = None;
+    let mut explicit_tables = BTreeSet::new();
+    let mut extra_tables = BTreeSet::new();
+    let mut exempt_tables = BTreeSet::new();
+
+    let lines: Vec<&str> = cargo_toml.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let header = trimmed.split('#').next().unwrap_or("").trim();
+            in_section = header == "[package.metadata.slabs.tenancy]";
+            idx += 1;
+            continue;
+        }
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        let Some((key, rhs)) = trimmed.split_once('=') else {
+            idx += 1;
+            continue;
+        };
+        let key = key.trim();
+        let mut value = rhs.trim().to_string();
+        if value.starts_with('[') && !value.contains(']') {
+            while idx + 1 < lines.len() {
+                idx += 1;
+                value.push('\n');
+                value.push_str(lines[idx]);
+                if lines[idx].contains(']') {
+                    break;
+                }
+            }
+        }
+        match key {
+            "column" => {
+                if let Some(parsed) = parse_toml_string_literal(&value) {
+                    if !parsed.is_empty() {
+                        column = Some(parsed);
+                    }
+                }
+            }
+            "tables" => explicit_tables.extend(parse_toml_string_array(&value)),
+            "extra_tables" => extra_tables.extend(parse_toml_string_array(&value)),
+            "exempt_tables" => exempt_tables.extend(parse_toml_string_array(&value)),
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let column = column?;
+    Some(ParsedTenancyMetadata {
+        column,
+        explicit_tables,
+        extra_tables,
+        exempt_tables,
+    })
+}
+
+fn discover_tenant_tables_from_schema(schema_sql: &str, column: &str) -> BTreeSet<String> {
+    let mut tables = BTreeSet::new();
+    let col_lower = column.to_ascii_lowercase();
+    for stmt in schema_sql.split(';') {
+        let tokens = tokenize_sql_words(stmt);
+        let upper: Vec<String> = tokens.iter().map(|t| t.to_ascii_uppercase()).collect();
+        let Some(create_pos) = upper.iter().position(|t| t == "CREATE") else {
+            continue;
+        };
+        let mut i = create_pos + 1;
+        if upper.get(i).map(String::as_str) == Some("TEMP")
+            || upper.get(i).map(String::as_str) == Some("TEMPORARY")
+        {
+            i += 1;
+        }
+        if upper.get(i).map(String::as_str) != Some("TABLE") {
+            continue;
+        }
+        i += 1;
+        if upper.get(i).map(String::as_str) == Some("IF")
+            && upper.get(i + 1).map(String::as_str) == Some("NOT")
+            && upper.get(i + 2).map(String::as_str) == Some("EXISTS")
+        {
+            i += 3;
+        }
+        let Some(table_name) = tokens.get(i).and_then(|t| clean_sql_table_ident(t)) else {
+            continue;
+        };
+        let Some(open_paren) = stmt.find('(') else {
+            continue;
+        };
+        let Some(close_paren) = stmt.rfind(')') else {
+            continue;
+        };
+        if close_paren <= open_paren {
+            continue;
+        }
+        let body = &stmt[open_paren + 1..close_paren];
+        let has_col = body.lines().any(|line| {
+            let line = line.split("--").next().unwrap_or("").trim();
+            let first = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                .to_ascii_lowercase();
+            first == col_lower
+        });
+        if has_col {
+            tables.insert(table_name);
+        }
+    }
+    tables
+}
+
+fn sql_mentions_column_ident(sql: &str, column: &str) -> bool {
+    let col_lower = column.to_ascii_lowercase();
+    tokenize_sql_words(sql).into_iter().any(|token| {
+        token.split('.').any(|segment| {
+            let clean = segment
+                .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                .to_ascii_lowercase();
+            clean == col_lower
+        })
+    })
+}
+
+fn query_has_nearby_allow_unscoped(lines: &[&str], query_line: usize) -> bool {
+    let end = query_line.min(lines.len());
+    let start = end.saturating_sub(4);
+    lines[start..end]
+        .iter()
+        .any(|line| line.contains("// slabs:allow-unscoped:"))
+}
+
+#[cfg(test)]
 fn scan_rust_file(
     path: &Path,
     area: FileArea,
     pkg_name: Option<&str>,
+    report: &mut SecurityReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    scan_rust_file_with_tenancy(path, area, pkg_name, None, report)
+}
+
+fn scan_rust_file_with_tenancy(
+    path: &Path,
+    area: FileArea,
+    pkg_name: Option<&str>,
+    tenancy: Option<&TenancyConfig>,
     report: &mut SecurityReport,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let content = fs::read_to_string(path)?;
@@ -6657,6 +6900,47 @@ fn scan_rust_file(
                                     message: "parameterized route queries a domain table without visible ownership/tenant scoping (for example `user_id`, `account_id`, `owner_id`, or `memberships`); verify access control or add `// slabs:allow-unscoped: <reason>`".to_string(),
                                 });
                             }
+                        }
+                    }
+                }
+            }
+
+            // Rule 16: Opt-in row-level tenancy scoping (`unscoped-tenant-query`)
+            if let Some(tenancy) = tenancy {
+                let is_explicit_public = non_test_code.contains(".public()");
+                if !is_explicit_public && !tenancy.tenant_tables.is_empty() {
+                    let sql_queries = extract_sql_queries_from_source(&content, false);
+                    for query in &sql_queries {
+                        let first_word = tokenize_sql_words(&query.sql)
+                            .into_iter()
+                            .next()
+                            .map(|w| w.to_ascii_uppercase())
+                            .unwrap_or_default();
+                        if !matches!(first_word.as_str(), "SELECT" | "WITH" | "UPDATE" | "DELETE") {
+                            continue;
+                        }
+                        if sql_mentions_column_ident(&query.sql, &tenancy.column)
+                            || query_has_nearby_allow_unscoped(&lines, query.line)
+                        {
+                            continue;
+                        }
+                        let (reads, writes) =
+                            extract_tables_from_sql_queries(std::slice::from_ref(query));
+                        if let Some(table) = reads
+                            .iter()
+                            .chain(writes.iter())
+                            .find(|t| tenancy.tenant_tables.contains(&t.to_ascii_lowercase()))
+                        {
+                            report.findings.push(SecurityFinding {
+                                severity: Severity::Error,
+                                rule: "unscoped-tenant-query",
+                                file: path.to_path_buf(),
+                                line: query.line,
+                                message: format!(
+                                    "authenticated slab queries tenant-scoped table `{table}` without `{}` predicate; scope the query or add `// slabs:allow-unscoped: <reason>` above it",
+                                    tenancy.column
+                                ),
+                            });
                         }
                     }
                 }
@@ -7238,12 +7522,16 @@ fn sql_mentions_scoping_ident(sql: &str) -> bool {
     const SCOPING_IDENTS: &[&str] = &[
         "user_id",
         "account_id",
+        "organization_id",
+        "workspace_id",
+        "tenant_id",
         "owner_id",
         "creator_id",
         "author_id",
         "assignee_id",
         "member_id",
         "memberships",
+        "organization_members",
         "accesses",
         "upload_owners",
     ];
@@ -14722,6 +15010,179 @@ async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok((
             resolve_bombadil_spec(&tmp, Some(Path::new("tests/bombadil/beacon.ts"))).unwrap(),
             beacon_spec
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opt_in_tenancy_guardrail_flags_unscoped_queries_only_when_configured() {
+        let tmp = temp_test_dir("tenancy_guardrail");
+        fs::create_dir_all(tmp.join("slabs/monitors")).unwrap();
+
+        fs::write(
+            tmp.join("schema.sql"),
+            r"
+CREATE TABLE organizations (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE monitors (
+    id TEXT PRIMARY KEY NOT NULL,
+    organization_id TEXT NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE organization_members (
+    organization_id TEXT NOT NULL,
+    user_id TEXT NOT NULL
+);
+",
+        )
+        .unwrap();
+
+        let bad_slab = tmp.join("slabs/monitors/list_monitors.rs");
+        fs::write(
+            &bad_slab,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/monitors", handle) }
+async fn handle(State(ctx): State<AppCtx>, jar: CookieJar) -> SlabResult<()> {
+    let _session = ctx.auth.require_session(&jar).await?;
+    let _rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM monitors ORDER BY id")
+        .fetch_all(ctx.db.reader())
+        .await?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+
+        let good_slab = tmp.join("slabs/monitors/show_monitor.rs");
+        fs::write(
+            &good_slab,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/monitors/{id}", handle) }
+async fn handle(State(ctx): State<AppCtx>, jar: CookieJar) -> SlabResult<()> {
+    let _session = ctx.auth.require_session(&jar).await?;
+    let _row: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM monitors WHERE id = ? AND organization_id = ?")
+            .bind("mon_1")
+            .bind("org_1")
+            .fetch_optional(ctx.db.reader())
+            .await?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+
+        let annotated_slab = tmp.join("slabs/monitors/admin_audit.rs");
+        fs::write(
+            &annotated_slab,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/admin/monitors", handle) }
+async fn handle(State(ctx): State<AppCtx>, jar: CookieJar) -> SlabResult<()> {
+    let _session = ctx.auth.require_admin(&jar).await?;
+    // slabs:allow-unscoped: superadmin cross-tenant audit view
+    let _rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM monitors")
+        .fetch_all(ctx.db.reader())
+        .await?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+
+        let public_slab = tmp.join("slabs/monitors/public_status.rs");
+        fs::write(
+            &public_slab,
+            r#"
+pub fn slab() -> SlabDef { SlabDef::get("/", handle).public() }
+async fn handle(State(ctx): State<AppCtx>) -> SlabResult<()> {
+    let _rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM monitors")
+        .fetch_all(ctx.db.reader())
+        .await?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+
+        // Without [package.metadata.slabs.tenancy], single-tenant apps get zero tenancy errors.
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[lints.rust]\nunsafe_code = \"forbid\"\n",
+        )
+        .unwrap();
+        assert!(TenancyConfig::load(&tmp).is_none());
+
+        // With opt-in [package.metadata.slabs.tenancy], monitors is auto-discovered from schema.sql
+        // while exempt_tables removes organization_members.
+        fs::write(
+            tmp.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[package.metadata.slabs.tenancy]
+column = "organization_id"
+extra_tables = ["slabs_webhooks"]
+exempt_tables = ["organization_members"]
+
+[lints.rust]
+unsafe_code = "forbid"
+"#,
+        )
+        .unwrap();
+
+        let tenancy = TenancyConfig::load(&tmp).expect("tenancy config loaded");
+        assert_eq!(tenancy.column, "organization_id");
+        assert!(tenancy.tenant_tables.contains("monitors"));
+        assert!(tenancy.tenant_tables.contains("slabs_webhooks"));
+        assert!(!tenancy.tenant_tables.contains("organization_members"));
+        assert!(!tenancy.tenant_tables.contains("organizations"));
+
+        let mut bad_report = SecurityReport::default();
+        scan_rust_file_with_tenancy(
+            &bad_slab,
+            FileArea::Slabs,
+            None,
+            Some(&tenancy),
+            &mut bad_report,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "unscoped-tenant-query" && f.severity == Severity::Error)
+                .count(),
+            1,
+            "expected unscoped-tenant-query error: {:?}",
+            bad_report.findings
+        );
+
+        for ok_file in [&good_slab, &annotated_slab, &public_slab] {
+            let mut ok_report = SecurityReport::default();
+            scan_rust_file_with_tenancy(
+                ok_file,
+                FileArea::Slabs,
+                None,
+                Some(&tenancy),
+                &mut ok_report,
+            )
+            .unwrap();
+            assert_eq!(
+                ok_report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == "unscoped-tenant-query")
+                    .count(),
+                0,
+                "expected no tenancy errors for {}: {:?}",
+                ok_file.display(),
+                ok_report.findings
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
