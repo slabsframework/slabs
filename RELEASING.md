@@ -4,8 +4,11 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
 
 ## One-time setup
 
-1. Create an API token on [crates.io/settings/tokens](https://crates.io/settings/tokens) with the `publish-new` and `publish-update` scopes.
-2. Add the token as a repository secret named `CARGO_REGISTRY_TOKEN` in `slabsframework/slabs` (Settings -> Secrets and variables -> Actions), or export it locally in your shell.
+The release workflow publishes with crates.io trusted publishing, so the repository holds no crates.io token. Each run gets a temporary token from crates.io that is revoked when the job ends.
+
+1. For each of the 16 crates, open its settings on crates.io as an owner, add a trusted publisher for GitHub, and enter owner `slabsframework`, repository `slabs`, workflow `release.yml`, and environment `release`.
+2. In `slabsframework/slabs`, the `release` environment (Settings -> Environments) must list at least one required reviewer and allow deployments only from tags matching `v*.*.*`. Without a required reviewer, a pushed tag publishes with no approval.
+3. A crate that has never been published cannot use trusted publishing yet. Publish its first version locally with a personal API token from [crates.io/settings/tokens](https://crates.io/settings/tokens) (scopes `publish-new` and `publish-update`), then add the trusted publisher and revoke the token.
 
 ## Release checklist
 
@@ -44,7 +47,7 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
    git push origin main
    ```
 
-Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies formatting, Clippy, Rustdoc, doctests, and `cargo nextest`, then runs `scripts/publish.sh --publish-only`, which publishes each crate in dependency order and skips versions already on crates.io. When crates.io rate limits a crate with HTTP 429, the script retries it up to 10 times, 60 seconds apart (`PUBLISH_MAX_ATTEMPTS`, `PUBLISH_RETRY_DELAY_SECS`). If the job still fails, rerun it, and it picks up where it stopped. Pushing `main` (and publishing the GitHub Release) triggers [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to deploy `site/` and versioned `docs/` to GitHub Pages.
+Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml). Its `verify` job checks formatting, Clippy, Rustdoc, doctests, and `cargo nextest` with a read-only token. The `publish` job then waits for a reviewer to approve the `release` environment in the workflow run, so open the run and approve it. Only after approval does it get a temporary crates.io token and run `scripts/publish.sh --publish-only`, which publishes each crate in dependency order and skips versions already on crates.io. A last job creates the GitHub Release. To check the workflow without publishing, run it by hand with `dry_run` left on: only the `verify` job runs, ending with `cargo publish --workspace --dry-run`. When crates.io rate limits a crate with HTTP 429, the script retries it up to 10 times, 60 seconds apart (`PUBLISH_MAX_ATTEMPTS`, `PUBLISH_RETRY_DELAY_SECS`). If the job still fails, rerun it, and it picks up where it stopped. Pushing `main` (and publishing the GitHub Release) triggers [`.github/workflows/pages.yml`](.github/workflows/pages.yml) to deploy `site/` and versioned `docs/` to GitHub Pages.
 
 ## Post-release companion updates
 
@@ -53,8 +56,8 @@ Once the new version is live on crates.io, update the reference applications rep
 1. **`slabsframework/reference-apps`:** Upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
 2. **`site/index.html`:** If slab/job counts changed in `slabsframework/reference-apps`, refresh the `#examples` counts in `site/index.html`.
 
-To publish locally instead of via GitHub Actions:
+To publish locally instead of via GitHub Actions, create a short-lived personal API token on crates.io, export it as `CARGO_REGISTRY_TOKEN` in your shell, run the script, and revoke the token afterwards:
 
 ```bash
-CARGO_REGISTRY_TOKEN=cio... mise exec -- sh scripts/publish.sh --publish
+mise exec -- sh scripts/publish.sh --publish
 ```
