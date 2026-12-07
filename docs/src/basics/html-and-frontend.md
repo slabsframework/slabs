@@ -182,7 +182,7 @@ Two `slabs-html` helpers prevent common frontend injection and redirect bugs:
 
 - `json_script("boot-data", &payload)?` serializes structured data into `<script type="application/json" id="boot-data">` and escapes `<`, `>`, `&`, U+2028, and U+2029 so user strings cannot break out of the script tag.
 - `json_ld(&value)?` applies the same escaping to `<script type="application/ld+json">` structured data blocks for search and answer engines.
-- `htmx::redirect(path)` and `htmx::flash_redirect(...)` verify that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Call `safe_return_path(raw, fallback)` to sanitize user-supplied `next` parameters, and `redirect_external(url)` when an endpoint intentionally redirects to another origin.
+- `htmx::redirect(path)`, `htmx::flash_redirect(...)`, and `htmx::flash_redirect_for(...)` verify that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Call `safe_return_path(raw, fallback)` to sanitize user-supplied `next` parameters, and `redirect_external(url)` when an endpoint intentionally redirects to another origin.
 
 ## Progressive rendering with `htmx::is_htmx`
 

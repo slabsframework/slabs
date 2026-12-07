@@ -190,7 +190,7 @@ Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `sl
 - Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. It also rejects requests that carry neither `Sec-Fetch-Site` nor `Origin`. Every browser in the Baseline Widely Available set sends one of them, so such a request comes from an older browser or a non-browser client. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
 - For actions that delete data or change permissions, also require an action token, as described in the next section. For a token bound to another scope, call `html::csrf_token(&ctx.auth, scope)` when rendering and `html::verify_csrf(&ctx.auth, scope, &form.csrf_token)?` on submission.
-- `htmx::redirect(path)` and `htmx::flash_redirect(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
+- `htmx::redirect(path)`, `htmx::flash_redirect(...)`, and `htmx::flash_redirect_for(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
 - `json_script("boot-data", &payload)?` renders `<script type="application/json">` and `json_ld(&value)?` renders `<script type="application/ld+json">`. Both escape `<`, `>`, `&`, U+2028, and U+2029 so user data cannot break out of the script tag.
 - `BlobMeta::into_safe_response(bytes, allow_inline_passive)` and `BlobMeta::into_safe_stream_response(body, allow_inline_passive)` set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Length` (on streamed responses), and force `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
 
@@ -336,30 +336,34 @@ In `staging` and `production`, `AppConfig::validate()` rejects any `SLABS_PREVIO
 
 ## Show one-shot flash banners across redirects
 
-Use `Flash`, `htmx::flash_redirect`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in SQLite.
+Use `Flash`, `htmx::flash_redirect_for`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in SQLite.
 
 `Flash` has four constructors (`Flash::success`, `Flash::info`, `Flash::warning`, `Flash::error`). Slabs serializes the message into an HMAC-signed `slabs_flash` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=60`, and `Secure` when `cookie_secure` is `true`).
 
-In your mutation slab, return `htmx::flash_redirect`. It sets the signed cookie and responds with HTTP `303 See Other` carrying both `Location` and `HX-Redirect`, so plain form posts and HTMX requests follow the redirect identically:
+In your mutation slab, return `htmx::flash_redirect_for`. It sets the signed cookie and picks the redirect from the request headers. An HTMX request gets HTTP `200 OK` with `HX-Redirect` and no `Location`, so HTMX loads the destination as a full page. A plain form post gets HTTP `303 See Other` with `Location`, so the form still works without JavaScript:
 
 ```rust
 // slabs/settings/update_profile.rs
 async fn handle(
     State(ctx): State<AppCtx>,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     SlabForm(input): SlabForm<ProfileForm>,
 ) -> SlabResult<axum::response::Response> {
     let session = ctx.auth.require_session(&jar).await?;
     // ... update profile in SQLite ...
 
-    Ok(htmx::flash_redirect(
+    Ok(htmx::flash_redirect_for(
         &ctx.auth,
+        &headers,
         jar,
         "/settings",
         &Flash::success("Profile updated."),
     ))
 }
 ```
+
+`htmx::flash_redirect(&ctx.auth, jar, path, &flash)` always returns the `303 See Other`. Use it only for forms that never submit through HTMX. Inside an HTMX request, the browser follows the `303` before HTMX reads `HX-Redirect`, and HTMX swaps the whole destination page into the form's target. `htmx::redirect(path)` returns `200 OK` with `HX-Redirect` and no body, so return it only to HTMX requests.
 
 In the destination `GET` slab, call `htmx::take_flash(&ctx.auth, jar)` to verify and clear the cookie in one step, render `html::flash_banner(flash.as_ref())`, and return the updated `jar` alongside your page:
 

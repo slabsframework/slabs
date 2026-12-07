@@ -19,6 +19,7 @@
 //! The [`htmx`] module emits standard `HX-*` headers and `hx-swap-oob` fragments:
 //!
 //! - [`htmx::redirect`] triggers a full same-origin navigation via `HX-Redirect` (sanitized against open redirects).
+//! - [`htmx::flash_redirect_for`] sets a signed flash cookie and redirects with `HX-Redirect` for HTMX requests and `303 See Other` for plain form posts.
 //! - [`redirect_external`] emits an explicit `303 See Other` redirect to an `http://` or `https://` URL.
 //! - [`htmx::with_trigger`] attaches an `HX-Trigger` client event header to a fragment.
 //! - [`htmx::oob`], [`htmx::oob_replace`], and [`htmx::oob_delete`] wrap sanitized out-of-band DOM swaps.
@@ -390,8 +391,11 @@ pub mod htmx {
 
     /// Set a signed [`Flash`] cookie and return `303 See Other` with both `Location` and `HX-Redirect`.
     ///
-    /// Works identically for standard browser form posts and HTMX requests. Falls back to `"/"`
-    /// if `location` is not a safe relative path (blocking open redirects such as `//evil.com`).
+    /// Use this for forms that submit without HTMX. For a slab that HTMX forms submit to, use
+    /// [`flash_redirect_for`]: the browser follows a `303` inside HTMX's request before HTMX reads
+    /// `HX-Redirect`, so HTMX swaps the whole destination page into the form's target. Falls back
+    /// to `"/"` if `location` is not a safe relative path (blocking open redirects such as
+    /// `//evil.com`).
     pub fn flash_redirect(auth: &Auth, jar: CookieJar, location: &str, flash: &Flash) -> Response {
         let jar = set_flash(auth, jar, flash);
         let safe_location = if is_safe_relative_path(location) {
@@ -405,6 +409,28 @@ pub mod htmx {
         headers.insert(header::LOCATION, target.clone());
         headers.insert("hx-redirect", target);
         (StatusCode::SEE_OTHER, jar, headers).into_response()
+    }
+
+    /// Set a signed [`Flash`] cookie and redirect to `location` in the form the request expects.
+    ///
+    /// For an HTMX request (`HX-Request: true`), returns `200 OK` with `HX-Redirect` and no
+    /// `Location`, so HTMX loads the destination as a full page instead of swapping it into the
+    /// form's target. Every other request gets the `303 See Other` with `Location` that
+    /// [`flash_redirect`] returns, so the same slab still works when JavaScript is off. Both
+    /// responses carry the flash cookie. Falls back to `"/"` if `location` is not a safe relative
+    /// path (blocking open redirects such as `//evil.com`).
+    pub fn flash_redirect_for(
+        auth: &Auth,
+        headers: &HeaderMap,
+        jar: CookieJar,
+        location: &str,
+        flash: &Flash,
+    ) -> Response {
+        if is_htmx(headers) {
+            (set_flash(auth, jar, flash), redirect(location)).into_response()
+        } else {
+            flash_redirect(auth, jar, location, flash)
+        }
     }
 
     fn decode_flash(auth: &Auth, raw: &str) -> Option<Flash> {
@@ -428,7 +454,11 @@ pub mod htmx {
 
     /// Return a `200 OK` response with `HX-Redirect` so HTMX performs a full navigation.
     ///
-    /// Falls back to `"/"` if `path` is not a safe relative path (blocking open redirects).
+    /// Return this only to HTMX requests. A form submitted without HTMX receives an empty page,
+    /// so a slab that serves both checks [`is_htmx`] and redirects other requests with
+    /// `axum::response::Redirect::to`, or uses [`flash_redirect_for`] when it sets a flash
+    /// message. Falls back to `"/"` if `path` is not a safe relative path (blocking open
+    /// redirects).
     pub fn redirect(path: &str) -> Response {
         let safe_path = if is_safe_relative_path(path) {
             path
@@ -1683,6 +1713,108 @@ mod tests {
         assert!(set_cookie.contains("SameSite=Lax"));
         assert!(set_cookie.contains("Path=/"));
         assert!(set_cookie.contains("Max-Age=60"));
+    }
+
+    fn flash_from_response(auth: &Auth, resp: &Response) -> Option<Flash> {
+        let set_cookie = resp.headers().get(header::SET_COOKIE)?.to_str().ok()?;
+        let pair = set_cookie.split(';').next()?;
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(header::COOKIE, HeaderValue::from_str(pair).ok()?);
+        htmx::take_flash(auth, CookieJar::from_headers(&request_headers)).1
+    }
+
+    #[test]
+    fn flash_redirect_for_htmx_request_returns_ok_with_hx_redirect_and_no_location() {
+        let auth = Auth::for_signing("test-flash-for-secret-key", false);
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert("hx-request", HeaderValue::from_static("true"));
+
+        let resp = htmx::flash_redirect_for(
+            &auth,
+            &request_headers,
+            CookieJar::new(),
+            "/rooms",
+            &Flash::success("Room created"),
+        );
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::LOCATION).is_none());
+        assert_eq!(
+            resp.headers()
+                .get("hx-redirect")
+                .and_then(|v| v.to_str().ok()),
+            Some("/rooms")
+        );
+        assert_eq!(
+            flash_from_response(&auth, &resp),
+            Some(Flash::success("Room created"))
+        );
+    }
+
+    #[test]
+    fn flash_redirect_for_plain_request_returns_see_other_with_location() {
+        let auth = Auth::for_signing("test-flash-for-secret-key", false);
+        let mut not_htmx = HeaderMap::new();
+        not_htmx.insert("hx-request", HeaderValue::from_static("false"));
+
+        for request_headers in [HeaderMap::new(), not_htmx] {
+            let resp = htmx::flash_redirect_for(
+                &auth,
+                &request_headers,
+                CookieJar::new(),
+                "/rooms",
+                &Flash::success("Room created"),
+            );
+
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                resp.headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("/rooms")
+            );
+            assert_eq!(
+                flash_from_response(&auth, &resp),
+                Some(Flash::success("Room created"))
+            );
+        }
+    }
+
+    #[test]
+    fn flash_redirect_for_rejects_open_redirects_for_both_request_kinds() {
+        let auth = Auth::for_signing("test-flash-for-secret-key", false);
+        let mut htmx_headers = HeaderMap::new();
+        htmx_headers.insert("hx-request", HeaderValue::from_static("true"));
+
+        let htmx_resp = htmx::flash_redirect_for(
+            &auth,
+            &htmx_headers,
+            CookieJar::new(),
+            "//evil.com",
+            &Flash::info("hi"),
+        );
+        assert_eq!(
+            htmx_resp
+                .headers()
+                .get("hx-redirect")
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+
+        let plain_resp = htmx::flash_redirect_for(
+            &auth,
+            &HeaderMap::new(),
+            CookieJar::new(),
+            "//evil.com",
+            &Flash::info("hi"),
+        );
+        assert_eq!(
+            plain_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
     }
 
     #[test]
