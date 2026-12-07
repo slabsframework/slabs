@@ -199,15 +199,16 @@ If bad writes corrupted SQLite data, stop the service first, then restore from L
 
 ## Progressive Web App slabs and hardened service worker
 
-Every new Slabs app ships two discovered PWA slabs and an SVG app icon:
+Every new Slabs app ships two discovered PWA slabs and two app icons:
 
 | File | Route | Purpose |
 | --- | --- | --- |
-| `slabs/pwa/manifest.rs` | `GET /manifest.webmanifest` | Serves the Web App Manifest (`application/manifest+json; charset=utf-8`) with `display: "standalone"`, theme colors, and the content-hashed `icon.svg` URL from `ctx.assets.url("icon.svg")`. |
+| `slabs/pwa/manifest.rs` | `GET /manifest.webmanifest` | Serves the Web App Manifest (`application/manifest+json; charset=utf-8`) with `id`, `scope`, `description`, `display: "standalone"`, theme colors, and the content-hashed URLs of both icons from `ctx.assets.url(...)`. |
 | `slabs/pwa/service_worker.rs` | `GET /sw.js` | Serves the service worker (`application/javascript; charset=utf-8`) with `Cache-Control: no-cache` and `Service-Worker-Allowed: /`. |
-| `assets/icon.svg` | `/assets/<hash>/icon.svg` | Monochrome Rust Orange icon referenced by the manifest. Replacing the file busts browser caches through its content hash. |
+| `assets/icon.svg` | `/assets/<hash>/icon.svg` | Monochrome Rust Orange icon referenced by the manifest and by `<link rel="icon">` on generated pages. Replacing the file busts browser caches through its content hash. |
+| `assets/icon-512.png` | `/assets/<hash>/icon-512.png` | 512x512 PNG version of the icon for platforms that cannot use SVG. The manifest lists it, and generated pages link it with `<link rel="apple-touch-icon">`. |
 
-`html::document` wires `<link rel="manifest" href="/manifest.webmanifest">` in `<head>` and registers `/sw.js` on `window` `load`. The generated service worker enforces same-origin checks before caching responses or calling `clients.openWindow`, uses stale-while-revalidate for `/_slabs/vendor/`, uses cache-first for content-hashed `/assets/`, uses network-first with a `503` offline page for navigations, and wraps `event.data.json()` in `try/catch`.
+`html::document` wires `<link rel="manifest" href="/manifest.webmanifest">` in `<head>` and registers `/sw.js` on `window` `load`. Generated pages also link both icons with `.icon(...)` and `.apple_touch_icon(...)`, described in [App icons](../basics/html-and-frontend.md#app-icons). The generated service worker enforces same-origin checks before caching responses or calling `clients.openWindow`, uses stale-while-revalidate for `/_slabs/vendor/`, uses cache-first for content-hashed `/assets/`, uses network-first with a `503` offline page for navigations, and wraps `event.data.json()` in `try/catch`.
 
 ## Seed databases idempotently with `slabs db seed`
 

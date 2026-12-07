@@ -1174,6 +1174,8 @@ async fn handle(
         }},
     )
     .theme(ctx.config.default_theme)
+    .icon(ctx.assets.url("icon.svg"))
+    .apple_touch_icon(ctx.assets.url("icon-512.png"))
     .stylesheets(ctx.assets.stylesheet_urls_slice())
     .scripts(ctx.assets.behavior_urls_slice());
 
@@ -1741,6 +1743,8 @@ async fn handle(
         StatusCode::CREATED,
         html::Page::new("Bug report submitted", confirmation)
             .theme(ctx.config.default_theme)
+            .icon(ctx.assets.url("icon.svg"))
+            .apple_touch_icon(ctx.assets.url("icon-512.png"))
             .stylesheets(&ctx.assets.stylesheet_urls())
             .scripts(&ctx.assets.behavior_urls())
             .render(),
@@ -2352,6 +2356,8 @@ async fn handle(State(ctx): State<AppCtx>) -> Markup {{
         }},
     )
     .theme(ctx.config.default_theme)
+    .icon(ctx.assets.url("icon.svg"))
+    .apple_touch_icon(ctx.assets.url("icon-512.png"))
     .stylesheets(&ctx.assets.stylesheet_urls())
     .scripts(&ctx.assets.behavior_urls())
     .render()
@@ -2395,6 +2401,8 @@ async fn handle(State(ctx): State<AppCtx>) -> Markup {{
         }},
     )
     .theme(ctx.config.default_theme)
+    .icon(ctx.assets.url("icon.svg"))
+    .apple_touch_icon(ctx.assets.url("icon-512.png"))
     .with_htmx(true)
     .with_manifest(true)
     .stylesheets(&ctx.assets.stylesheet_urls())
@@ -13305,6 +13313,9 @@ ENV SLABS_ENV=development
 
         let png_icon = fs::read(app_dir.join("assets/icon-512.png")).unwrap();
         assert!(png_icon.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let home = fs::read_to_string(app_dir.join("slabs/pages/show_home.rs")).unwrap();
+        assert!(home.contains(r#".icon(ctx.assets.url("icon.svg"))"#));
+        assert!(home.contains(r#".apple_touch_icon(ctx.assets.url("icon-512.png"))"#));
         let icon = fs::read_to_string(app_dir.join("assets/icon.svg")).unwrap();
         assert!(icon.contains("slabs-mark-cuts"));
         assert!(icon.contains("slabs-mark-s"));
@@ -16467,6 +16478,7 @@ async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok((
 
         let home = fs::read_to_string(tmp.join("slabs/pages/show_home.rs")).unwrap();
         assert!(home.contains("html::Page::bare("));
+        assert!(home.contains(r#".icon(ctx.assets.url("icon.svg"))"#));
         assert!(home.contains(".with_htmx(true)"));
 
         let dockerfile = fs::read_to_string(tmp.join("Dockerfile")).unwrap();

@@ -790,6 +790,8 @@ pub struct Page<'a> {
     description: Option<String>,
     canonical: Option<String>,
     robots: Option<Robots>,
+    icons: Vec<String>,
+    apple_touch_icon: Option<String>,
     head: Vec<Markup>,
     body_class: String,
     stylesheets: &'a [String],
@@ -812,6 +814,8 @@ impl<'a> Page<'a> {
             description: None,
             canonical: None,
             robots: None,
+            icons: Vec::new(),
+            apple_touch_icon: None,
             head: Vec::new(),
             body_class: "min-h-screen bg-background text-foreground antialiased".to_string(),
             stylesheets: &[],
@@ -824,7 +828,7 @@ impl<'a> Page<'a> {
     /// class list.
     ///
     /// Preserves `<!DOCTYPE html>`, `lang`, [`Theme`], `color-scheme`, `theme-color`, `description`,
-    /// `canonical`, `robots`, [`Page::head`] markup, app `stylesheets`, and app `scripts`. Opt back
+    /// `canonical`, `robots`, icons, [`Page::head`] markup, app `stylesheets`, and app `scripts`. Opt back
     /// into individual vendored primitives with [`Page::with_htmx`], [`Page::with_sse`],
     /// [`Page::with_idiomorph`], [`Page::with_alpine`], [`Page::with_basecoat`],
     /// [`Page::with_manifest`], and [`Page::with_service_worker`].
@@ -839,6 +843,8 @@ impl<'a> Page<'a> {
             description: None,
             canonical: None,
             robots: None,
+            icons: Vec::new(),
+            apple_touch_icon: None,
             head: Vec::new(),
             body_class: String::new(),
             stylesheets: &[],
@@ -954,6 +960,44 @@ impl<'a> Page<'a> {
         self
     }
 
+    /// Add a `<link rel="icon">` tag in `<head>` for the browser tab and bookmarks.
+    ///
+    /// Pass a hashed asset URL, for example `ctx.assets.url("icon.svg")`. `Page` sets the `type`
+    /// attribute from the file extension (`.svg`, `.png`, `.ico`, `.webp`, `.gif`, `.jpg`, or
+    /// `.avif`), so a browser that cannot display the format skips the link. Each call adds
+    /// another link in call order. Without an icon link, browsers request `/favicon.ico`, which a
+    /// Slabs app does not serve unless it defines that route.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use slabs_html::{html, Page};
+    ///
+    /// let page = Page::new("Store", html! { main { h1 { "Store" } } })
+    ///     .icon("/assets/3f9a/icon.svg")
+    ///     .apple_touch_icon("/assets/b71c/icon-512.png")
+    ///     .render()
+    ///     .into_string();
+    /// assert!(page.contains(r#"<link rel="icon" type="image/svg+xml" href="/assets/3f9a/icon.svg">"#));
+    /// assert!(page.contains(r#"<link rel="apple-touch-icon" href="/assets/b71c/icon-512.png">"#));
+    /// ```
+    #[must_use]
+    pub fn icon(mut self, href: impl Into<String>) -> Self {
+        self.icons.push(href.into());
+        self
+    }
+
+    /// Add a `<link rel="apple-touch-icon">` tag in `<head>`.
+    ///
+    /// Safari on iPhone and iPad uses this image when someone adds the page to the Home Screen.
+    /// Pass a square PNG with an opaque background, at least 180 by 180 pixels, for example
+    /// `ctx.assets.url("icon-512.png")`. A later call replaces the earlier URL.
+    #[must_use]
+    pub fn apple_touch_icon(mut self, href: impl Into<String>) -> Self {
+        self.apple_touch_icon = Some(href.into());
+        self
+    }
+
     /// Append markup inside `<head>`, after `<title>` and the canonical link, and before
     /// stylesheets and scripts.
     ///
@@ -1063,6 +1107,12 @@ impl<'a> Page<'a> {
                     @if include_manifest {
                         link rel="manifest" href="/manifest.webmanifest";
                     }
+                    @for href in &self.icons {
+                        link rel="icon" type=[icon_media_type(href)] href=(href);
+                    }
+                    @if let Some(ref href) = self.apple_touch_icon {
+                        link rel="apple-touch-icon" href=(href);
+                    }
                     @if let Some(ref color) = self.theme_color {
                         meta name="theme-color" content=(color);
                     } @else {
@@ -1137,12 +1187,32 @@ impl IntoResponse for Page<'_> {
     }
 }
 
+/// Media type for an icon URL, read from the extension of its last path segment.
+fn icon_media_type(href: &str) -> Option<&'static str> {
+    let path = href.split(['?', '#']).next().unwrap_or(href);
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let (_, extension) = file.rsplit_once('.')?;
+    [
+        ("svg", "image/svg+xml"),
+        ("png", "image/png"),
+        ("ico", "image/x-icon"),
+        ("webp", "image/webp"),
+        ("gif", "image/gif"),
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("avif", "image/avif"),
+    ]
+    .into_iter()
+    .find(|(known, _)| extension.eq_ignore_ascii_case(known))
+    .map(|(_, media_type)| media_type)
+}
+
 /// Render a complete, CSP-friendly HTML5 page around `body` using compile-time [`Markup`].
 ///
 /// Shorthand for [`Page::new`] with [`Theme::System`] (automatic system light/dark theme). Use
 /// [`Page`] directly when customizing `lang`, [`Theme`] (for example
 /// `.theme(ctx.config.default_theme)`), `theme_color`, `description`, `canonical`, `robots`,
-/// `head`, or `body_class`.
+/// icons, `head`, or `body_class`.
 pub fn document(title: &str, stylesheets: &[String], scripts: &[String], body: Markup) -> Markup {
     Page::new(title, body)
         .stylesheets(stylesheets)
@@ -2061,6 +2131,54 @@ mod tests {
 
         assert_eq!(Robots::NoIndex.as_str(), "noindex, follow");
         assert_eq!(Robots::NoIndexNoFollow.as_str(), "noindex, nofollow");
+    }
+
+    #[test]
+    fn page_icons_render_typed_links_inside_head_for_new_and_bare_pages() {
+        let page = Page::new("Store", html! { main { "Body" } })
+            .icon("/assets/abc/icon.svg")
+            .icon("https://cdn.example.com/favicon.ICO?v=2")
+            .apple_touch_icon("/assets/old/icon.png")
+            .apple_touch_icon("/assets/def/icon-512.png")
+            .render()
+            .into_string();
+
+        let manifest = page.find(r#"<link rel="manifest""#).unwrap();
+        let svg = page
+            .find(r#"<link rel="icon" type="image/svg+xml" href="/assets/abc/icon.svg">"#)
+            .unwrap();
+        let ico = page
+            .find(concat!(
+                r#"<link rel="icon" type="image/x-icon" "#,
+                r#"href="https://cdn.example.com/favicon.ICO?v=2">"#
+            ))
+            .unwrap();
+        let touch = page
+            .find(r#"<link rel="apple-touch-icon" href="/assets/def/icon-512.png">"#)
+            .unwrap();
+        let head_end = page.find("</head>").unwrap();
+        assert!(manifest < svg && svg < ico && ico < touch && touch < head_end);
+        assert_eq!(page.matches("apple-touch-icon").count(), 1);
+
+        let bare = Page::bare("Plain", html! { main { "Hi" } })
+            .icon("/assets/abc/icon")
+            .icon("/assets/abc/icon.png#light")
+            .apple_touch_icon("/assets/def/icon-512.png")
+            .render()
+            .into_string();
+        assert!(bare.contains(r#"<link rel="icon" href="/assets/abc/icon">"#));
+        assert!(bare
+            .contains(r#"<link rel="icon" type="image/png" href="/assets/abc/icon.png#light">"#));
+        assert!(bare.contains(r#"<link rel="apple-touch-icon" href="/assets/def/icon-512.png">"#));
+        assert!(!bare.contains("manifest"));
+
+        let plain = Page::new("Plain", html! { main { "Hi" } })
+            .render()
+            .into_string();
+        assert!(!plain.contains(r#"rel="icon""#));
+        assert!(!plain.contains("apple-touch-icon"));
+        assert_eq!(icon_media_type("https://example.com.svg/icon"), None);
+        assert_eq!(icon_media_type("/a/b.jpeg"), Some("image/jpeg"));
     }
 
     #[test]

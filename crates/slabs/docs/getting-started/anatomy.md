@@ -34,6 +34,7 @@ my_app/
 ├── schema.sql
 ├── seeds.sql
 ├── assets/
+│   ├── icon-512.png
 │   ├── icon.svg
 │   └── input.css
 ├── public/
@@ -66,7 +67,7 @@ my_app/
 | `slabs/<feature>/<action>.rs` | Holds one HTTP endpoint per file, including its route, guards, SQL, response markup, and co-located tests. Starter slabs live in `slabs/pages/show_home.rs`, `slabs/pwa/manifest.rs`, and `slabs/pwa/service_worker.rs`. |
 | `jobs/<name>.rs` | Holds one durable SQLite background job per file, with an optional fixed-interval schedule. |
 | `migrations/`, `schema.sql`, and `seeds.sql` | Store SQL migrations (starting with `migrations/0001_init.sql`), the domain-only schema snapshot verified by `slabs check`, and idempotent development seed data for `slabs db seed`. |
-| `assets/input.css` and `assets/icon.svg` | Hold the Tailwind CSS v4 entry point scanning `../slabs` and the monochrome app icon. Compiled `assets/styles/app.css` stays gitignored. |
+| `assets/input.css`, `assets/icon.svg`, and `assets/icon-512.png` | Hold the Tailwind CSS v4 entry point scanning `../slabs` and the monochrome app icon as SVG and as a 512x512 PNG. Compiled `assets/styles/app.css` stays gitignored. |
 | `public/` | Holds customizable static browser error pages (`404.html`, `422.html`, `500.html`, or any `{status}.html`). Missing files fall back to the built-in pages in `slabs-http`. |
 | `.agents/skills/`, `.claude/skills`, `AGENTS.md`, and `CLAUDE.md` | Provide eight bundled agent skills and root agent instructions for authoring slabs, migrations, reviews, deploys, incident fixes, UI recipes, Bombadil UI verification, and Stateright model checking. |
 | `.github/workflows/ci.yml` and `.github/dependabot.yml` | Run formatting, Clippy, tests, and Bombadil UI checks on every push and pull request. Each action is pinned to a commit hash, and Dependabot proposes new hashes weekly. |
