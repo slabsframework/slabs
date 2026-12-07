@@ -2173,6 +2173,13 @@ const CI_USES_SETUP_BUILDX: &str =
 const CI_USES_BUILD_PUSH: &str =
     "docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2";
 
+// Builder image for the Dockerfile that `slabs new app` writes. A floating tag
+// such as `latest-rust-1-slim-bookworm` moves with every Rust or cargo-chef
+// release, which changes the toolchain and empties every cached layer without
+// any change to the app. Refresh it before every release, as RELEASING.md
+// describes, keeping the Rust version at or above the workspace `rust-version`.
+const CARGO_CHEF_IMAGE: &str = "lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-slim-bookworm";
+
 const APP_DEPENDABOT_YML: &str = r#"version: 2
 updates:
   # Every workflow action is pinned to a commit hash. This opens a pull
@@ -2708,7 +2715,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     };
 
     let dockerfile = format!(
-        r#"FROM lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm AS chef
+        r#"# Pinned to exact cargo-chef and Rust versions, so the toolchain changes only
+# when this line does. To upgrade, pick a newer
+# `<cargo-chef>-rust-<rust>-slim-bookworm` tag from
+# https://hub.docker.com/r/lukemathwalker/cargo-chef/tags and keep `bookworm`
+# so the builder's glibc matches the runtime image.
+FROM {CARGO_CHEF_IMAGE} AS chef
 WORKDIR /app
 
 FROM chef AS planner
@@ -13293,7 +13305,8 @@ ENV SLABS_ENV=development
         assert!(gitignore.contains("assets/styles/app.css"));
 
         let dockerfile = fs::read_to_string(app_dir.join("Dockerfile")).unwrap();
-        assert!(dockerfile.contains("lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm"));
+        assert!(dockerfile.contains(&format!("\nFROM {CARGO_CHEF_IMAGE} AS chef\n")));
+        assert!(!dockerfile.contains("cargo-chef:latest"));
         assert!(dockerfile.contains("cargo build --release --locked"));
         assert!(dockerfile.contains("LITESTREAM_VERSION=v0.3.13"));
         assert!(dockerfile.contains("ARG TAILWIND_VERSION=v4.1.4"));
@@ -13563,6 +13576,50 @@ ENV SLABS_ENV=development
         assert!(dependabot.contains("interval: weekly"));
         assert!(dependabot.contains("default-days: 7"));
         assert!(dependabot.contains("update-types: [minor, patch]"));
+    }
+
+    #[test]
+    fn cargo_chef_image_is_an_exact_tag_that_meets_the_rust_version() {
+        // `<cargo-chef>-rust-<rust>-slim-bookworm`, each version with three parts.
+        let tag = CARGO_CHEF_IMAGE
+            .strip_prefix("lukemathwalker/cargo-chef:")
+            .unwrap();
+        let (chef, after_chef) = tag.split_once("-rust-").unwrap();
+        let rust = after_chef.strip_suffix("-slim-bookworm").unwrap();
+        for version in [chef, rust] {
+            let parts: Vec<&str> = version.split('.').collect();
+            assert_eq!(parts.len(), 3, "{tag}");
+            assert!(
+                parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+                "{tag}"
+            );
+        }
+
+        let parse = |v: &str| -> Vec<u32> { v.split('.').map(|p| p.parse().unwrap()).collect() };
+        let image_rust = parse(rust);
+        let minimum = parse(env!("CARGO_PKG_RUST_VERSION"));
+        assert!(
+            image_rust[..2] >= minimum[..2],
+            "{CARGO_CHEF_IMAGE} is older than rust-version {}",
+            env!("CARGO_PKG_RUST_VERSION")
+        );
+    }
+
+    #[test]
+    fn deployment_guide_names_the_pinned_cargo_chef_image() {
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/src/getting-started/deployment.md");
+        if !guide.is_file() {
+            // Packaged outside the workspace (for example `cargo publish --verify`).
+            return;
+        }
+        let guide = fs::read_to_string(guide).unwrap();
+        assert!(
+            guide.contains(&format!("`{CARGO_CHEF_IMAGE}`")),
+            "update the builder image in docs/src/getting-started/deployment.md"
+        );
     }
 
     #[test]

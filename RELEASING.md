@@ -20,6 +20,14 @@ All 16 workspace crates share one version in the root `Cargo.toml` (`[workspace.
    ```
 
    Point `dtolnay/rust-toolchain` at the head of its `stable` branch (`gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha`). Copy the new hashes into the workflow example in `docs/src/getting-started/development.md` and run `sh docs/scripts/sync-crate-docs.sh`; the `development_guide_shows_the_generated_ci_workflow` test fails until the two match.
+
+   Refresh `CARGO_CHEF_IMAGE` the same way, to the newest `<cargo-chef>-rust-<rust>-slim-bookworm` tag whose Rust version is at least the workspace `rust-version`:
+
+   ```bash
+   curl -fsS 'https://hub.docker.com/v2/repositories/lukemathwalker/cargo-chef/tags?name=slim-bookworm&ordering=last_updated&page_size=25' | jq -r '.results[].name'
+   ```
+
+   Then update the tag in `docs/src/getting-started/deployment.md`; the `deployment_guide_names_the_pinned_cargo_chef_image` test fails until it matches.
 4. Move release notes into a versioned heading in `CHANGELOG.md` and update supported versions in `SECURITY.md` if needed.
 5. Run the full verification and dry-run script:
 
