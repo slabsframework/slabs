@@ -161,6 +161,28 @@ async fn handle(
 }
 ```
 
+## Revoke credentials inside a transaction
+
+When a user changes their password, loses access, or deletes their account, revoke their framework-managed credentials inside the same SQLite transaction instead of querying `slabs_*` system tables directly:
+
+- `ctx.auth.revoke_all_for_user_in_tx(&mut tx, &user_id).await?` deletes all active sessions in `slabs_sessions` and personal access tokens in `slabs_access_tokens` for `user_id`.
+- `ctx.auth.revoke_magic_links_in_tx(&mut tx, &email).await?` deletes all pending magic links in `slabs_magic_links` for `email` across every purpose.
+
+```rust
+let mut tx = ctx.db.begin().await?;
+ctx.auth
+    .revoke_all_for_user_in_tx(&mut tx, &session.user_id)
+    .await?;
+ctx.auth.revoke_magic_links_in_tx(&mut tx, &email).await?;
+sqlx::query("DELETE FROM users WHERE id = ?")
+    .bind(&session.user_id)
+    .execute(&mut *tx)
+    .await?;
+tx.commit().await?;
+
+let jar = jar.add(ctx.auth.clear_session_cookie());
+```
+
 ## Rely on built-in CSRF, CORS, safe redirects, and safe blob responses
 
 Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `slabs-html`, and `slabs-storage`:

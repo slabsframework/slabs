@@ -1050,6 +1050,24 @@ impl Auth {
             .saturating_add(tokens.rows_affected()))
     }
 
+    /// Delete all pending magic links (`slabs_magic_links`) for `email` across all purposes
+    /// inside an open `SQLite` transaction.
+    ///
+    /// Normalizes `email` with `trim().to_lowercase()` to match [`Auth::issue_magic_link`] and
+    /// returns the number of removed magic-link rows.
+    pub async fn revoke_magic_links_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        email: &str,
+    ) -> SlabResult<u64> {
+        let email_lower = email.trim().to_lowercase();
+        let res = sqlx::query("DELETE FROM slabs_magic_links WHERE email = ?")
+            .bind(&email_lower)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Delete all expired session rows from `slabs_sessions` and return the number of rows removed.
     pub async fn cleanup_expired_sessions(&self) -> SlabResult<u64> {
         let now_str = utc_timestamp(self.clock.now());
@@ -2154,5 +2172,64 @@ mod tests {
             insecure_auth.clear_cookie("active_org").secure(),
             Some(false)
         );
+    }
+
+    #[tokio::test]
+    async fn revoke_magic_links_in_tx_normalizes_email_and_respects_rollback() {
+        let (db, auth) = db_auth(false).await;
+        let sign_in = auth
+            .issue_magic_link("alice@example.com", "sign_in", 15)
+            .await
+            .unwrap();
+        let verify = auth
+            .issue_magic_link("alice@example.com", "email_verify", 15)
+            .await
+            .unwrap();
+        let bob = auth
+            .issue_magic_link("bob@example.com", "sign_in", 15)
+            .await
+            .unwrap();
+
+        // Rollback preserves pending magic links.
+        let mut tx = db.begin().await.unwrap();
+        let rolled_back = auth
+            .revoke_magic_links_in_tx(&mut tx, "  ALICE@Example.com ")
+            .await
+            .unwrap();
+        assert_eq!(rolled_back, 2);
+        tx.rollback().await.unwrap();
+
+        let (still_pending,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM slabs_magic_links WHERE email = 'alice@example.com'",
+        )
+        .fetch_one(db.reader())
+        .await
+        .unwrap();
+        assert_eq!(still_pending, 2);
+
+        // Commit removes all purposes for Alice while leaving Bob's magic link valid.
+        let mut tx = db.begin().await.unwrap();
+        let removed = auth
+            .revoke_magic_links_in_tx(&mut tx, "  ALICE@Example.com ")
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        tx.commit().await.unwrap();
+
+        assert!(auth
+            .consume_magic_link("alice@example.com", "sign_in", &sign_in.code)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth
+            .consume_magic_link("alice@example.com", "email_verify", &verify.code)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth
+            .consume_magic_link("bob@example.com", "sign_in", &bob.code)
+            .await
+            .unwrap()
+            .is_some());
     }
 }
