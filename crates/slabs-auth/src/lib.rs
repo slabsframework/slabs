@@ -341,21 +341,37 @@ impl Auth {
         if password.len() > MAX_PASSWORD_BYTES {
             return Err(SlabError::bad_request("password exceeds maximum length"));
         }
-        let _permit = self
-            .password_permits
-            .acquire()
-            .await
-            .map_err(|_| SlabError::internal("password hashing semaphore closed"))?;
         let password_owned = password.to_owned();
-        tokio::task::spawn_blocking(move || {
+        self.run_password_work("hashing", move || {
             let salt = SaltString::generate(&mut OsRng);
             Argon2::default()
                 .hash_password(password_owned.as_bytes(), &salt)
                 .map(|h| h.to_string())
                 .map_err(|e| SlabError::internal(format!("password hashing failed: {e}")))
         })
+        .await?
+    }
+
+    /// Run Argon2 `work` on the blocking pool while holding a password permit.
+    ///
+    /// The permit moves into the blocking task. A caller that drops this future, such as a
+    /// handler whose client disconnected mid-login, cannot free the slot while the hash keeps
+    /// running, so the semaphore bounds the Argon2 buffers that are alive at once.
+    async fn run_password_work<T, F>(&self, what: &str, work: F) -> SlabResult<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = Arc::clone(&self.password_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| SlabError::internal(format!("password {what} semaphore closed")))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
         .await
-        .map_err(|e| SlabError::internal(format!("password hashing task failed: {e}")))?
+        .map_err(|e| SlabError::internal(format!("password {what} task failed: {e}")))
     }
 
     /// Verify a plaintext password asynchronously against a stored `Argon2id` PHC hash string.
@@ -367,14 +383,9 @@ impl Auth {
         if password.len() > MAX_PASSWORD_BYTES {
             return Err(SlabError::bad_request("password exceeds maximum length"));
         }
-        let _permit = self
-            .password_permits
-            .acquire()
-            .await
-            .map_err(|_| SlabError::internal("password verification semaphore closed"))?;
         let password_owned = password.to_owned();
         let hash_owned = encoded_hash.to_owned();
-        tokio::task::spawn_blocking(move || {
+        self.run_password_work("verification", move || {
             let parsed = PasswordHash::new(&hash_owned)
                 .ok()
                 .filter(|p| Algorithm::try_from(p.algorithm).ok() == Some(Algorithm::Argon2id));
@@ -391,7 +402,6 @@ impl Auth {
             }
         })
         .await
-        .map_err(|e| SlabError::internal(format!("password verification task failed: {e}")))
     }
 
     /// Verify a plaintext password against an optional stored `Argon2id` hash in constant time
@@ -410,19 +420,13 @@ impl Auth {
         if let Some(hash) = encoded_hash {
             self.verify_password(password, hash).await
         } else {
-            let _permit = self
-                .password_permits
-                .acquire()
-                .await
-                .map_err(|_| SlabError::internal("password verification semaphore closed"))?;
             let password_owned = password.to_owned();
-            tokio::task::spawn_blocking(move || {
+            self.run_password_work("verification", move || {
                 if let Ok(dummy) = PasswordHash::new(dummy_password_hash()) {
                     let _ = Argon2::default().verify_password(password_owned.as_bytes(), &dummy);
                 }
             })
-            .await
-            .map_err(|e| SlabError::internal(format!("password verification task failed: {e}")))?;
+            .await?;
             Ok(false)
         }
     }
@@ -2585,5 +2589,48 @@ mod tests {
             auth.count_active_access_tokens("usr_target").await.unwrap(),
             0
         );
+    }
+
+    /// Drop `check` after 1 ms, as when a client disconnects mid-login, and assert that its
+    /// permit stays taken until the Argon2 work on the blocking pool finishes.
+    async fn assert_dropped_check_keeps_its_permit<T>(
+        auth: &Auth,
+        check: impl std::future::Future<Output = T>,
+    ) {
+        let total = auth.password_permits.available_permits();
+        let dropped = tokio::time::timeout(std::time::Duration::from_millis(1), check).await;
+        assert!(
+            dropped.is_err(),
+            "the check should still be running after 1 ms"
+        );
+        assert_eq!(auth.password_permits.available_permits(), total - 1);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while auth.password_permits.available_permits() < total {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the permit never came back"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_password_checks_keep_their_permit_until_the_hash_finishes() {
+        let auth = test_auth();
+        let hash = auth.hash_password("correct-horse-battery").await.unwrap();
+
+        assert_dropped_check_keeps_its_permit(&auth, auth.hash_password("correct-horse-battery"))
+            .await;
+        assert_dropped_check_keeps_its_permit(
+            &auth,
+            auth.verify_password("correct-horse-battery", &hash),
+        )
+        .await;
+        assert_dropped_check_keeps_its_permit(
+            &auth,
+            auth.verify_password_constant_time("correct-horse-battery", None),
+        )
+        .await;
     }
 }

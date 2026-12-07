@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Security
 
+- **Password checks hold their slot until the hash finishes (`slabs-auth`):** `Auth` runs at most one Argon2 hash per CPU, and at least 2, so a burst of logins cannot use unbounded memory. A request gave its slot back as soon as its handler stopped, while the hash kept running on the blocking pool. A client that sent a login and disconnected right away could start more hashes than the limit, and each one holds a 19 MiB buffer. At 30 login attempts per IP every 5 minutes, one address could hold about 570 MiB. The slot now moves into the blocking task and frees only when the hash returns. The API does not change.
+
 - **Generated apps check the binaries they download (`slabs-cli`):** The `Dockerfile` that `slabs new app` writes checks Litestream and Tailwind CSS against pinned SHA-256 hashes before using them, and the generated CI workflow does the same for Tailwind CSS and Bombadil. A release file replaced after the fact now fails the build instead of running in it. The Dockerfile also stops on an architecture other than amd64 and arm64, which have no pinned hash, where it used to download whatever the URL served. The install commands that `slabs verify ui` prints when Bombadil is missing check the hash too. Existing apps keep their files; copy the checks from a new app to adopt them.
 
 ### Changed
