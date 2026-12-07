@@ -1073,6 +1073,10 @@ impl AppCtx {
     ///    is `https`.
     /// 3. Loopback-normalized fallback derived from `self.config.bind_addr` (`0.0.0.0` / `:0`
     ///    becomes `127.0.0.1:3000`).
+    ///
+    /// Without `SLABS_PUBLIC_URL`, whoever sends the request picks the host. Keep responses that
+    /// embed these URLs out of shared caches with [`AppCtx::cache_control_for_public_urls`], and
+    /// set `SLABS_PUBLIC_URL` in staging and production.
     #[must_use]
     pub fn public_base_url(&self, headers: Option<&HeaderMap>) -> String {
         if let Some(raw) = self.config.public_url.as_deref() {
@@ -1133,6 +1137,35 @@ impl AppCtx {
         } else {
             format!("{base}/{trimmed}")
         }
+    }
+
+    /// Returns `true` when a valid `SLABS_PUBLIC_URL` fixes the origin that
+    /// [`AppCtx::public_base_url`] and [`AppCtx::public_url`] return.
+    ///
+    /// When it returns `false`, absolute URLs come from the request's `Host` header (or
+    /// `X-Forwarded-Host` behind a trusted proxy), so two requests can produce different URLs.
+    #[must_use]
+    pub fn has_pinned_public_url(&self) -> bool {
+        self.config
+            .public_url
+            .as_deref()
+            .and_then(parse_configured_public_url)
+            .is_some()
+    }
+
+    /// `Cache-Control` value for a response whose body embeds URLs from [`AppCtx::public_url`],
+    /// such as `sitemap.xml`, `robots.txt`, or a page with a canonical link.
+    ///
+    /// Returns `public, max-age=<seconds>` when [`AppCtx::has_pinned_public_url`] is `true`, and
+    /// `no-store` otherwise. Without a pinned origin, a CDN that stores the response would serve
+    /// the host from one request's `Host` header to every later visitor.
+    #[must_use]
+    pub fn cache_control_for_public_urls(&self, max_age: Duration) -> HeaderValue {
+        if !self.has_pinned_public_url() {
+            return HeaderValue::from_static("no-store");
+        }
+        HeaderValue::try_from(format!("public, max-age={}", max_age.as_secs()))
+            .unwrap_or_else(|_| HeaderValue::from_static("no-store"))
     }
 
     /// Mark this server instance as draining so `GET /health/ready` immediately returns HTTP `503`.

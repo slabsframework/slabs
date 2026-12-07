@@ -156,6 +156,13 @@ impl SlabsApp {
     ) -> SlabResult<Self> {
         config.validate()?;
         let ctx = AppCtx::connect(config).await?;
+        if ctx.config.env.is_prod_like() && !ctx.has_pinned_public_url() {
+            tracing::warn!(
+                env = ctx.config.env.as_str(),
+                "SLABS_PUBLIC_URL is not set: absolute URLs in emails, sitemaps, and canonical links \
+                 come from each request's Host header, and responses that embed them skip shared caches"
+            );
+        }
         ctx.db.migrate(migrator).await?;
         let router = build_router(ctx.clone(), slabs, &jobs);
         let job_registry = JobRegistry::new(jobs);

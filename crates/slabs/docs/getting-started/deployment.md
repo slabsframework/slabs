@@ -14,6 +14,7 @@ slabs check --no-docs
 Set `SLABS_ENV=production` (or `staging`) in your deployment secret store. `AppConfig::validate()` runs inside `SlabsApp::boot` and refuses to bind a socket if required security settings fail:
 
 - `SLABS_SECRET_KEY` must be at least 32 random bytes (generate one with `openssl rand -hex 32`) and cannot match the development placeholder.
+- Set `SLABS_PUBLIC_URL` to the public origin, such as `https://status.example.com`. Boot does not fail without it, but absolute links in emails, sitemaps, and canonical tags then take their host from each request, `slabs doctor` warns, and the app logs a warning at boot.
 - `SLABS_COOKIE_SECURE` defaults to `true` in `staging` and `production`. When enabled, the session cookie name becomes `__Host-slabs_session` and responses include `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
 - Development endpoints (`/_slabs/manifest`, `/_slabs/openapi.json`, and `/_slabs/mail`) are not mounted outside `development` and `test`.
 - `SLABS_TRUST_PROXY` defaults to `false`. Set it to `true` only behind a trusted reverse proxy (`kamal-proxy`, Fly Proxy, or Caddy) so `client_ip` reads proxy headers safely.

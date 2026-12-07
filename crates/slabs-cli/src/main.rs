@@ -5701,6 +5701,20 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        match std::env::var("SLABS_PUBLIC_URL") {
+            Ok(url) if !url.trim().is_empty() => record(
+                "PASS",
+                "SLABS_PUBLIC_URL",
+                &format!("absolute URLs use {}", url.trim()),
+            ),
+            _ => record(
+                "WARN",
+                "SLABS_PUBLIC_URL",
+                &format!(
+                    "not set with SLABS_ENV={slabs_env}: absolute URLs in emails, sitemaps, and canonical links come from each request's Host header, and responses that embed them skip shared caches. Set it to the public origin, such as https://example.com"
+                ),
+            ),
+        }
     } else {
         record(
             "PASS",
