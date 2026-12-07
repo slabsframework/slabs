@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security
+
+- **Generated apps check the binaries they download (`slabs-cli`):** The `Dockerfile` that `slabs new app` writes checks Litestream and Tailwind CSS against pinned SHA-256 hashes before using them, and the generated CI workflow does the same for Tailwind CSS and Bombadil. A release file replaced after the fact now fails the build instead of running in it. The Dockerfile also stops on an architecture other than amd64 and arm64, which have no pinned hash, where it used to download whatever the URL served. The install commands that `slabs verify ui` prints when Bombadil is missing check the hash too. Existing apps keep their files; copy the checks from a new app to adopt them.
+
+### Changed
+
+- **Generated CI installs the matching slabs CLI (`slabs-cli`):** The CI workflow that `slabs new app` writes installs the `slabs-cli` release that matches `slabs-framework` in the app's `Cargo.lock`, where it used to install the newest one, and a failed install now fails the job. It used to be ignored, so `slabs verify ui` then failed on a missing or mismatched CLI.
+- **Newer action majors in generated workflows (`slabs-cli`):** New apps' CI uses `actions/checkout` v7 and `actions/upload-artifact` v7, the same majors as this repository's workflows, and the Fly.io deploy workflow uses `docker/setup-buildx-action` v4 and `docker/build-push-action` v7. All of them run on Node 24, which self-hosted runners support from Actions Runner 2.327.1.
+
 ## [0.18.0] - 2026-12-07
 
 ### Security
@@ -14,7 +23,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Bundled SQLite 3.54 (RUSTSEC-2026-0459, CVE-2026-119375):** SQLite before 3.54.0 can return leftover process memory when it opens a database file next to a `-wal` file with a different page size. Only someone who can place both files where the app opens them can use it. sqlx 0.9 already accepts the fixed `libsqlite3-sys` 0.39 and later, so the fix needs no Slabs release: run `cargo update -p libsqlite3-sys`. This repository's lockfile now uses 0.40.0.
 - **Dependency audit and narrower Pages permissions (`.github`):** A new `deny.yml` workflow runs `cargo deny check` on every push and pull request and once a week, so a new RustSec advisory or a disallowed license shows up even when no code changes. Dependabot now also proposes weekly `Cargo.lock` updates within the ranges in `Cargo.toml`. In the Pages workflow, only the deploy job can write to Pages or request an OIDC token; the build job, which runs third-party actions and scripts, keeps a read-only token.
 - **Releases publish with crates.io trusted publishing (`.github/workflows/release.yml`):** The release workflow no longer reads a long-lived crates.io token from the repository's secrets. Its checks run first in a job with no credentials. The publish job then waits for a maintainer to approve the `release` environment, gets a temporary token from crates.io through GitHub's OIDC token, and the token is revoked when the job ends. A third job creates the GitHub Release, so only it can write to the repository.
-- **Generated apps check the binaries they download (`slabs-cli`):** The `Dockerfile` that `slabs new app` writes checks Litestream and Tailwind CSS against pinned SHA-256 hashes before using them, and the generated CI workflow does the same for Tailwind CSS and Bombadil. A release file replaced after the fact now fails the build instead of running in it. The Dockerfile also stops on an architecture other than amd64 and arm64, which have no pinned hash, where it used to download whatever the URL served. The install commands that `slabs verify ui` prints when Bombadil is missing check the hash too. Existing apps keep their files; copy the checks from a new app to adopt them.
 
 ### Added
 
@@ -24,8 +32,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 
-- **Generated CI installs the matching slabs CLI (`slabs-cli`):** The CI workflow that `slabs new app` writes installs the `slabs-cli` release that matches `slabs-framework` in the app's `Cargo.lock`, where it used to install the newest one, and a failed install now fails the job. It used to be ignored, so `slabs verify ui` then failed on a missing or mismatched CLI.
-- **Newer action majors in generated workflows (`slabs-cli`):** New apps' CI uses `actions/checkout` v7 and `actions/upload-artifact` v7, the same majors as this repository's workflows, and the Fly.io deploy workflow uses `docker/setup-buildx-action` v4 and `docker/build-push-action` v7. All of them run on Node 24, which self-hosted runners support from Actions Runner 2.327.1.
 - **License policy allows 0BSD (`deny.toml`):** `quoted_printable`, which lettre uses for email bodies, is licensed under 0BSD, which asks for less than MIT. `cargo deny check` rejected it only because the allow list did not name it.
 - **Schedules use their job's queue and retry limit (`slabs-http`):** Each schedule tick now enqueues the job on the queue and with the `max_attempts` from its `JobDef`. Before, every tick went to the `"default"` queue with 5 attempts, whatever the `JobDef` said. A schedule for a job with no registered handler logs a warning and keeps the old values.
 - **Webhook delivery jobs stop retrying deliveries that cannot succeed (`slabs-http`):** When the built-in `slabs.deliver_webhook` job finds an inactive webhook or a URL the SSRF policy refuses, it now finishes without a retry. The delivery row still records the error. Before, the job retried 5 times and then opened a `job_dead` incident.
