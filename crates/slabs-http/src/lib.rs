@@ -78,7 +78,7 @@ use slabs_core::{
     AppConfig, AppEnv, AppManifest, Clock, JobMeta, RouteMeta, SlabError, SlabResult,
 };
 use slabs_db::{AuditLog, Db, IncidentInput, IncidentOutcome, IncidentRecord, Incidents};
-use slabs_jobs::{JobRecord, Jobs};
+use slabs_jobs::{ClaimFilter, JobRecord, Jobs, WorkerPool};
 use slabs_mail::{Email, MailTransport, Mailer};
 use slabs_realtime::{Realtime, ScopedRealtime};
 use slabs_storage::{S3Config, ScopedStorage, Storage, StorageBackend};
@@ -1720,6 +1720,8 @@ impl JobDef {
 }
 
 /// Recurring maintenance schedule that enqueues a registered job on a fixed interval.
+///
+/// Each tick enqueues the job on its [`JobDef`] queue with its `max_attempts`.
 #[derive(Debug, Clone)]
 pub struct ScheduleDef {
     /// Registered job name to enqueue on each tick.
@@ -1728,6 +1730,9 @@ pub struct ScheduleDef {
     pub every: Duration,
     /// JSON payload enqueued on each scheduled run.
     pub payload: Value,
+    /// Skip a tick while an earlier run with the same payload is still queued, running, or
+    /// waiting to retry (see [`ScheduleDef::skip_if_running`]).
+    pub skip_if_running: bool,
 }
 
 impl ScheduleDef {
@@ -1738,7 +1743,19 @@ impl ScheduleDef {
             job_name: job_name.into(),
             every,
             payload,
+            skip_if_running: false,
         }
+    }
+
+    /// Skip a tick while an earlier run of this schedule is still queued, running, or waiting to
+    /// retry, so runs never stack up when one takes longer than `every`.
+    ///
+    /// The check and insert happen in one statement via [`Jobs::enqueue_unless_active`], so it
+    /// holds across processes sharing the database.
+    #[must_use]
+    pub const fn skip_if_running(mut self) -> Self {
+        self.skip_if_running = true;
+        self
     }
 }
 
@@ -1856,23 +1873,91 @@ impl JobRegistry {
         let _ = self.spawn_workers_with_shutdown(ctx, &rx);
     }
 
+    /// Split `job_concurrency` workers into a shared pool plus one dedicated pool per entry in
+    /// `queue_workers` (`SLABS_JOB_QUEUE_WORKERS`).
+    ///
+    /// A dedicated pool claims only jobs whose registered [`JobDef`] queue matches, and the shared
+    /// pool (listed first, at least one worker) claims every other job. Queues with no registered
+    /// job are skipped with a warning.
+    #[must_use]
+    pub fn worker_pools(
+        &self,
+        job_concurrency: usize,
+        queue_workers: &BTreeMap<String, usize>,
+    ) -> Vec<WorkerPool> {
+        let mut dedicated = Vec::new();
+        let mut dedicated_names = Vec::new();
+        for (queue, &workers) in queue_workers {
+            if workers == 0 {
+                continue;
+            }
+            let mut names: Vec<String> = self
+                .handlers
+                .values()
+                .filter(|def| &def.queue == queue)
+                .map(|def| def.name.clone())
+                .collect();
+            if names.is_empty() {
+                tracing::warn!(
+                    queue = %queue,
+                    "SLABS_JOB_QUEUE_WORKERS names a queue that no registered job uses; ignoring it"
+                );
+                continue;
+            }
+            names.sort();
+            dedicated_names.extend(names.iter().cloned());
+            dedicated.push(WorkerPool::new(
+                queue.clone(),
+                workers,
+                ClaimFilter::Only(names),
+            ));
+        }
+        let reserved: usize = dedicated.iter().map(|pool| pool.concurrency).sum();
+        let shared_filter = if dedicated_names.is_empty() {
+            ClaimFilter::Any
+        } else {
+            dedicated_names.sort();
+            ClaimFilter::Except(dedicated_names)
+        };
+        let mut pools = vec![WorkerPool::new(
+            "general",
+            job_concurrency.saturating_sub(reserved).max(1),
+            shared_filter,
+        )];
+        pools.extend(dedicated);
+        pools
+    }
+
     /// Spawn background job worker tasks that stop cleanly when `shutdown` is signaled.
     ///
-    /// Delegates execution to [`Jobs::spawn_workers_with_telemetry`] for lease reclamation,
-    /// timeouts, panic isolation, dead-letter incident capture, and slow-job tracking,
-    /// returning the spawned [`JoinHandle`]s for graceful drain.
+    /// Splits workers into pools with [`JobRegistry::worker_pools`] and delegates execution to
+    /// [`Jobs::spawn_worker_pools_with_telemetry`] for lease reclamation, timeouts, panic
+    /// isolation, dead-letter incident capture, and slow-job tracking, returning the spawned
+    /// [`JoinHandle`]s for graceful drain.
     pub fn spawn_workers_with_shutdown(
         &self,
         ctx: &AppCtx,
         shutdown: &watch::Receiver<bool>,
     ) -> Vec<JoinHandle<()>> {
-        let concurrency = ctx.config.job_concurrency.max(1);
+        let pools = self.worker_pools(
+            ctx.config.job_concurrency.max(1),
+            &ctx.config.job_queue_workers,
+        );
+        if pools.len() > 1 {
+            for pool in &pools {
+                tracing::info!(
+                    pool = %pool.name,
+                    workers = pool.concurrency,
+                    "starting dedicated job worker pool"
+                );
+            }
+        }
         let poll_interval = Duration::from_millis(ctx.config.job_poll_interval_ms.max(50));
         let registry = self.clone();
         let worker_ctx = ctx.clone();
 
-        ctx.jobs.spawn_workers_with_telemetry(
-            concurrency,
+        ctx.jobs.spawn_worker_pools_with_telemetry(
+            &pools,
             poll_interval,
             shutdown,
             move |job| {
@@ -1907,16 +1992,29 @@ impl JobRegistry {
         for schedule in schedules {
             let sched_ctx = ctx.clone();
             let mut rx = shutdown.clone();
+            let (queue, max_attempts) = self.handlers.get(&schedule.job_name).map_or_else(
+                || {
+                    tracing::warn!(
+                        job = %schedule.job_name,
+                        "schedule names a job with no registered handler"
+                    );
+                    ("default".to_string(), 5)
+                },
+                |def| (def.queue.clone(), def.max_attempts),
+            );
             handles.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(schedule.every);
                 ticker.tick().await;
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if let Err(err) = sched_ctx
-                                .jobs
-                                .enqueue(&schedule.job_name, schedule.payload.clone())
-                                .await
+                            if let Err(err) = enqueue_scheduled(
+                                &sched_ctx,
+                                &schedule,
+                                &queue,
+                                max_attempts,
+                            )
+                            .await
                             {
                                 tracing::error!(
                                     job = %schedule.job_name,
@@ -1936,6 +2034,47 @@ impl JobRegistry {
         }
         handles
     }
+}
+
+/// Enqueue one tick of `schedule` on `queue`, skipping it while an earlier run is active when
+/// the schedule opted into [`ScheduleDef::skip_if_running`].
+async fn enqueue_scheduled(
+    ctx: &AppCtx,
+    schedule: &ScheduleDef,
+    queue: &str,
+    max_attempts: i64,
+) -> SlabResult<()> {
+    if schedule.skip_if_running {
+        let inserted = ctx
+            .jobs
+            .enqueue_unless_active(
+                &schedule.job_name,
+                queue,
+                schedule.payload.clone(),
+                max_attempts,
+            )
+            .await?;
+        if inserted.is_none() {
+            tracing::info!(
+                job = %schedule.job_name,
+                "skipped scheduled job; the previous run is still queued or running"
+            );
+        }
+        return Ok(());
+    }
+    let mut tx = ctx.db.begin().await?;
+    ctx.jobs
+        .enqueue_with_options_in_tx(
+            &mut tx,
+            &schedule.job_name,
+            queue,
+            schedule.payload.clone(),
+            max_attempts,
+            0,
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn default_deliver_webhook(ctx: AppCtx, payload: Value) -> SlabResult<()> {
@@ -4642,6 +4781,56 @@ mod tests {
         assert_eq!(events[0].1.as_deref(), Some(expected_sig.as_str()));
     }
 
+    #[test]
+    fn worker_pools_split_dedicated_queues_from_the_shared_pool() {
+        let registry = JobRegistry::new(vec![
+            JobDef::new("alert.send", |_ctx, _v| async { Ok(()) }).queue("alerts"),
+            JobDef::new("report.build", |_ctx, _v| async { Ok(()) }),
+        ]);
+
+        let shared_only = registry.worker_pools(4, &BTreeMap::new());
+        assert_eq!(shared_only.len(), 1);
+        assert_eq!(shared_only[0].concurrency, 4);
+        assert_eq!(shared_only[0].filter, ClaimFilter::Any);
+
+        let lanes = BTreeMap::from([
+            ("alerts".to_string(), 1),
+            ("webhooks".to_string(), 1),
+            ("ghost".to_string(), 2),
+        ]);
+        let pools = registry.worker_pools(4, &lanes);
+        let summary: Vec<(&str, usize, &ClaimFilter)> = pools
+            .iter()
+            .map(|p| (p.name.as_str(), p.concurrency, &p.filter))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "general",
+                    2,
+                    &ClaimFilter::Except(vec![
+                        "alert.send".to_string(),
+                        "slabs.deliver_webhook".to_string(),
+                    ])
+                ),
+                (
+                    "alerts",
+                    1,
+                    &ClaimFilter::Only(vec!["alert.send".to_string()])
+                ),
+                (
+                    "webhooks",
+                    1,
+                    &ClaimFilter::Only(vec!["slabs.deliver_webhook".to_string()])
+                ),
+            ]
+        );
+
+        // The shared pool always keeps a worker, even when lanes take the whole budget.
+        assert_eq!(registry.worker_pools(1, &lanes)[0].concurrency, 1);
+    }
+
     #[tokio::test]
     async fn deliver_webhook_job_finishes_without_retry_for_inactive_webhooks() {
         let storage_dir =
@@ -4682,6 +4871,53 @@ mod tests {
         assert_eq!(
             delivery[0].last_error.as_deref(),
             Some("webhook subscription is inactive")
+        );
+    }
+
+    #[tokio::test]
+    async fn schedules_use_the_job_queue_and_skip_while_a_run_is_pending() {
+        let storage_dir =
+            std::env::temp_dir().join(format!("slabs-sched-{}", slabs_core::id::new("t")));
+        let ctx = test_ctx(AppConfig::for_test("schedules", storage_dir)).await;
+        let registry = JobRegistry::new(vec![
+            JobDef::new("sweep", |_ctx, _v| async { Ok(()) })
+                .queue("checks")
+                .max_attempts(2),
+            JobDef::new("tick", |_ctx, _v| async { Ok(()) }),
+        ]);
+        let (tx, rx) = watch::channel(false);
+        let handles = registry.spawn_schedules_with_shutdown(
+            &ctx,
+            vec![
+                ScheduleDef::every(Duration::from_millis(20), "sweep", serde_json::json!({}))
+                    .skip_if_running(),
+                ScheduleDef::every(Duration::from_millis(20), "tick", serde_json::json!({})),
+            ],
+            &rx,
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = tx.send(true);
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT job_name, queue, max_attempts FROM slabs_jobs ORDER BY created_at",
+        )
+        .fetch_all(ctx.db.reader())
+        .await
+        .unwrap();
+        let sweeps: Vec<_> = rows.iter().filter(|r| r.0 == "sweep").collect();
+        assert_eq!(
+            sweeps.len(),
+            1,
+            "skip_if_running enqueued more than once: {rows:?}"
+        );
+        assert_eq!(sweeps[0].1, "checks");
+        assert_eq!(sweeps[0].2, 2);
+        assert!(
+            rows.iter().filter(|r| r.0 == "tick").count() > 1,
+            "schedules without skip_if_running enqueue every tick: {rows:?}"
         );
     }
 

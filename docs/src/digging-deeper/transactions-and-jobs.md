@@ -140,6 +140,19 @@ ctx.jobs
 
 Failed jobs retry with exponential backoff (`2^attempts` seconds, capped at 1024 seconds). Once `attempts >= max_attempts`, the worker marks the job `status` as `"dead"`.
 
+## Give a queue its own workers
+
+By default every job shares one pool of `SLABS_JOB_CONCURRENCY` workers (default `4`). A burst of slow jobs can occupy all of them. For example, 200 webhook deliveries to a receiver that times out after 10 seconds keep four workers busy for about eight minutes, and sign-in emails wait behind them.
+
+Set `SLABS_JOB_QUEUE_WORKERS` to give named queues their own workers:
+
+```bash
+SLABS_JOB_CONCURRENCY=4
+SLABS_JOB_QUEUE_WORKERS=alerts=1,webhooks=1
+```
+
+With these values, one worker runs only jobs whose `JobDef` uses `.queue("alerts")`, one runs only `"webhooks"` jobs such as the built-in `slabs.deliver_webhook`, and the remaining two run every other job. Dedicated workers count toward `SLABS_JOB_CONCURRENCY`, and the shared pool always keeps at least one worker. Slabs matches jobs to a queue by the `JobDef` registered under the job's name, so `ctx.jobs.enqueue_in_tx(&mut tx, "send_alert", payload)` lands on the `"alerts"` workers when `jobs/send_alert.rs` declares `.queue("alerts")`. Slabs logs a warning and ignores a queue that no registered job uses. Set the same value in code with `AppConfig::with_job_queue_workers("alerts", 1)`.
+
 ## Dispatch outbound webhooks in the same transaction
 
 Call `ctx.webhooks.dispatch_in_tx` before committing when an action notifies external webhook subscribers:
@@ -243,7 +256,7 @@ pub fn job() -> JobDef {
 }
 
 pub fn schedule() -> ScheduleDef {
-    ScheduleDef::every(Duration::from_secs(3600), "send_daily_digest", json!({}))
+    ScheduleDef::every(Duration::from_secs(3600), "send_daily_digest", json!({})).skip_if_running()
 }
 
 async fn run(ctx: AppCtx, _payload: Value) -> SlabResult<()> {
@@ -251,6 +264,8 @@ async fn run(ctx: AppCtx, _payload: Value) -> SlabResult<()> {
     Ok(())
 }
 ```
+
+Each tick enqueues the job on the queue and with the `max_attempts` from its `JobDef`. Without `.skip_if_running()`, a schedule enqueues a new job on every tick, so a run that takes longer than the interval piles up copies. With it, a tick does nothing while an earlier run with the same payload is still pending, running, or waiting to retry. The check and the insert happen in one SQL statement, so two server processes that share the database cannot both enqueue the same tick.
 
 In `src/lib.rs` (already wired by `slabs new app`):
 

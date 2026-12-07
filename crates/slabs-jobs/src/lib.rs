@@ -20,6 +20,12 @@
 //! - All timestamps are serialized as fixed-width UTC RFC 3339 microsecond strings so `SQLite`
 //!   lexicographic text ordering matches chronological order.
 //! - Pass a `job_name` that matches a registered runtime job handler.
+//! - [`Jobs::enqueue_unless_active`] inserts a job only when no `pending` or `running` row with
+//!   the same `job_name` and payload exists, in one atomic statement. Recurring schedules use it
+//!   to skip a tick while the previous run is still queued or running.
+//! - [`Jobs::spawn_worker_pools_with_telemetry`] runs separate worker pools, each claiming only
+//!   the job names its [`ClaimFilter`] allows, so a flood of one kind of job cannot occupy every
+//!   worker.
 //!
 //! # Example
 //!
@@ -122,6 +128,70 @@ pub struct JobRecord {
     /// Fixed-width UTC RFC 3339 timestamp of the last status update.
     pub updated_at: String,
 }
+
+/// Which jobs a worker may claim, matched by `job_name`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ClaimFilter {
+    /// Claim any ready job.
+    #[default]
+    Any,
+    /// Claim only jobs whose `job_name` is in this list.
+    Only(Vec<String>),
+    /// Claim any ready job whose `job_name` is not in this list.
+    Except(Vec<String>),
+}
+
+/// A group of workers that claim the same set of jobs, passed to
+/// [`Jobs::spawn_worker_pools_with_telemetry`].
+#[derive(Debug, Clone)]
+pub struct WorkerPool {
+    /// Name used in worker logs, such as a queue name or `"general"`.
+    pub name: String,
+    /// Number of worker tasks in this pool (at least 1 is spawned).
+    pub concurrency: usize,
+    /// Which jobs these workers claim.
+    pub filter: ClaimFilter,
+}
+
+impl WorkerPool {
+    /// Create a pool of `concurrency` workers named `name` that claim jobs allowed by `filter`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, concurrency: usize, filter: ClaimFilter) -> Self {
+        Self {
+            name: name.into(),
+            concurrency,
+            filter,
+        }
+    }
+}
+
+macro_rules! claim_next_sql {
+    ($filter:literal) => {
+        concat!(
+            "UPDATE slabs_jobs
+             SET status = 'running',
+                 attempts = attempts + 1,
+                 locked_until = ?,
+                 updated_at = ?
+             WHERE id = (
+                 SELECT id FROM slabs_jobs
+                 WHERE status = 'pending' AND run_at <= ?",
+            $filter,
+            "
+                 ORDER BY run_at ASC, created_at ASC
+                 LIMIT 1
+             )
+             RETURNING id, job_name, queue, payload_json, status, attempts, max_attempts,
+                       run_at, locked_until, last_error, created_at, updated_at"
+        )
+    };
+}
+
+const CLAIM_NEXT_ANY_SQL: &str = claim_next_sql!("");
+const CLAIM_NEXT_ONLY_SQL: &str =
+    claim_next_sql!(" AND job_name IN (SELECT value FROM json_each(?))");
+const CLAIM_NEXT_EXCEPT_SQL: &str =
+    claim_next_sql!(" AND job_name NOT IN (SELECT value FROM json_each(?))");
 
 /// Handle for enqueueing, claiming, and updating jobs in `slabs_jobs`.
 ///
@@ -246,12 +316,66 @@ impl Jobs {
         Ok(id)
     }
 
+    /// Enqueue a job on `queue` unless a `pending` or `running` job with the same `job_name` and
+    /// payload already exists, checked and inserted in one atomic statement.
+    ///
+    /// Returns `Ok(Some(job_id))` when a job was inserted and `Ok(None)` when an earlier one is
+    /// still queued, running, or waiting to retry. Clamps `max_attempts` to `1..=25` and rejects
+    /// serialized payloads larger than 256 KiB.
+    pub async fn enqueue_unless_active(
+        &self,
+        job_name: &str,
+        queue: &str,
+        payload: Value,
+        max_attempts: i64,
+    ) -> SlabResult<Option<String>> {
+        let payload_json = payload.to_string();
+        if payload_json.len() > MAX_PAYLOAD_BYTES {
+            return Err(SlabError::bad_request(format!(
+                "job payload exceeds maximum size of {MAX_PAYLOAD_BYTES} bytes"
+            )));
+        }
+        let max_attempts = max_attempts.clamp(1, 25);
+        let job_id = id::new("job");
+        let now_str = format_utc(self.clock.now());
+
+        let res = sqlx::query(
+            "INSERT INTO slabs_jobs
+                (id, job_name, queue, payload_json, status, attempts, max_attempts, run_at, locked_until, created_at, updated_at)
+             SELECT ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, ?, ?
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM slabs_jobs
+                 WHERE status IN ('pending', 'running') AND job_name = ? AND payload_json = ?
+             )",
+        )
+        .bind(&job_id)
+        .bind(job_name)
+        .bind(queue)
+        .bind(&payload_json)
+        .bind(max_attempts)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(job_name)
+        .bind(&payload_json)
+        .execute(self.db.pool())
+        .await?;
+
+        Ok((res.rows_affected() > 0).then_some(job_id))
+    }
+
     /// Claim the oldest ready job atomically using `SQLite` `UPDATE ... RETURNING`.
     ///
     /// Selects one `pending` row with `run_at <= now`, sets `status` to `running`, increments
     /// `attempts` by 1, and records a 300-second lease in `locked_until`. Returns `None` when
     /// no job is ready.
     pub async fn claim_next(&self) -> SlabResult<Option<JobRecord>> {
+        self.claim_next_matching(&ClaimFilter::Any).await
+    }
+
+    /// Claim the oldest ready job whose `job_name` passes `filter`, with the same lease and
+    /// attempt accounting as [`Jobs::claim_next`].
+    pub async fn claim_next_matching(&self, filter: &ClaimFilter) -> SlabResult<Option<JobRecord>> {
         let now = self.clock.now();
         let now_str = format_utc(now);
         let locked_until = now
@@ -259,26 +383,21 @@ impl Jobs {
             .ok_or_else(|| SlabError::internal("job lease timestamp overflow"))?;
         let locked_until_str = format_utc(locked_until);
 
-        let job: Option<JobRecord> = sqlx::query_as(
-            "UPDATE slabs_jobs
-             SET status = 'running',
-                 attempts = attempts + 1,
-                 locked_until = ?,
-                 updated_at = ?
-             WHERE id = (
-                 SELECT id FROM slabs_jobs
-                 WHERE status = 'pending' AND run_at <= ?
-                 ORDER BY run_at ASC, created_at ASC
-                 LIMIT 1
-             )
-             RETURNING id, job_name, queue, payload_json, status, attempts, max_attempts,
-                       run_at, locked_until, last_error, created_at, updated_at",
-        )
-        .bind(&locked_until_str)
-        .bind(&now_str)
-        .bind(&now_str)
-        .fetch_optional(self.db.pool())
-        .await?;
+        let (sql, names) = match filter {
+            ClaimFilter::Any => (CLAIM_NEXT_ANY_SQL, None),
+            ClaimFilter::Only(names) => (CLAIM_NEXT_ONLY_SQL, Some(names)),
+            ClaimFilter::Except(names) => (CLAIM_NEXT_EXCEPT_SQL, Some(names)),
+        };
+        let mut query = sqlx::query_as::<_, JobRecord>(sql)
+            .bind(locked_until_str)
+            .bind(now_str.clone())
+            .bind(now_str);
+        if let Some(names) = names {
+            let names_json = serde_json::to_string(names)
+                .map_err(|e| SlabError::internal(format!("serialize job names: {e}")))?;
+            query = query.bind(names_json);
+        }
+        let job = query.fetch_optional(self.db.pool()).await?;
 
         Ok(job)
     }
@@ -557,69 +676,110 @@ impl Jobs {
         F: Fn(JobRecord) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SlabResult<()>> + Send + 'static,
     {
-        let concurrency = concurrency.max(1);
+        self.spawn_worker_pools_with_telemetry(
+            &[WorkerPool::new("general", concurrency, ClaimFilter::Any)],
+            poll_interval,
+            shutdown,
+            handler,
+            incidents,
+            slow_job_ms,
+            git_sha,
+        )
+    }
+
+    /// Spawn one or more [`WorkerPool`]s with the same execution, retry, and telemetry behavior as
+    /// [`Jobs::spawn_workers_with_telemetry`].
+    ///
+    /// Each pool's workers claim only jobs allowed by its [`ClaimFilter`]. Worker 0 of the first
+    /// pool also reclaims expired leases for every job, so list a pool that claims broadly first.
+    /// Returns every spawned [`tokio::task::JoinHandle`] so callers can await graceful drain.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value,
+        clippy::too_many_lines,
+        reason = "public worker spawner preserves explicit telemetry parameters without an extra config struct"
+    )]
+    pub fn spawn_worker_pools_with_telemetry<F, Fut>(
+        &self,
+        pools: &[WorkerPool],
+        poll_interval: std::time::Duration,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+        handler: F,
+        incidents: Option<Incidents>,
+        slow_job_ms: u64,
+        git_sha: Option<String>,
+    ) -> Vec<tokio::task::JoinHandle<()>>
+    where
+        F: Fn(JobRecord) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SlabResult<()>> + Send + 'static,
+    {
         let poll_interval = poll_interval.max(std::time::Duration::from_millis(50));
         let handler = Arc::new(handler);
-        let mut worker_tasks = Vec::with_capacity(concurrency);
+        let mut worker_tasks = Vec::new();
 
-        for worker_idx in 0..concurrency {
-            let jobs = self.clone();
-            let handler = Arc::clone(&handler);
-            let mut rx = shutdown.clone();
-            let incidents = incidents.clone();
-            let git_sha = git_sha.clone();
-            let handle = tokio::spawn(async move {
-                let mut last_reclaim = tokio::time::Instant::now();
-                let reclaim_interval = std::time::Duration::from_secs(STALE_RECLAIM_INTERVAL_SECS);
+        for (pool_idx, pool) in pools.iter().enumerate() {
+            for worker_idx in 0..pool.concurrency.max(1) {
+                let jobs = self.clone();
+                let handler = Arc::clone(&handler);
+                let mut rx = shutdown.clone();
+                let incidents = incidents.clone();
+                let git_sha = git_sha.clone();
+                let filter = pool.filter.clone();
+                let pool_name = pool.name.clone();
+                let reclaims_stale = pool_idx == 0 && worker_idx == 0;
+                let handle = tokio::spawn(async move {
+                    let mut last_reclaim = tokio::time::Instant::now();
+                    let reclaim_interval =
+                        std::time::Duration::from_secs(STALE_RECLAIM_INTERVAL_SECS);
 
-                loop {
-                    if *rx.borrow() {
-                        break;
-                    }
-
-                    if worker_idx == 0 && last_reclaim.elapsed() >= reclaim_interval {
-                        last_reclaim = tokio::time::Instant::now();
-                        if let Err(err) = jobs.reclaim_stale_jobs().await {
-                            tracing::error!(
-                                worker = worker_idx,
-                                error = %err,
-                                "failed to reclaim stale jobs"
-                            );
+                    loop {
+                        if *rx.borrow() {
+                            break;
                         }
-                    }
 
-                    match jobs.claim_next().await {
-                        Ok(Some(job)) => {
-                            let started = Instant::now();
-                            let exec_fut = tokio::time::timeout(
-                                std::time::Duration::from_secs(JOB_TIMEOUT_SECONDS),
-                                AssertUnwindSafe(handler(job.clone())).catch_unwind(),
-                            );
-                            let outcome = exec_fut.await;
-                            let latency_ms =
-                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            let source_file = format!("jobs/{}.rs", job.job_name);
+                        if reclaims_stale && last_reclaim.elapsed() >= reclaim_interval {
+                            last_reclaim = tokio::time::Instant::now();
+                            if let Err(err) = jobs.reclaim_stale_jobs().await {
+                                tracing::error!(
+                                    worker = worker_idx,
+                                    error = %err,
+                                    "failed to reclaim stale jobs"
+                                );
+                            }
+                        }
 
-                            match outcome {
-                                Ok(Ok(Ok(()))) => match jobs.mark_done_attempt(&job).await {
-                                    Ok(false) => {
-                                        tracing::warn!(
-                                            job_id = %job.id,
-                                            attempt = job.attempts,
-                                            "skipped marking stale job attempt done after lease reclamation"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            job_id = %job.id,
-                                            error = %err,
-                                            "failed to mark job done"
-                                        );
-                                    }
-                                    Ok(true) => {
-                                        if latency_ms >= slow_job_ms {
-                                            if let Some(ref inc) = incidents {
-                                                let input = IncidentInput {
+                        match jobs.claim_next_matching(&filter).await {
+                            Ok(Some(job)) => {
+                                let started = Instant::now();
+                                let exec_fut = tokio::time::timeout(
+                                    std::time::Duration::from_secs(JOB_TIMEOUT_SECONDS),
+                                    AssertUnwindSafe(handler(job.clone())).catch_unwind(),
+                                );
+                                let outcome = exec_fut.await;
+                                let latency_ms = u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                let source_file = format!("jobs/{}.rs", job.job_name);
+
+                                match outcome {
+                                    Ok(Ok(Ok(()))) => match jobs.mark_done_attempt(&job).await {
+                                        Ok(false) => {
+                                            tracing::warn!(
+                                                job_id = %job.id,
+                                                attempt = job.attempts,
+                                                "skipped marking stale job attempt done after lease reclamation"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::error!(
+                                                job_id = %job.id,
+                                                error = %err,
+                                                "failed to mark job done"
+                                            );
+                                        }
+                                        Ok(true) => {
+                                            if latency_ms >= slow_job_ms {
+                                                if let Some(ref inc) = incidents {
+                                                    let input = IncidentInput {
                                                     kind: "slow_job".into(),
                                                     source_file,
                                                     route_pattern: Some(job.job_name.clone()),
@@ -641,72 +801,72 @@ impl Jobs {
                                                     git_sha: git_sha.clone(),
                                                     custom_fingerprint: None,
                                                 };
-                                                if let Err(inc_err) = inc.record(input).await {
-                                                    tracing::error!(
-                                                        job_id = %job.id,
-                                                        error = %inc_err,
-                                                        "failed to record slow_job incident"
-                                                    );
+                                                    if let Err(inc_err) = inc.record(input).await {
+                                                        tracing::error!(
+                                                            job_id = %job.id,
+                                                            error = %inc_err,
+                                                            "failed to record slow_job incident"
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                },
-                                Ok(Ok(Err(err))) => {
-                                    let err_str = err.to_string();
-                                    let is_permanent = matches!(
-                                        err,
-                                        SlabError::BadRequest(_)
-                                            | SlabError::Validation { .. }
-                                            | SlabError::ValidationErrors(_)
-                                    );
-                                    let mut became_dead =
-                                        is_permanent || job.attempts >= job.max_attempts;
-                                    if is_permanent {
-                                        tracing::warn!(
-                                            job_id = %job.id,
-                                            job_name = %job.job_name,
-                                            error = %err,
-                                            "job failed permanently; dead-lettering"
+                                    },
+                                    Ok(Ok(Err(err))) => {
+                                        let err_str = err.to_string();
+                                        let is_permanent = matches!(
+                                            err,
+                                            SlabError::BadRequest(_)
+                                                | SlabError::Validation { .. }
+                                                | SlabError::ValidationErrors(_)
                                         );
-                                        match jobs.mark_dead_attempt(&job, &err_str).await {
-                                            Ok(true) => {}
-                                            Ok(false) => {
-                                                became_dead = false;
-                                                tracing::warn!(
-                                                    job_id = %job.id,
-                                                    attempt = job.attempts,
-                                                    "skipped dead-lettering stale job attempt after lease reclamation"
-                                                );
+                                        let mut became_dead =
+                                            is_permanent || job.attempts >= job.max_attempts;
+                                        if is_permanent {
+                                            tracing::warn!(
+                                                job_id = %job.id,
+                                                job_name = %job.job_name,
+                                                error = %err,
+                                                "job failed permanently; dead-lettering"
+                                            );
+                                            match jobs.mark_dead_attempt(&job, &err_str).await {
+                                                Ok(true) => {}
+                                                Ok(false) => {
+                                                    became_dead = false;
+                                                    tracing::warn!(
+                                                        job_id = %job.id,
+                                                        attempt = job.attempts,
+                                                        "skipped dead-lettering stale job attempt after lease reclamation"
+                                                    );
+                                                }
+                                                Err(mark_err) => {
+                                                    tracing::error!(
+                                                        job_id = %job.id,
+                                                        error = %mark_err,
+                                                        "failed to mark job dead"
+                                                    );
+                                                }
                                             }
-                                            Err(mark_err) => {
+                                        } else {
+                                            tracing::warn!(
+                                                job_id = %job.id,
+                                                job_name = %job.job_name,
+                                                error = %err,
+                                                "job execution failed"
+                                            );
+                                            if let Err(mark_err) =
+                                                jobs.mark_failed(&job, &err_str).await
+                                            {
                                                 tracing::error!(
                                                     job_id = %job.id,
                                                     error = %mark_err,
-                                                    "failed to mark job dead"
+                                                    "failed to mark job failed"
                                                 );
                                             }
                                         }
-                                    } else {
-                                        tracing::warn!(
-                                            job_id = %job.id,
-                                            job_name = %job.job_name,
-                                            error = %err,
-                                            "job execution failed"
-                                        );
-                                        if let Err(mark_err) =
-                                            jobs.mark_failed(&job, &err_str).await
-                                        {
-                                            tracing::error!(
-                                                job_id = %job.id,
-                                                error = %mark_err,
-                                                "failed to mark job failed"
-                                            );
-                                        }
-                                    }
-                                    if became_dead {
-                                        if let Some(ref inc) = incidents {
-                                            let input = IncidentInput {
+                                        if became_dead {
+                                            if let Some(ref inc) = incidents {
+                                                let input = IncidentInput {
                                                 kind: "job_dead".into(),
                                                 source_file,
                                                 route_pattern: Some(job.job_name.clone()),
@@ -726,44 +886,45 @@ impl Jobs {
                                                 git_sha: git_sha.clone(),
                                                 custom_fingerprint: None,
                                             };
-                                            if let Err(inc_err) = inc.record(input).await {
-                                                tracing::error!(
-                                                    job_id = %job.id,
-                                                    error = %inc_err,
-                                                    "failed to record job_dead incident"
-                                                );
+                                                if let Err(inc_err) = inc.record(input).await {
+                                                    tracing::error!(
+                                                        job_id = %job.id,
+                                                        error = %inc_err,
+                                                        "failed to record job_dead incident"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Ok(Err(panic_payload)) => {
-                                    let panic_msg = if let Some(s) =
-                                        panic_payload.downcast_ref::<&str>()
-                                    {
-                                        (*s).to_owned()
-                                    } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                                        s.clone()
-                                    } else {
-                                        "job handler panicked".to_owned()
-                                    };
-                                    tracing::error!(
-                                        job_id = %job.id,
-                                        job_name = %job.job_name,
-                                        panic = %panic_msg,
-                                        "job handler panicked"
-                                    );
-                                    if let Err(mark_err) =
-                                        jobs.mark_failed(&job, "job handler panicked").await
-                                    {
+                                    Ok(Err(panic_payload)) => {
+                                        let panic_msg =
+                                            if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                                                (*s).to_owned()
+                                            } else if let Some(s) =
+                                                panic_payload.downcast_ref::<String>()
+                                            {
+                                                s.clone()
+                                            } else {
+                                                "job handler panicked".to_owned()
+                                            };
                                         tracing::error!(
                                             job_id = %job.id,
-                                            error = %mark_err,
-                                            "failed to mark panicked job failed"
+                                            job_name = %job.job_name,
+                                            panic = %panic_msg,
+                                            "job handler panicked"
                                         );
-                                    }
-                                    if job.attempts >= job.max_attempts {
-                                        if let Some(ref inc) = incidents {
-                                            let input = IncidentInput {
+                                        if let Err(mark_err) =
+                                            jobs.mark_failed(&job, "job handler panicked").await
+                                        {
+                                            tracing::error!(
+                                                job_id = %job.id,
+                                                error = %mark_err,
+                                                "failed to mark panicked job failed"
+                                            );
+                                        }
+                                        if job.attempts >= job.max_attempts {
+                                            if let Some(ref inc) = incidents {
+                                                let input = IncidentInput {
                                                 kind: "job_dead".into(),
                                                 source_file,
                                                 route_pattern: Some(job.job_name.clone()),
@@ -785,86 +946,87 @@ impl Jobs {
                                                 git_sha: git_sha.clone(),
                                                 custom_fingerprint: None,
                                             };
-                                            if let Err(inc_err) = inc.record(input).await {
-                                                tracing::error!(
-                                                    job_id = %job.id,
-                                                    error = %inc_err,
-                                                    "failed to record job_dead panic incident"
-                                                );
+                                                if let Err(inc_err) = inc.record(input).await {
+                                                    tracing::error!(
+                                                        job_id = %job.id,
+                                                        error = %inc_err,
+                                                        "failed to record job_dead panic incident"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Err(_elapsed) => {
-                                    tracing::error!(
-                                        job_id = %job.id,
-                                        job_name = %job.job_name,
-                                        "job handler timed out"
-                                    );
-                                    if let Err(mark_err) =
-                                        jobs.mark_failed(&job, "job handler timed out").await
-                                    {
+                                    Err(_elapsed) => {
                                         tracing::error!(
                                             job_id = %job.id,
-                                            error = %mark_err,
-                                            "failed to mark timed-out job failed"
+                                            job_name = %job.job_name,
+                                            "job handler timed out"
                                         );
-                                    }
-                                    if job.attempts >= job.max_attempts {
-                                        if let Some(ref inc) = incidents {
-                                            let input = IncidentInput {
-                                                kind: "job_dead".into(),
-                                                source_file,
-                                                route_pattern: Some(job.job_name.clone()),
-                                                status_code: None,
-                                                error_message: "job handler timed out".into(),
-                                                detail: Some(format!(
+                                        if let Err(mark_err) =
+                                            jobs.mark_failed(&job, "job handler timed out").await
+                                        {
+                                            tracing::error!(
+                                                job_id = %job.id,
+                                                error = %mark_err,
+                                                "failed to mark timed-out job failed"
+                                            );
+                                        }
+                                        if job.attempts >= job.max_attempts {
+                                            if let Some(ref inc) = incidents {
+                                                let input = IncidentInput {
+                                                    kind: "job_dead".into(),
+                                                    source_file,
+                                                    route_pattern: Some(job.job_name.clone()),
+                                                    status_code: None,
+                                                    error_message: "job handler timed out".into(),
+                                                    detail: Some(format!(
                                                     "job {} ({}) timed out after {}/{} attempts",
                                                     job.id,
                                                     job.job_name,
                                                     job.attempts,
                                                     job.max_attempts
                                                 )),
-                                                context_json: json!({
-                                                    "job_id": job.id,
-                                                    "job_type": job.job_name,
-                                                    "attempts": job.attempts,
-                                                    "max_attempts": job.max_attempts,
-                                                    "latency_ms": latency_ms,
-                                                }),
-                                                git_sha: git_sha.clone(),
-                                                custom_fingerprint: None,
-                                            };
-                                            if let Err(inc_err) = inc.record(input).await {
-                                                tracing::error!(
-                                                    job_id = %job.id,
-                                                    error = %inc_err,
-                                                    "failed to record job_dead timeout incident"
-                                                );
+                                                    context_json: json!({
+                                                        "job_id": job.id,
+                                                        "job_type": job.job_name,
+                                                        "attempts": job.attempts,
+                                                        "max_attempts": job.max_attempts,
+                                                        "latency_ms": latency_ms,
+                                                    }),
+                                                    git_sha: git_sha.clone(),
+                                                    custom_fingerprint: None,
+                                                };
+                                                if let Err(inc_err) = inc.record(input).await {
+                                                    tracing::error!(
+                                                        job_id = %job.id,
+                                                        error = %inc_err,
+                                                        "failed to record job_dead timeout incident"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Ok(None) => {
-                            tokio::select! {
-                                () = tokio::time::sleep(poll_interval) => {},
-                                _ = rx.changed() => { break; }
+                            Ok(None) => {
+                                tokio::select! {
+                                    () = tokio::time::sleep(poll_interval) => {},
+                                    _ = rx.changed() => { break; }
+                                }
                             }
-                        }
-                        Err(err) => {
-                            tracing::error!(worker = worker_idx, error = %err, "job worker error");
-                            tokio::select! {
-                                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
-                                _ = rx.changed() => { break; }
+                            Err(err) => {
+                                tracing::error!(pool = %pool_name, worker = worker_idx, error = %err, "job worker error");
+                                tokio::select! {
+                                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                                    _ = rx.changed() => { break; }
+                                }
                             }
                         }
                     }
-                }
-                tracing::debug!(worker = worker_idx, "job worker shut down cleanly");
-            });
-            worker_tasks.push(handle);
+                    tracing::debug!(pool = %pool_name, worker = worker_idx, "job worker shut down cleanly");
+                });
+                worker_tasks.push(handle);
+            }
         }
 
         worker_tasks
@@ -1086,6 +1248,160 @@ mod tests {
         assert_eq!(r_panic.last_error.as_deref(), Some("job handler panicked"));
         assert_eq!(r_bad.status, "dead");
         assert_eq!(r_ok.status, "done");
+    }
+
+    #[tokio::test]
+    async fn claim_next_matching_filters_by_job_name() {
+        let (_db, jobs) = setup_jobs().await;
+        let a = jobs.enqueue("a", json!({})).await.unwrap();
+        let b = jobs.enqueue("b", json!({})).await.unwrap();
+        let c = jobs.enqueue("c", json!({})).await.unwrap();
+
+        let only_missing = ClaimFilter::Only(vec!["zzz".to_string()]);
+        assert!(jobs
+            .claim_next_matching(&only_missing)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(jobs
+            .claim_next_matching(&ClaimFilter::Only(Vec::new()))
+            .await
+            .unwrap()
+            .is_none());
+
+        let only_b = ClaimFilter::Only(vec!["b".to_string()]);
+        assert_eq!(
+            jobs.claim_next_matching(&only_b).await.unwrap().unwrap().id,
+            b
+        );
+        let except_a = ClaimFilter::Except(vec!["a".to_string()]);
+        let claimed_c = jobs.claim_next_matching(&except_a).await.unwrap().unwrap();
+        assert_eq!(claimed_c.id, c);
+        assert_eq!(claimed_c.status, "running");
+        assert_eq!(claimed_c.attempts, 1);
+        assert_eq!(jobs.claim_next().await.unwrap().unwrap().id, a);
+        assert!(jobs
+            .claim_next_matching(&ClaimFilter::Except(Vec::new()))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn enqueue_unless_active_skips_while_pending_or_running() {
+        let (_db, jobs) = setup_jobs().await;
+        let payload = json!({ "sweep": true });
+
+        let first = jobs
+            .enqueue_unless_active("sweep", "checks", payload.clone(), 2)
+            .await
+            .unwrap()
+            .expect("first enqueue inserts");
+        assert!(jobs
+            .enqueue_unless_active("sweep", "checks", payload.clone(), 2)
+            .await
+            .unwrap()
+            .is_none());
+        // A different payload is a different schedule.
+        assert!(jobs
+            .enqueue_unless_active("sweep", "checks", json!({ "sweep": false }), 2)
+            .await
+            .unwrap()
+            .is_some());
+
+        let claimed = jobs
+            .claim_next_matching(&ClaimFilter::Only(vec!["sweep".to_string()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, first);
+        assert_eq!(claimed.queue, "checks");
+        assert_eq!(claimed.max_attempts, 2);
+        assert!(jobs
+            .enqueue_unless_active("sweep", "checks", payload.clone(), 2)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(jobs.mark_done_attempt(&claimed).await.unwrap());
+        assert!(jobs
+            .enqueue_unless_active("sweep", "checks", payload, 2)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_pools_keep_a_blocked_lane_from_stalling_other_jobs() {
+        let (_db, jobs) = setup_jobs().await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fast_ran = Arc::new(AtomicUsize::new(0));
+
+        let slow_id = jobs.enqueue("slow", json!({})).await.unwrap();
+        let fast_id = jobs.enqueue("fast", json!({})).await.unwrap();
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handler_release = Arc::clone(&release);
+        let handler_fast_ran = Arc::clone(&fast_ran);
+        let handles = jobs.spawn_worker_pools_with_telemetry(
+            &[
+                WorkerPool::new("general", 1, ClaimFilter::Except(vec!["slow".into()])),
+                WorkerPool::new("slow", 1, ClaimFilter::Only(vec!["slow".into()])),
+            ],
+            std::time::Duration::from_millis(50),
+            &rx,
+            move |job| {
+                let release = Arc::clone(&handler_release);
+                let fast_ran = Arc::clone(&handler_fast_ran);
+                async move {
+                    if job.job_name == "slow" {
+                        release.notified().await;
+                    } else {
+                        fast_ran.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            },
+            None,
+            60_000,
+            None,
+        );
+        assert_eq!(handles.len(), 2);
+
+        for _ in 0..40 {
+            if fast_ran.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(fast_ran.load(Ordering::SeqCst), 1);
+        let rows = jobs.list_recent(10).await.unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.id == fast_id).unwrap().status,
+            "done"
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.id == slow_id).unwrap().status,
+            "running"
+        );
+
+        release.notify_one();
+        for _ in 0..40 {
+            let rows = jobs.list_recent(10).await.unwrap();
+            if rows.iter().find(|r| r.id == slow_id).unwrap().status == "done" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let _ = tx.send(true);
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        let rows = jobs.list_recent(10).await.unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.id == slow_id).unwrap().status,
+            "done"
+        );
     }
 
     #[tokio::test]

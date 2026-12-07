@@ -107,6 +107,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_PUBLIC_DIR` | `./public` | Directory of replacement static error pages. `404.html`, `422.html`, `500.html`, or any other `{status}.html` replaces the built-in page for that status. `500.html` also covers other 5xx responses that have no file of their own. Missing files use the built-in pages. Override in code with `AppConfig::with_public_dir`. |
 | `SLABS_JOB_POLL_MS` | `500` | Background job worker poll interval in milliseconds (minimum `50`). |
 | `SLABS_JOB_CONCURRENCY` | `4` | Maximum concurrent background job worker tasks (minimum `1`). |
+| `SLABS_JOB_QUEUE_WORKERS` | Unset | Comma-separated `queue=count` pairs, such as `alerts=1,webhooks=1`. Each listed queue gets its own workers, which run only jobs whose `JobDef` uses that queue. The other `SLABS_JOB_CONCURRENCY` workers, at least `1`, run every other job. Unset runs every job on one shared pool. |
 | `SLABS_JOB_RETENTION_DAYS` | `7` | Days completed (`status = 'done'`) rows in `slabs_jobs` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. Pending, running, and dead-letter jobs are never purged. |
 | `SLABS_AUDIT_RETENTION_DAYS` | `90` | Days rows in `slabs_audit_log` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |
 | `SLABS_MAIL_OUTBOX_RETENTION_DAYS` | `30` | Days rows in `slabs_mail_outbox` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. |

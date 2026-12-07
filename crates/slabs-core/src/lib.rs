@@ -44,6 +44,7 @@
 //! - `SLABS_PUBLIC_DIR`: directory of replacement static error pages (`404.html`, `422.html`, `500.html`, or any other `{status}.html`). Defaults to `"./public"`. Missing files use the built-in pages.
 //! - `SLABS_JOB_POLL_MS`: background worker poll interval in milliseconds. Defaults to `500`.
 //! - `SLABS_JOB_CONCURRENCY`: maximum concurrent background jobs. Defaults to `4`.
+//! - `SLABS_JOB_QUEUE_WORKERS`: optional comma-separated `queue=count` pairs (for example `"alerts=1,webhooks=1"`) that give each named queue its own workers. Jobs on those queues run only on their dedicated workers, and the remaining `SLABS_JOB_CONCURRENCY` workers (at least 1) run everything else. Unset runs every job on one shared pool.
 //! - `SLABS_JOB_RETENTION_DAYS`: number of days completed background jobs are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `7`.
 //! - `SLABS_AUDIT_RETENTION_DAYS`: number of days audit log rows are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `90`.
 //! - `SLABS_MAIL_OUTBOX_RETENTION_DAYS`: number of days `slabs_mail_outbox` rows are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `30`.
@@ -833,6 +834,33 @@ const fn default_webhook_disable_after_failures() -> u32 {
     50
 }
 
+/// Parse `SLABS_JOB_QUEUE_WORKERS`-style `queue=count` pairs, skipping blank names, zero counts,
+/// and malformed entries. A queue listed twice keeps its last count.
+#[must_use]
+pub fn parse_job_queue_workers(raw: &str) -> BTreeMap<String, usize> {
+    let mut lanes = BTreeMap::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let parsed = entry.split_once('=').and_then(|(queue, count)| {
+            let queue = queue.trim();
+            let count = count.trim().parse::<usize>().ok()?;
+            (!queue.is_empty() && count > 0).then(|| (queue.to_string(), count))
+        });
+        if let Some((queue, count)) = parsed {
+            lanes.insert(queue, count);
+        } else {
+            tracing::warn!(
+                entry,
+                "ignoring SLABS_JOB_QUEUE_WORKERS entry; expected queue=count with count > 0"
+            );
+        }
+    }
+    lanes
+}
+
 /// Runtime configuration loaded from `SLABS_*` and `DATABASE_URL` environment variables.
 #[derive(Clone, Serialize, Deserialize)]
 #[allow(
@@ -870,6 +898,12 @@ pub struct AppConfig {
     pub job_poll_interval_ms: u64,
     /// Maximum number of background jobs executed concurrently (`SLABS_JOB_CONCURRENCY`, default `4`).
     pub job_concurrency: usize,
+    /// Dedicated worker counts per job queue (`SLABS_JOB_QUEUE_WORKERS`, default empty).
+    ///
+    /// Jobs whose registered queue appears here run only on that queue's workers. These workers
+    /// count toward `job_concurrency`; the shared pool keeps at least one worker.
+    #[serde(default)]
+    pub job_queue_workers: BTreeMap<String, usize>,
     /// Completed jobs older than this many days are purged by automatic housekeeping (`SLABS_JOB_RETENTION_DAYS`, default `7`; `0` disables pruning).
     pub job_retention_days: u64,
     /// Audit log rows older than this many days are purged by automatic housekeeping (`SLABS_AUDIT_RETENTION_DAYS`, default `90`; `0` disables pruning).
@@ -976,6 +1010,7 @@ impl fmt::Debug for AppConfig {
             .field("public_dir", &self.public_dir)
             .field("job_poll_interval_ms", &self.job_poll_interval_ms)
             .field("job_concurrency", &self.job_concurrency)
+            .field("job_queue_workers", &self.job_queue_workers)
             .field("job_retention_days", &self.job_retention_days)
             .field("audit_retention_days", &self.audit_retention_days)
             .field(
@@ -1042,6 +1077,7 @@ impl AppConfig {
         "SLABS_INCIDENT_WEBHOOK_URL",
         "SLABS_JOB_CONCURRENCY",
         "SLABS_JOB_POLL_MS",
+        "SLABS_JOB_QUEUE_WORKERS",
         "SLABS_JOB_RETENTION_DAYS",
         "SLABS_LOG_FORMAT",
         "SLABS_MAIL_FROM",
@@ -1244,6 +1280,9 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4),
+            job_queue_workers: std::env::var("SLABS_JOB_QUEUE_WORKERS")
+                .map(|raw| parse_job_queue_workers(&raw))
+                .unwrap_or_default(),
             job_retention_days: std::env::var("SLABS_JOB_RETENTION_DAYS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1349,6 +1388,7 @@ impl AppConfig {
             assets_dir,
             job_poll_interval_ms: 50,
             job_concurrency: 2,
+            job_queue_workers: BTreeMap::new(),
             job_retention_days: 7,
             audit_retention_days: default_audit_retention_days(),
             mail_outbox_retention_days: default_mail_outbox_retention_days(),
@@ -1484,6 +1524,18 @@ impl AppConfig {
     #[must_use]
     pub fn with_job_concurrency(mut self, job_concurrency: usize) -> Self {
         self.job_concurrency = job_concurrency.max(1);
+        self
+    }
+
+    /// Give `queue` its own `workers` background workers (`0` removes the dedicated pool).
+    #[must_use]
+    pub fn with_job_queue_workers(mut self, queue: impl Into<String>, workers: usize) -> Self {
+        let queue = queue.into();
+        if workers == 0 {
+            self.job_queue_workers.remove(&queue);
+        } else {
+            self.job_queue_workers.insert(queue, workers);
+        }
         self
     }
 
@@ -2306,6 +2358,24 @@ pub mod redact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_job_queue_workers_keeps_valid_pairs_only() {
+        let lanes =
+            parse_job_queue_workers(" alerts=1, webhooks = 2 ,bad, =3, zero=0, x=y,alerts=3,");
+        assert_eq!(
+            lanes.into_iter().collect::<Vec<_>>(),
+            vec![("alerts".to_string(), 3), ("webhooks".to_string(), 2)]
+        );
+        assert!(parse_job_queue_workers("").is_empty());
+
+        let config = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
+            .with_job_queue_workers("alerts", 2)
+            .with_job_queue_workers("webhooks", 1)
+            .with_job_queue_workers("webhooks", 0);
+        assert_eq!(config.job_queue_workers.get("alerts"), Some(&2));
+        assert!(!config.job_queue_workers.contains_key("webhooks"));
+    }
 
     #[test]
     fn webhook_disable_after_failures_defaults_to_fifty() {
