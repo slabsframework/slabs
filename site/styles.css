@@ -1049,6 +1049,100 @@ html:not([data-theme-pref]) .icon-system,
 }
 
 /* ==========================================================================
+   Comparison Table
+   ========================================================================== */
+
+.comparison-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--slabs-border);
+  border-radius: var(--slabs-radius-lg);
+  background-color: var(--bg);
+  box-shadow: var(--slabs-shadow);
+}
+
+.comparison-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.55;
+  text-align: left;
+}
+
+.comparison-table thead th {
+  padding: 14px 16px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--slabs-heading);
+  background-color: var(--slabs-code-header);
+  border-bottom: 1px solid var(--slabs-border);
+  white-space: nowrap;
+}
+
+.comparison-table thead th:nth-child(2) {
+  color: var(--slabs-accent-text);
+}
+
+.comparison-table tbody th,
+.comparison-table tbody td {
+  padding: 14px 16px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--slabs-border);
+  color: var(--slabs-muted);
+}
+
+.comparison-table tbody tr:last-child th,
+.comparison-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.comparison-table tbody th {
+  font-weight: 600;
+  color: var(--slabs-heading);
+  white-space: nowrap;
+}
+
+.comparison-table tbody td:nth-child(2) {
+  color: var(--fg);
+  background-color: var(--slabs-accent-soft);
+  font-weight: 500;
+}
+
+/* ==========================================================================
+   FAQ Grid
+   ========================================================================== */
+
+.faq-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.faq-item {
+  padding: 24px;
+  border-radius: var(--slabs-radius-lg);
+  border: 1px solid var(--slabs-border);
+  background-color: var(--slabs-card-bg);
+}
+
+.faq-item h3 {
+  margin: 0 0 10px;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--slabs-heading);
+}
+
+.faq-item p {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.62;
+  color: var(--slabs-muted);
+}
+
+/* ==========================================================================
    Footer
    ========================================================================== */
 
@@ -1194,7 +1288,8 @@ html:not([data-theme-pref]) .icon-system,
   .cap-grid,
   .principles-grid,
   .examples-grid,
-  .quickstart-steps {
+  .quickstart-steps,
+  .faq-grid {
     grid-template-columns: 1fr;
   }
 

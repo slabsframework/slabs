@@ -3,13 +3,139 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Slabs, a full-stack Rust web framework</title>
-  <meta name="description" content="Slabs is the full-stack Rust web framework where you and dozens of agents ship at once. Every HTTP endpoint lives in one self-contained file with compile-time discovery and no Node.js.">
-  <meta property="og:title" content="Slabs, a full-stack Rust web framework">
-  <meta property="og:description" content="The web framework where you and dozens of agents ship at once. Raw SQL transactions, server-rendered HTML, durable SQLite jobs, and compile-time discovery in a single Rust binary.">
+  <title>Slabs — Full-Stack Rust Web Framework for Humans &amp; AI Agents</title>
+  <meta name="description" content="MIT-licensed full-stack Rust web framework on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX. One file per endpoint, compile-time discovery, and zero Node.js.">
+  <meta name="author" content="Sebastian Sogamoso">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121730" media="(prefers-color-scheme: dark)">
+  <link rel="canonical" href="https://slabsframework.github.io/slabs/">
+  <link rel="alternate" type="text/markdown" title="Slabs llms.txt" href="https://slabsframework.github.io/slabs/llms.txt">
+  <link rel="alternate" type="text/markdown" title="Slabs Full Documentation Handbook" href="https://slabsframework.github.io/slabs/docs/llms-full.txt">
+  <link rel="sitemap" type="application/xml" title="Sitemap" href="https://slabsframework.github.io/slabs/sitemap.xml">
+  <link rel="ai-catalog" type="application/json" href="https://slabsframework.github.io/slabs/.well-known/ai-catalog.json">
+  <meta property="og:site_name" content="Slabs">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Slabs — Full-Stack Rust Web Framework for Humans &amp; AI Agents">
+  <meta property="og:description" content="One file per endpoint. Raw SQL transactions, server-rendered HTML with Maud and HTMX, durable SQLite jobs, and compile-time discovery in a single Rust binary with zero Node.js.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://slabsframework.github.io/slabs/">
+  <meta property="og:image" content="https://slabsframework.github.io/slabs/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Slabs — Full-stack Rust web framework for humans and AI agents built on Axum 0.8, SQLite WAL, raw SQL, Maud, HTMX, and Tailwind CSS v4 with zero Node.js.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Slabs — Full-Stack Rust Web Framework for Humans &amp; AI Agents">
+  <meta name="twitter:description" content="One file per endpoint. Raw SQL, SQLite WAL, Maud + HTMX, durable background jobs, and compile-time discovery in a single Rust binary with zero Node.js.">
+  <meta name="twitter:image" content="https://slabsframework.github.io/slabs/assets/og-card.png">
+  <meta name="twitter:image:alt" content="Slabs full-stack Rust web framework overview card">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": "https://slabsframework.github.io/slabs/#organization",
+        "name": "Slabs",
+        "alternateName": "Slabs Framework",
+        "url": "https://slabsframework.github.io/slabs/",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://slabsframework.github.io/slabs/assets/slabs-logo.svg"
+        },
+        "sameAs": [
+          "https://github.com/slabsframework",
+          "https://github.com/slabsframework/slabs",
+          "https://github.com/slabsframework/reference-apps",
+          "https://crates.io/crates/slabs-framework",
+          "https://crates.io/crates/slabs-cli",
+          "https://docs.rs/slabs-framework/latest/slabs/"
+        ]
+      },
+      {
+        "@type": "Person",
+        "@id": "https://slabsframework.github.io/slabs/#author",
+        "name": "Sebastian Sogamoso",
+        "url": "https://github.com/sogamoso"
+      },
+      {
+        "@type": "WebSite",
+        "@id": "https://slabsframework.github.io/slabs/#website",
+        "name": "Slabs",
+        "url": "https://slabsframework.github.io/slabs/",
+        "description": "MIT-licensed full-stack Rust web framework built for parallel AI agents and humans.",
+        "inLanguage": "en",
+        "publisher": {
+          "@id": "https://slabsframework.github.io/slabs/#organization"
+        }
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://slabsframework.github.io/slabs/#software",
+        "name": "Slabs",
+        "alternateName": "slabs-framework",
+        "description": "MIT-licensed full-stack Rust web framework built around self-contained Transaction Script files, compile-time route and job discovery, raw SQL via SQLx on SQLite WAL split pools, server-rendered Maud and HTMX HTML, and zero Node.js.",
+        "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "Web Framework",
+        "operatingSystem": "Linux, macOS, Windows",
+        "softwareVersion": "0.15.6",
+        "url": "https://slabsframework.github.io/slabs/",
+        "downloadUrl": "https://crates.io/crates/slabs-framework",
+        "installUrl": "https://crates.io/crates/slabs-cli",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@id": "https://slabsframework.github.io/slabs/#author"
+        },
+        "publisher": {
+          "@id": "https://slabsframework.github.io/slabs/#organization"
+        },
+        "softwareHelp": {
+          "@type": "CreativeWork",
+          "url": "https://slabsframework.github.io/slabs/docs/"
+        },
+        "image": "https://slabsframework.github.io/slabs/assets/og-card.png"
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "@id": "https://slabsframework.github.io/slabs/#source",
+        "name": "slabsframework/slabs",
+        "codeRepository": "https://github.com/slabsframework/slabs",
+        "programmingLanguage": "Rust",
+        "runtimePlatform": "Rust 1.85+",
+        "license": "https://opensource.org/licenses/MIT",
+        "version": "0.15.6",
+        "author": {
+          "@id": "https://slabsframework.github.io/slabs/#author"
+        }
+      },
+      {
+        "@type": "WebPage",
+        "@id": "https://slabsframework.github.io/slabs/#webpage",
+        "url": "https://slabsframework.github.io/slabs/",
+        "name": "Slabs — Full-Stack Rust Web Framework for Humans & AI Agents",
+        "description": "MIT-licensed full-stack Rust web framework on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX. One file per endpoint, compile-time discovery, and zero Node.js.",
+        "isPartOf": {
+          "@id": "https://slabsframework.github.io/slabs/#website"
+        },
+        "about": {
+          "@id": "https://slabsframework.github.io/slabs/#software"
+        },
+        "primaryImageOfPage": {
+          "@type": "ImageObject",
+          "url": "https://slabsframework.github.io/slabs/assets/og-card.png"
+        },
+        "inLanguage": "en"
+      }
+    ]
+  }
+  </script>
   <script>
     (function () {
       try {
@@ -34,7 +160,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="styles.css?v=5">
 </head>
 <body id="top">
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -47,7 +173,7 @@
 
       <nav class="nav-right" aria-label="Primary navigation">
         <ul class="nav-links">
-          <li><a href="https://slabsframework.github.io/slabs/docs/" target="_blank" rel="noopener noreferrer">Docs</a></li>
+          <li><a href="https://slabsframework.github.io/slabs/docs/">Docs</a></li>
           <li><a href="https://docs.rs/slabs-framework/latest/slabs/" target="_blank" rel="noopener noreferrer">API</a></li>
           <li><a href="https://github.com/slabsframework/slabs/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
           <li><a href="https://github.com/slabsframework/slabs" target="_blank" rel="noopener noreferrer">Source</a></li>
@@ -108,6 +234,10 @@
             <a href="#quickstart">Quickstart</a>
             <span class="jump-sep" aria-hidden="true">&middot;</span>
             <a href="#examples">Reference apps</a>
+            <span class="jump-sep" aria-hidden="true">&middot;</span>
+            <a href="#comparison">Comparison</a>
+            <span class="jump-sep" aria-hidden="true">&middot;</span>
+            <a href="#faq">FAQ</a>
           </nav>
 
           <p class="install-lead">
@@ -801,6 +931,132 @@
         </div>
       </div>
     </section>
+
+    <section id="comparison" class="section section-alt" aria-labelledby="comparison-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Architecture Comparison</p>
+          <h2 id="comparison-heading">How Slabs compares to other web stacks</h2>
+          <p>
+            Slabs combines Axum 0.8 and SQLx with opinionated full-stack conventions so teams get Rails-style batteries without central MVC merge bottlenecks or a JavaScript build pipeline.
+          </p>
+        </div>
+
+        <div class="comparison-table-wrap">
+          <table class="comparison-table">
+            <thead>
+              <tr>
+                <th scope="col">Dimension</th>
+                <th scope="col">Slabs (Rust)</th>
+                <th scope="col">Minimal Rust routers (Axum / Actix)</th>
+                <th scope="col">Conventional MVC (Rails / Laravel)</th>
+                <th scope="col">JS SPA + API (Next.js / React)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Code layout</th>
+                <td>One self-contained slab file per endpoint (<code>slabs/&lt;feature&gt;/&lt;action&gt;.rs</code>)</td>
+                <td>Unopinionated; teams design modules and routers manually</td>
+                <td>Split across <code>routes</code>, <code>controllers/</code>, <code>models/</code>, <code>services/</code></td>
+                <td>Separate frontend components, API routes, and shared DTOs</td>
+              </tr>
+              <tr>
+                <th scope="row">Route &amp; job wiring</th>
+                <td>Compile-time discovery via <code>slabs-build</code>; zero central <code>routes.rs</code></td>
+                <td>Manual router registration in shared files</td>
+                <td>Central route table and manual worker registration</td>
+                <td>File-system routes plus separate job queue services</td>
+              </tr>
+              <tr>
+                <th scope="row">Database &amp; queries</th>
+                <td>Raw parameterized SQLx on SQLite WAL split pools; offline <code>[sql]</code> &amp; <code>--strict-explain</code> checks</td>
+                <td>Bring your own driver, pool tuning, and migrations</td>
+                <td>ActiveRecord / ORM abstractions with model callbacks</td>
+                <td>ORM (Prisma / Drizzle) with runtime migration tooling</td>
+              </tr>
+              <tr>
+                <th scope="row">Frontend &amp; assets</th>
+                <td>Compile-time Maud HTML, standalone Tailwind v4, Basecoat, HTMX 2, Idiomorph, Alpine 3; zero Node.js</td>
+                <td>Bring your own template engine and asset pipeline</td>
+                <td>Server templates plus npm/bundler or importmap tooling</td>
+                <td>Full Node.js / npm runtime, bundler, and client hydration</td>
+              </tr>
+              <tr>
+                <th scope="row">Parallel AI agents</th>
+                <td>Conflict-free parallel slabs, co-located tests, 8 bundled skills, offline <code>slabs docs read</code></td>
+                <td>No built-in agent guardrails or conventions</td>
+                <td>Frequent merge conflicts in shared models and routes</td>
+                <td>High context overhead across client/server layers</td>
+              </tr>
+              <tr>
+                <th scope="row">Deployment</th>
+                <td>Single native binary, embedded migrations, Litestream backups, Kamal/Fly/VPS templates</td>
+                <td>Single native binary; custom Docker and ops setup</td>
+                <td>Runtime interpreter, external Redis/worker services</td>
+                <td>Node runtime or serverless platform + separate DB/queue</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section" aria-labelledby="faq-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Frequently Asked Questions</p>
+          <h2 id="faq-heading">Common questions about Slabs</h2>
+          <p>
+            Direct answers on how Slabs works, how it relates to other Rust crates, and when it is the right fit for your application.
+          </p>
+        </div>
+
+        <div class="faq-grid">
+          <article class="faq-item">
+            <h3>What is Slabs, and how is it different from Tokio&rsquo;s <code>slab</code> crate?</h3>
+            <p>
+              Slabs (published as <code>slabs-framework</code> and <code>slabs-cli</code> on crates.io) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX. It is completely separate from Tokio&rsquo;s <code>slab</code> crate, which is a low-level pre-allocated memory data structure.
+            </p>
+          </article>
+
+          <article class="faq-item">
+            <h3>Why does Slabs put each endpoint in one file instead of using MVC?</h3>
+            <p>
+              Conventional MVC scatters one HTTP request across routes, controllers, models, and services, causing merge conflicts when multiple developers or AI coding agents ship in parallel. Each Slabs Transaction Script holds its route, auth guard, raw SQL, response, and co-located test in one file discovered at compile time.
+            </p>
+          </article>
+
+          <article class="faq-item">
+            <h3>Does Slabs require Node.js or npm for Tailwind CSS and interactivity?</h3>
+            <p>
+              No. Slabs renders HTML on the server with compile-time Maud templates, embeds vendored MIT copies of Basecoat UI, HTMX 2, Idiomorph, and Alpine.js 3 under <code>/_slabs/vendor/</code>, and compiles utility CSS with the standalone Tailwind CSS v4 binary via <code>slabs css</code> and <code>slabs dev</code>.
+            </p>
+          </article>
+
+          <article class="faq-item">
+            <h3>Does Slabs only work with SQLite, or is PostgreSQL supported?</h3>
+            <p>
+              Slabs is SQLite-first, shipping tuned WAL split pools (16 concurrent readers, 1 <code>BEGIN IMMEDIATE</code> writer, and a background WAL checkpointer) plus Litestream S3 backups. All database access sits behind a pluggable <code>#[non_exhaustive]</code> <code>DbAdapter</code> seam designed so PostgreSQL and MySQL adapters can plug in without changing slab handlers.
+            </p>
+          </article>
+
+          <article class="faq-item">
+            <h3>How does Slabs support AI coding agents like Claude Code, Codex, and Cursor?</h3>
+            <p>
+              Every project generated by <code>slabs new app</code> ships root <code>AGENTS.md</code> rules, eight Agent Skills in <code>.agents/skills/</code> (symlinked to <code>.claude/skills</code>), strict Clippy and security guardrails in <code>slabs check</code>, offline version-matched docs via <code>slabs docs read</code>, and isolated parallel slab tests.
+            </p>
+          </article>
+
+          <article class="faq-item">
+            <h3>Is Slabs free and open source?</h3>
+            <p>
+              Yes. All 16 workspace crates, <code>slabs-cli</code>, the bundled agent skills, and the four reference applications (Beacon Probes, Campfire, Fizzy, and Writebook) are released under the permissive MIT License with no paid tiers or proprietary lock-in.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -809,12 +1065,17 @@
         <img class="footer-mark" src="assets/slabs-mark.svg" alt="Slabs mark" width="30" height="30">
         <div>
           <p class="footer-brand-title">Slabs</p>
-          <p class="footer-brand-meta">Full-stack Rust web framework. Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
+          <p class="footer-brand-meta">Full-stack Rust web framework (v0.15.6). Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
         </div>
       </div>
 
       <ul class="footer-links" aria-label="Footer links">
-        <li><a href="https://slabsframework.github.io/slabs/docs/llms.txt">llms.txt</a></li>
+        <li><a href="https://slabsframework.github.io/slabs/docs/">Docs</a></li>
+        <li><a href="https://docs.rs/slabs-framework/latest/slabs/">API</a></li>
+        <li><a href="https://slabsframework.github.io/slabs/llms.txt">llms.txt</a></li>
+        <li><a href="https://slabsframework.github.io/slabs/docs/llms-full.txt">llms-full.txt</a></li>
+        <li><a href="https://slabsframework.github.io/slabs/sitemap.xml">Sitemap</a></li>
+        <li><a href="https://github.com/slabsframework/slabs">GitHub</a></li>
         <li><a href="https://crates.io/crates/slabs-framework">crates.io</a></li>
       </ul>
     </div>
