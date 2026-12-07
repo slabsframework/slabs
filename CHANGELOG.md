@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-07
+
 ### Security
 
 - **serde_json 1.0.157 or later (RUSTSEC-2026-0649, RUSTSEC-2026-0650):** serde_json before 1.0.157 can overflow the stack while parsing untrusted JSON, and can skip validation when it deserializes a `RawValue` from a map. Slabs parses JSON request bodies, so a crafted request could crash an app. Every Slabs crate and the `Cargo.toml` that `slabs new app` writes now require 1.0.157. Existing apps should run `cargo update -p serde_json`.
