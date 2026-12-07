@@ -72,16 +72,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use slabs_assets::Assets;
 use slabs_auth::Auth;
-use slabs_cache::Cache;
+use slabs_cache::{Cache, ScopedCache};
 use slabs_core::{
     AppConfig, AppEnv, AppManifest, Clock, JobMeta, RouteMeta, SlabError, SlabResult,
 };
 use slabs_db::{AuditLog, Db, IncidentInput, IncidentOutcome, IncidentRecord, Incidents};
 use slabs_jobs::{JobRecord, Jobs};
 use slabs_mail::{MailTransport, Mailer};
-use slabs_realtime::Realtime;
-use slabs_storage::{S3Config, Storage, StorageBackend};
-use slabs_webhooks::Webhooks;
+use slabs_realtime::{Realtime, ScopedRealtime};
+use slabs_storage::{S3Config, ScopedStorage, Storage, StorageBackend};
+use slabs_webhooks::{ScopedWebhooks, Webhooks};
 use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::future::Future;
@@ -681,6 +681,31 @@ pub struct AppCtx {
     metrics: Arc<HttpMetrics>,
 }
 
+/// Scope-bound view over [`AppCtx`] subsystems created by [`AppCtx::scoped`].
+///
+/// Namespaces cache keys, realtime topics and presence channels, outbound webhook scopes, and
+/// blob storage reads/writes under a single scope identifier without prescribing a tenancy schema.
+#[derive(Debug, Clone)]
+pub struct ScopedCtx {
+    scope: String,
+    /// Namespace-isolated cache view.
+    pub cache: ScopedCache,
+    /// Namespace-isolated realtime broadcast and presence view.
+    pub realtime: ScopedRealtime,
+    /// Scope-bound webhook registration, dispatch, and delivery view.
+    pub webhooks: ScopedWebhooks,
+    /// Scope-bound blob storage view.
+    pub storage: ScopedStorage,
+}
+
+impl ScopedCtx {
+    /// Return the scope identifier bound to this context view.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+}
+
 fn resolve_mail_from(env_val: Option<&str>, app_name: &str) -> String {
     env_val
         .map(str::trim)
@@ -802,6 +827,23 @@ impl AppCtx {
             read_only_mode: Arc::new(RwLock::new(None)),
             metrics: Arc::new(HttpMetrics::default()),
         })
+    }
+
+    /// Return a scope-bound view ([`ScopedCtx`]) over [`AppCtx::cache`], [`AppCtx::realtime`],
+    /// [`AppCtx::webhooks`], and [`AppCtx::storage`] for `scope`.
+    ///
+    /// Mechanism-agnostic: `scope` can come from a cookie, URL segment, `Host` header, session
+    /// claim, or per-tenant database identifier.
+    #[must_use]
+    pub fn scoped(&self, scope: impl Into<String>) -> ScopedCtx {
+        let scope = scope.into();
+        ScopedCtx {
+            cache: self.cache.scoped(scope.clone()),
+            realtime: self.realtime.scoped(scope.clone()),
+            webhooks: self.webhooks.scoped(scope.clone()),
+            storage: self.storage.scoped(scope.clone()),
+            scope,
+        }
     }
 
     /// Return a lazily initialized, SSRF-hardened [`reqwest::Client`] for outbound HTTP requests
@@ -4968,6 +5010,51 @@ mod tests {
             configured_ctx.public_url(Some(&headers), "/invitations/tok"),
             "https://beaconprobes.com/invitations/tok"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scoped_ctx_isolates_cache_realtime_webhooks_and_storage() {
+        let dir =
+            std::env::temp_dir().join(format!("slabs_scoped_ctx_{}", slabs_core::id::new("t")));
+        let cfg = AppConfig::for_test("demo", dir.clone());
+        let ctx = AppCtx::connect(cfg).await.unwrap();
+        ctx.db.init_system_tables().await.unwrap();
+
+        let alpha = ctx.scoped("tenant_alpha");
+        let beta = ctx.scoped("tenant_beta");
+        assert_eq!(alpha.scope(), "tenant_alpha");
+
+        alpha.cache.set("k", "from-alpha", 60).await.unwrap();
+        assert_eq!(beta.cache.get("k").await.unwrap(), None);
+        assert_eq!(
+            alpha.cache.get("k").await.unwrap().as_deref(),
+            Some("from-alpha")
+        );
+
+        let mut rx_alpha = alpha.realtime.subscribe("feed");
+        let mut rx_beta = beta.realtime.subscribe("feed");
+        assert_eq!(alpha.realtime.publish_text("feed", "ping", "hello"), 1);
+        assert_eq!(rx_alpha.recv().await.unwrap().data, "hello");
+        assert!(rx_beta.try_recv().is_err());
+
+        let blob = alpha
+            .storage
+            .put("a.txt", Some("text/plain"), Bytes::from_static(b"secret"))
+            .await
+            .unwrap();
+        assert!(beta.storage.get(&blob.id).await.unwrap().is_none());
+        assert!(alpha.storage.get(&blob.id).await.unwrap().is_some());
+
+        let hook = alpha
+            .webhooks
+            .register("A", "https://alpha.example.com/hook", &["*".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(alpha.webhooks.list().await.unwrap().len(), 1);
+        assert!(beta.webhooks.list().await.unwrap().is_empty());
+        assert!(beta.webhooks.list_deliveries(&hook.id, 10).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

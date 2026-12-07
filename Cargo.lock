@@ -2327,6 +2327,7 @@ dependencies = [
  "slabs-core",
  "slabs-db",
  "sqlx",
+ "tokio",
 ]
 
 [[package]]

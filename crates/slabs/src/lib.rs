@@ -74,8 +74,8 @@ pub use slabs_html::{
 };
 pub use slabs_http::{
     build_router, client_ip, read_only_middleware, wants_json, AppCtx, ClientIp, HtmlOrJson,
-    JobDef, JobRegistry, RateLimiter, ReadOnlyMode, ScheduleDef, SlabDef, SlabForm, SlabJson,
-    SlabQuery,
+    JobDef, JobRegistry, RateLimiter, ReadOnlyMode, ScheduleDef, ScopedCtx, SlabDef, SlabForm,
+    SlabJson, SlabQuery,
 };
 pub use slabs_realtime::{
     format_ws_envelope, validate_ws_origin, PresenceEntry, PresenceGuard, WsPeer, WsStream,
@@ -104,7 +104,7 @@ pub mod prelude {
     };
     pub use slabs_http::{
         client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ReadOnlyMode, ScheduleDef,
-        SlabDef, SlabForm, SlabJson, SlabQuery,
+        ScopedCtx, SlabDef, SlabForm, SlabJson, SlabQuery,
     };
     pub use slabs_mail::Email;
     pub use slabs_realtime::{

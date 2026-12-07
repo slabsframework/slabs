@@ -510,6 +510,19 @@ impl Realtime {
         )
     }
 
+    /// Return a collision-free scoped handle that namespaces every topic and presence channel
+    /// under `scope`.
+    ///
+    /// Works with any scope identifier (organization ID, account slug, workspace, or room group)
+    /// without coupling to a specific tenancy schema.
+    #[must_use]
+    pub fn scoped(&self, scope: impl Into<String>) -> ScopedRealtime {
+        ScopedRealtime {
+            realtime: self.clone(),
+            scope: scope.into(),
+        }
+    }
+
     /// Build a managed `WebSocket` stream subscribed to `topic` without manual `tokio::spawn` tasks.
     ///
     /// Applies [`MAX_WS_MESSAGE_BYTES`] and [`MAX_WS_FRAME_BYTES`] limits, sends periodic
@@ -529,6 +542,86 @@ impl Realtime {
             ping_interval: Duration::from_secs(25),
             presence: None,
         }
+    }
+}
+
+/// Namespace-isolated view over [`Realtime`] created by [`Realtime::scoped`].
+///
+/// Every topic name is prefixed with a length-delimited scope tag (`s<len>:<scope>:<topic>`) so
+/// events and presence entries cannot leak across scopes.
+#[derive(Debug, Clone)]
+pub struct ScopedRealtime {
+    realtime: Realtime,
+    scope: String,
+}
+
+impl ScopedRealtime {
+    /// Return the scope identifier bound to this realtime view.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Return the fully qualified topic name used by the underlying [`Realtime`] hub.
+    #[must_use]
+    pub fn topic(&self, topic: &str) -> String {
+        format!("s{}:{}:{topic}", self.scope.len(), self.scope)
+    }
+
+    /// Subscribe to the scoped `topic` and return a [`Subscription`].
+    #[must_use]
+    pub fn subscribe(&self, topic: &str) -> Subscription {
+        let full = self.topic(topic);
+        self.realtime.subscribe(&full)
+    }
+
+    /// Publish a plain text message to the scoped `topic`.
+    pub fn publish_text(&self, topic: &str, event: &str, data: impl Into<String>) -> usize {
+        let full = self.topic(topic);
+        self.realtime.publish_text(&full, event, data)
+    }
+
+    /// Serialize `payload` as JSON and publish it to the scoped `topic`.
+    pub fn publish_json<T: Serialize>(&self, topic: &str, event: &str, payload: &T) -> usize {
+        let full = self.topic(topic);
+        self.realtime.publish_json(&full, event, payload)
+    }
+
+    /// Publish an HTML fragment to the scoped `topic`.
+    pub fn publish_html(&self, topic: &str, event: &str, html: impl Into<String>) -> usize {
+        let full = self.topic(topic);
+        self.realtime.publish_html(&full, event, html)
+    }
+
+    /// Register a presence entry on the scoped `topic` and return its [`PresenceGuard`].
+    #[must_use]
+    pub fn track_presence(
+        &self,
+        topic: &str,
+        key: impl Into<String>,
+        meta: Value,
+    ) -> PresenceGuard {
+        let full = self.topic(topic);
+        self.realtime.track_presence(&full, key, meta)
+    }
+
+    /// List active presence entries currently tracked on the scoped `topic`.
+    #[must_use]
+    pub fn list_presence(&self, topic: &str) -> Vec<PresenceEntry> {
+        let full = self.topic(topic);
+        self.realtime.list_presence(&full)
+    }
+
+    /// Create an SSE response stream subscribed to the scoped `topic`.
+    pub fn sse_stream(&self, topic: &str) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        let full = self.topic(topic);
+        self.realtime.sse_stream(&full)
+    }
+
+    /// Build a managed `WebSocket` stream subscribed to the scoped `topic`.
+    pub fn ws_stream(&self, ws: WebSocketUpgrade, topic: &str) -> WsStream {
+        let full = self.topic(topic);
+        self.realtime.ws_stream(ws, full)
     }
 }
 
@@ -1240,5 +1333,34 @@ mod tests {
         .expect("body read failed");
         assert!(bytes.is_empty());
         assert_eq!(rt.active_topic_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn scoped_realtime_isolates_topics_and_presence_between_scopes() {
+        let rt = Realtime::new();
+        let org_a = rt.scoped("org_a");
+        let org_b = rt.scoped("org_b");
+
+        assert_ne!(rt.scoped("a").topic("b:c"), rt.scoped("a:b").topic("c"));
+
+        let mut rx_a = org_a.subscribe("status");
+        let mut rx_b = org_b.subscribe("status");
+        let _guard_a = org_a.track_presence("status", "usr_1", json!({ "name": "Alice" }));
+        let _guard_b = org_b.track_presence("status", "usr_2", json!({ "name": "Bob" }));
+
+        assert_eq!(org_a.list_presence("status").len(), 1);
+        assert_eq!(org_a.list_presence("status")[0].key, "usr_1");
+        assert_eq!(org_b.list_presence("status").len(), 1);
+        assert_eq!(org_b.list_presence("status")[0].key, "usr_2");
+
+        // Drain presence join events before publishing a scoped message.
+        let _ = rx_a.try_recv();
+        let _ = rx_b.try_recv();
+
+        assert_eq!(org_a.publish_text("status", "refresh", "only-a"), 1);
+        let msg_a = rx_a.recv().await.unwrap();
+        assert_eq!(msg_a.event, "refresh");
+        assert_eq!(msg_a.data, "only-a");
+        assert!(rx_b.try_recv().is_err());
     }
 }

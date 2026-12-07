@@ -97,6 +97,18 @@ impl Cache {
         self
     }
 
+    /// Return a collision-free scoped handle that namespaces every cache key under `scope`.
+    ///
+    /// Works with any scope identifier (organization ID, account slug, room ID, or user ID)
+    /// without coupling to a specific tenancy schema.
+    #[must_use]
+    pub fn scoped(&self, scope: impl Into<String>) -> ScopedCache {
+        ScopedCache {
+            cache: self.clone(),
+            scope: scope.into(),
+        }
+    }
+
     /// Upserts `value` under `key` in `slabs_cache` with a UTC expiration of `now + ttl_seconds`.
     ///
     /// Overwrites any existing value and TTL for `key`. Returns [`SlabError::BadRequest`] if
@@ -186,6 +198,82 @@ impl Cache {
     }
 }
 
+fn format_scoped_key(scope: &str, key: &str) -> String {
+    format!("s{}:{scope}:{key}", scope.len())
+}
+
+/// Namespace-isolated view over [`Cache`] created by [`Cache::scoped`].
+///
+/// Every key is prefixed with a length-delimited scope tag (`s<len>:<scope>:<key>`) so distinct
+/// scopes can never collide even if a scope or key contains colons.
+#[derive(Debug, Clone)]
+pub struct ScopedCache {
+    cache: Cache,
+    scope: String,
+}
+
+impl ScopedCache {
+    /// Return the scope identifier bound to this cache view.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Return the fully qualified storage key used in `slabs_cache` for `key`.
+    #[must_use]
+    pub fn key(&self, key: &str) -> String {
+        format_scoped_key(&self.scope, key)
+    }
+
+    /// Upsert `value` under the scoped `key` with a UTC expiration of `now + ttl_seconds`.
+    pub async fn set(&self, key: &str, value: &str, ttl_seconds: i64) -> SlabResult<()> {
+        let full_key = self.key(key);
+        self.cache.set(&full_key, value, ttl_seconds).await
+    }
+
+    /// Fetch the non-expired string value for the scoped `key`.
+    pub async fn get(&self, key: &str) -> SlabResult<Option<String>> {
+        let full_key = self.key(key);
+        self.cache.get(&full_key).await
+    }
+
+    /// Serialize `value` as JSON and upsert it under the scoped `key` for `ttl_seconds`.
+    pub async fn set_json<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl_seconds: i64,
+    ) -> SlabResult<()> {
+        let full_key = self.key(key);
+        self.cache.set_json(&full_key, value, ttl_seconds).await
+    }
+
+    /// Fetch and deserialize a non-expired JSON entry for the scoped `key`.
+    pub async fn get_json<T: DeserializeOwned>(&self, key: &str) -> SlabResult<Option<T>> {
+        let full_key = self.key(key);
+        self.cache.get_json(&full_key).await
+    }
+
+    /// Delete the scoped `key` from `slabs_cache` if present.
+    pub async fn delete(&self, key: &str) -> SlabResult<()> {
+        let full_key = self.key(key);
+        self.cache.delete(&full_key).await
+    }
+
+    /// Delete every `slabs_cache` row belonging to this scope using a primary-key range scan
+    /// and return the number of deleted rows.
+    pub async fn clear_scope(&self) -> SlabResult<u64> {
+        let prefix = format!("s{}:{}:", self.scope.len(), self.scope);
+        let upper = format!("s{}:{};", self.scope.len(), self.scope);
+        let res = sqlx::query("DELETE FROM slabs_cache WHERE cache_key >= ? AND cache_key < ?")
+            .bind(&prefix)
+            .bind(&upper)
+            .execute(self.cache.db.pool())
+            .await?;
+        Ok(res.rows_affected())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +293,45 @@ mod tests {
         assert_eq!(ts.len(), 27);
         assert!(ts.ends_with('Z'));
         assert!(ts > format_utc_timestamp(now));
+    }
+
+    #[test]
+    fn scoped_key_is_injective_across_colon_boundaries() {
+        assert_ne!(format_scoped_key("a", "b:c"), format_scoped_key("a:b", "c"));
+        assert_eq!(format_scoped_key("org_1", "summary"), "s5:org_1:summary");
+    }
+
+    #[tokio::test]
+    async fn scoped_cache_isolates_entries_and_clears_only_its_own_scope() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let cache = Cache::new(db);
+
+        let org_a = cache.scoped("org_a");
+        let org_b = cache.scoped("org_b");
+        org_a.set("summary", "alpha", 300).await.unwrap();
+        org_a.set("counts", "10", 300).await.unwrap();
+        org_b.set("summary", "beta", 300).await.unwrap();
+        cache.set("summary", "global", 300).await.unwrap();
+
+        assert_eq!(
+            org_a.get("summary").await.unwrap().as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(org_b.get("summary").await.unwrap().as_deref(), Some("beta"));
+        assert_eq!(
+            cache.get("summary").await.unwrap().as_deref(),
+            Some("global")
+        );
+
+        let removed = org_a.clear_scope().await.unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(org_a.get("summary").await.unwrap(), None);
+        assert_eq!(org_a.get("counts").await.unwrap(), None);
+        assert_eq!(org_b.get("summary").await.unwrap().as_deref(), Some("beta"));
+        assert_eq!(
+            cache.get("summary").await.unwrap().as_deref(),
+            Some("global")
+        );
     }
 }

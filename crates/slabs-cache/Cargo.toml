@@ -19,6 +19,9 @@ slabs-core.workspace = true
 slabs-db.workspace = true
 sqlx.workspace = true
 
+[dev-dependencies]
+tokio.workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

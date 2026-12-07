@@ -878,6 +878,44 @@ impl Webhooks {
         Ok(rows)
     }
 
+    /// Return a scoped handle bound to `scope_id` for registering, dispatching, listing,
+    /// claiming idempotency keys, and cleaning up webhooks within a single scope.
+    #[must_use]
+    pub fn scoped(&self, scope_id: impl Into<String>) -> ScopedWebhooks {
+        ScopedWebhooks {
+            webhooks: self.clone(),
+            scope_id: scope_id.into(),
+        }
+    }
+
+    /// List webhooks belonging to `scope_id` ordered newest first.
+    pub async fn list_for_scope(&self, scope_id: &str) -> SlabResult<Vec<WebhookRecord>> {
+        let rows: Vec<WebhookRecord> = sqlx::query_as(
+            "SELECT id, scope_id, name, url, signing_secret, subscribed_actions_json, active, created_at
+             FROM slabs_webhooks
+             WHERE scope_id = ?
+             ORDER BY created_at DESC",
+        )
+        .bind(scope_id)
+        .fetch_all(self.db.reader())
+        .await?;
+        Ok(rows)
+    }
+
+    /// Delete every webhook (and cascaded deliveries) belonging to `scope_id` inside an open
+    /// transaction and return the number of deleted webhook rows.
+    pub async fn delete_for_scope_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        scope_id: &str,
+    ) -> SlabResult<u64> {
+        let res = sqlx::query("DELETE FROM slabs_webhooks WHERE scope_id = ?")
+            .bind(scope_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Mark `delivery_id` as `delivered` with `response_status` and clear `last_error`.
     pub async fn mark_delivered(&self, delivery_id: &str, response_status: i64) -> SlabResult<()> {
         let now_str = utc_timestamp(self.clock.now());
@@ -913,6 +951,82 @@ impl Webhooks {
         .execute(self.db.pool())
         .await?;
         Ok(())
+    }
+}
+
+/// Scope-bound view over [`Webhooks`] created by [`Webhooks::scoped`].
+///
+/// Automatically binds `scope_id` on webhook registration, transactional dispatch, delivery
+/// inspection, idempotency claims, and bulk deletion.
+#[derive(Debug, Clone)]
+pub struct ScopedWebhooks {
+    webhooks: Webhooks,
+    scope_id: String,
+}
+
+impl ScopedWebhooks {
+    /// Return the `scope_id` bound to this handle.
+    #[must_use]
+    pub fn scope_id(&self) -> &str {
+        &self.scope_id
+    }
+
+    /// Register a new active webhook subscription within this scope.
+    pub async fn register(
+        &self,
+        name: &str,
+        url: &str,
+        actions: &[String],
+    ) -> SlabResult<WebhookRecord> {
+        self.webhooks
+            .register(&self.scope_id, name, url, actions)
+            .await
+    }
+
+    /// List all webhook subscriptions within this scope, ordered newest first.
+    pub async fn list(&self) -> SlabResult<Vec<WebhookRecord>> {
+        self.webhooks.list_for_scope(&self.scope_id).await
+    }
+
+    /// Record deliveries and enqueue delivery jobs inside `tx` for active webhooks in this scope.
+    pub async fn dispatch_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        action: &str,
+        data: &Value,
+    ) -> SlabResult<Vec<String>> {
+        self.webhooks
+            .dispatch_in_tx(tx, &self.scope_id, action, data)
+            .await
+    }
+
+    /// Return up to `limit` deliveries for `webhook_id`, verifying it belongs to this scope.
+    pub async fn list_deliveries(
+        &self,
+        webhook_id: &str,
+        limit: i64,
+    ) -> SlabResult<Vec<WebhookDelivery>> {
+        self.webhooks
+            .list_deliveries_for_scope(&self.scope_id, webhook_id, limit)
+            .await
+    }
+
+    /// Atomically claim an expiring idempotency key namespaced under this scope inside `tx`.
+    pub async fn claim_idempotency_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        key: &str,
+    ) -> SlabResult<bool> {
+        self.webhooks
+            .claim_idempotency_in_tx(tx, &self.scope_id, key)
+            .await
+    }
+
+    /// Delete every webhook (and cascaded deliveries) in this scope inside `tx`.
+    pub async fn delete_all_in_tx(&self, tx: &mut Transaction<'_, Sqlite>) -> SlabResult<u64> {
+        self.webhooks
+            .delete_for_scope_in_tx(tx, &self.scope_id)
+            .await
     }
 }
 
@@ -1277,5 +1391,69 @@ mod tests {
         assert!(!Webhooks::verify_signed_timestamped_webhook(
             "", now, 300, body, &valid_sig, "sha256="
         ));
+    }
+
+    #[tokio::test]
+    async fn scoped_webhooks_isolate_registration_dispatch_deliveries_and_cleanup() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let jobs = Jobs::new(db.clone());
+        let webhooks = Webhooks::new(db.clone(), jobs);
+
+        let org_a = webhooks.scoped("org_a");
+        let org_b = webhooks.scoped("org_b");
+
+        let hook_a = org_a
+            .register(
+                "Alpha Hook",
+                "https://alpha.example.com/hook",
+                &["*".to_string()],
+            )
+            .await
+            .unwrap();
+        let hook_b = org_b
+            .register(
+                "Beta Hook",
+                "https://beta.example.com/hook",
+                &["*".to_string()],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(org_a.list().await.unwrap().len(), 1);
+        assert_eq!(org_b.list().await.unwrap().len(), 1);
+
+        let mut tx = db.begin().await.unwrap();
+        let delivered_a = org_a
+            .dispatch_in_tx(&mut tx, "incident.opened", &json!({ "id": "inc_1" }))
+            .await
+            .unwrap();
+        assert!(org_a
+            .claim_idempotency_in_tx(&mut tx, "evt_1")
+            .await
+            .unwrap());
+        assert!(org_b
+            .claim_idempotency_in_tx(&mut tx, "evt_1")
+            .await
+            .unwrap());
+        tx.commit().await.unwrap();
+
+        assert_eq!(delivered_a.len(), 1);
+        assert_eq!(
+            org_a.list_deliveries(&hook_a.id, 10).await.unwrap().len(),
+            1
+        );
+        assert!(org_a.list_deliveries(&hook_b.id, 10).await.is_err());
+        assert_eq!(
+            org_b.list_deliveries(&hook_b.id, 10).await.unwrap().len(),
+            0
+        );
+
+        let mut tx = db.begin().await.unwrap();
+        let removed = org_a.delete_all_in_tx(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(org_a.list().await.unwrap().is_empty());
+        assert_eq!(org_b.list().await.unwrap().len(), 1);
     }
 }

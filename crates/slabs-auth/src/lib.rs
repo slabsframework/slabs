@@ -746,6 +746,23 @@ impl Auth {
         self.verify_token::<String>(&purpose, raw).ok()
     }
 
+    /// Build an expired removal cookie matching [`Auth::sign_cookie`] attributes (`Path=/`,
+    /// `HttpOnly`, `SameSite=Lax`, and `Secure` when `cookie_secure` is enabled).
+    ///
+    /// Pass the returned cookie to `jar.add(...)` (or `jar.remove(...)`) to immediately expire
+    /// a signed application cookie (`Max-Age=0`) in the browser.
+    #[must_use]
+    pub fn clear_cookie(&self, name: &str) -> Cookie<'static> {
+        let mut cookie = Cookie::build((name.to_owned(), ""))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(self.cookie_secure)
+            .build();
+        cookie.make_removal();
+        cookie
+    }
+
     fn derive_aead_key(purpose: &str, secret_key: &str) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"slabs:aead:v1:");
@@ -1065,15 +1082,9 @@ impl Auth {
     }
 
     /// Build an expired removal cookie that clears the browser session cookie.
+    #[must_use]
     pub fn clear_session_cookie(&self) -> Cookie<'static> {
-        let mut cookie = Cookie::build((self.session_cookie_name(), ""))
-            .path("/")
-            .http_only(true)
-            .same_site(SameSite::Lax)
-            .secure(self.cookie_secure)
-            .build();
-        cookie.make_removal();
-        cookie
+        self.clear_cookie(self.session_cookie_name())
     }
 
     // ---- Passwordless Magic Links (extracted from Fizzy) ----
@@ -2124,5 +2135,24 @@ mod tests {
         assert!(auth
             .sign_absolute_url("https://", "/confirm", StdDuration::from_secs(60))
             .is_err());
+    }
+
+    #[test]
+    fn clear_cookie_matches_sign_cookie_attributes_and_expires_immediately() {
+        let auth = Auth::for_signing("secret-key-for-clear-cookie-test-32bytes", true);
+        let cleared = auth.clear_cookie("active_org");
+        assert_eq!(cleared.name(), "active_org");
+        assert_eq!(cleared.value(), "");
+        assert_eq!(cleared.path(), Some("/"));
+        assert_eq!(cleared.http_only(), Some(true));
+        assert_eq!(cleared.same_site(), Some(SameSite::Lax));
+        assert_eq!(cleared.secure(), Some(true));
+        assert_eq!(cleared.max_age(), Some(time::Duration::ZERO));
+
+        let insecure_auth = Auth::for_signing("secret-key-for-clear-cookie-test-32bytes", false);
+        assert_eq!(
+            insecure_auth.clear_cookie("active_org").secure(),
+            Some(false)
+        );
     }
 }

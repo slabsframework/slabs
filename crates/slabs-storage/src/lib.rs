@@ -479,6 +479,18 @@ impl Storage {
         self.max_blob_bytes
     }
 
+    /// Return a scope-bound view over [`Storage`] that tags uploaded blobs with `scope` and
+    /// verifies `scope` on reads and deletes.
+    ///
+    /// Works with any scope identifier (organization ID, account slug, room ID, or feature name).
+    #[must_use]
+    pub fn scoped(&self, scope: impl Into<String>) -> ScopedStorage {
+        ScopedStorage {
+            storage: self.clone(),
+            scope: scope.into(),
+        }
+    }
+
     /// Write `data` to the configured backend and insert its metadata row into `slabs_blobs`
     /// with `scope = None`.
     ///
@@ -884,6 +896,25 @@ impl Storage {
         max_width: u32,
         max_height: u32,
     ) -> SlabResult<BlobMeta> {
+        self.put_resized_image_scoped(None, filename, data, max_width, max_height)
+            .await
+    }
+
+    /// Decode and resize an uploaded image with the same decompression-bomb limits as
+    /// [`Storage::put_resized_image`] and store it tagged with an optional isolation `scope`.
+    #[cfg(feature = "images")]
+    pub async fn put_resized_image_scoped(
+        &self,
+        scope: Option<&str>,
+        filename: &str,
+        data: Bytes,
+        max_width: u32,
+        max_height: u32,
+    ) -> SlabResult<BlobMeta> {
+        let validated_scope = match scope {
+            Some(s) => Some(validate_scope(s)?.to_owned()),
+            None => None,
+        };
         if max_width == 0 || max_height == 0 {
             return Err(SlabError::bad_request(
                 "max_width and max_height must be greater than zero",
@@ -936,8 +967,13 @@ impl Storage {
             .unwrap_or("image");
         let out_name = format!("{stem}.png");
 
-        self.put(&out_name, Some("image/png"), Bytes::from(buf))
-            .await
+        self.put_with_scope(
+            validated_scope.as_deref(),
+            &out_name,
+            Some("image/png"),
+            Bytes::from(buf),
+        )
+        .await
     }
 
     /// Fetch a blob's metadata row from `slabs_blobs` and read its bytes from the backend.
@@ -1129,6 +1165,49 @@ impl Storage {
         Ok(())
     }
 
+    /// Delete `blob_id` only if its stored `scope` matches `expected_scope`.
+    ///
+    /// Returns `Ok(true)` when a matching blob was deleted and `Ok(false)` when `blob_id` does
+    /// not exist or belongs to a different scope.
+    pub async fn delete_scoped(
+        &self,
+        blob_id: &str,
+        expected_scope: Option<&str>,
+    ) -> SlabResult<bool> {
+        let meta: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT storage_key, scope FROM slabs_blobs WHERE id = ?")
+                .bind(blob_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+
+        let Some((storage_key, actual_scope)) = meta else {
+            return Ok(false);
+        };
+        if actual_scope.as_deref() != expected_scope {
+            return Ok(false);
+        }
+
+        validate_storage_key(&storage_key)?;
+        sqlx::query("DELETE FROM slabs_blobs WHERE id = ?")
+            .bind(blob_id)
+            .execute(self.db.pool())
+            .await?;
+
+        match &self.backend {
+            StorageBackend::Local { root_dir } => {
+                if let Ok(disk_path) = reject_if_symlink(root_dir, &storage_key).await {
+                    let _ = fs::remove_file(disk_path).await;
+                }
+            }
+            StorageBackend::S3(s3) => {
+                let _ = self
+                    .s3_request(s3, "DELETE", &storage_key, None, Bytes::new())
+                    .await;
+            }
+        }
+        Ok(true)
+    }
+
     /// Sign and send a path-style AWS Signature Version 4 (`SigV4`) S3 request and validate a
     /// successful status code.
     async fn send_s3_request(
@@ -1263,6 +1342,87 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any size");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
+}
+
+/// Scope-bound view over [`Storage`] created by [`Storage::scoped`].
+///
+/// Automatically tags uploaded blobs with `scope` and verifies `scope` on reads, streams, and
+/// deletes so blobs cannot leak or be deleted across scopes.
+#[derive(Debug, Clone)]
+pub struct ScopedStorage {
+    storage: Storage,
+    scope: String,
+}
+
+impl ScopedStorage {
+    /// Return the scope identifier bound to this storage handle.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Write `data` to the backend tagged with this handle's `scope`.
+    pub async fn put(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        data: Bytes,
+    ) -> SlabResult<BlobMeta> {
+        self.storage
+            .put_scoped(&self.scope, filename, content_type, &data)
+            .await
+    }
+
+    /// Stream chunks from `stream` into the backend tagged with this handle's `scope`.
+    pub async fn put_stream<S, E>(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        self.storage
+            .put_scoped_stream(&self.scope, filename, content_type, stream)
+            .await
+    }
+
+    /// Decode, resize, and store an uploaded image tagged with this handle's `scope`.
+    #[cfg(feature = "images")]
+    pub async fn put_resized_image(
+        &self,
+        filename: &str,
+        data: Bytes,
+        max_width: u32,
+        max_height: u32,
+    ) -> SlabResult<BlobMeta> {
+        self.storage
+            .put_resized_image_scoped(Some(&self.scope), filename, data, max_width, max_height)
+            .await
+    }
+
+    /// Fetch `blob_id` only if it belongs to this handle's `scope`.
+    pub async fn get(&self, blob_id: &str) -> SlabResult<Option<(BlobMeta, Bytes)>> {
+        Ok(self
+            .storage
+            .get_scoped(blob_id, Some(&self.scope))
+            .await?
+            .map(|(meta, data)| (meta, Bytes::from(data))))
+    }
+
+    /// Stream `blob_id` only if it belongs to this handle's `scope`.
+    pub async fn get_stream(&self, blob_id: &str) -> SlabResult<Option<(BlobMeta, Body)>> {
+        self.storage
+            .get_scoped_stream(blob_id, Some(&self.scope))
+            .await
+    }
+
+    /// Delete `blob_id` only if it belongs to this handle's `scope`.
+    pub async fn delete(&self, blob_id: &str) -> SlabResult<bool> {
+        self.storage.delete_scoped(blob_id, Some(&self.scope)).await
+    }
 }
 
 #[cfg(test)]
@@ -2030,5 +2190,45 @@ mod image_tests {
             }
         }
         !crc
+    }
+
+    #[tokio::test]
+    async fn scoped_storage_isolates_reads_and_deletes_across_scopes() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let root_dir = std::env::temp_dir().join(format!("slabs_scoped_storage_{}", id::new("t")));
+        let storage = Storage::new(db, root_dir.clone());
+
+        let org_a = storage.scoped("org_a");
+        let org_b = storage.scoped("org_b");
+
+        let meta_a = org_a
+            .put(
+                "notes.txt",
+                Some("text/plain"),
+                Bytes::from_static(b"alpha"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_a.scope.as_deref(), Some("org_a"));
+
+        let (_, bytes) = org_a
+            .get(&meta_a.id)
+            .await
+            .unwrap()
+            .expect("own scope read");
+        assert_eq!(bytes, Bytes::from_static(b"alpha"));
+        assert!(org_b.get(&meta_a.id).await.unwrap().is_none());
+        assert!(org_b.get_stream(&meta_a.id).await.unwrap().is_none());
+
+        // Cross-scope delete refuses and leaves blob intact.
+        assert!(!org_b.delete(&meta_a.id).await.unwrap());
+        assert!(org_a.get(&meta_a.id).await.unwrap().is_some());
+
+        // Same-scope delete removes the blob.
+        assert!(org_a.delete(&meta_a.id).await.unwrap());
+        assert!(org_a.get(&meta_a.id).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }
