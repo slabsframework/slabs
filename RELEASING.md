@@ -18,13 +18,23 @@ The release workflow publishes with crates.io trusted publishing, so the reposit
 3. Refresh the actions pinned in the workflows that `slabs new app` and `slabs deploy init --target fly` write. Every app created from this release starts with these hashes, so they should be current when it ships. For each `CI_USES_*` const in `crates/slabs-cli/src/main.rs`, find the newest tag in the same major version (`superfly/flyctl-actions` tags have no `v` prefix) and resolve it to its commit:
 
    ```bash
-   gh api repos/actions/checkout/git/matching-refs/tags/v4. --paginate --jq '.[].ref'
-   gh api repos/actions/checkout/commits/v4.4.0 --jq .sha
+   gh api repos/actions/checkout/git/matching-refs/tags/v7. --paginate --jq '.[].ref'
+   gh api repos/actions/checkout/commits/v7.0.1 --jq .sha
    ```
 
-   Point `dtolnay/rust-toolchain` at the head of its `stable` branch (`gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha`). Copy the new hashes into the workflow example in `docs/src/getting-started/development.md` and run `sh docs/scripts/sync-crate-docs.sh`; the `development_guide_shows_the_generated_ci_workflow` test fails until the two match.
+   An action that this repository's workflows also use stays on the same major as `.github/workflows/`. When Dependabot moves one here to a new major, move its const too; `generated_checkout_follows_this_repositorys_major_version` fails while the `actions/checkout` majors differ.
 
-   Refresh `CARGO_CHEF_IMAGE` the same way, to the newest `<cargo-chef>-rust-<rust>-slim-bookworm` tag whose Rust version is at least the workspace `rust-version`:
+   Point `dtolnay/rust-toolchain` at the head of its `stable` branch (`gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha`), in `CI_USES_RUST_TOOLCHAIN` and in every workflow under `.github/workflows/`. Dependabot cannot bump it, because the action publishes no release tags. Copy the new hashes into the workflow example in `docs/src/getting-started/development.md` and run `sh docs/scripts/sync-crate-docs.sh`; the `development_guide_shows_the_generated_ci_workflow` test fails until the two match.
+
+   The `TAILWIND_*`, `LITESTREAM_*`, and `BOMBADIL_*` consts pin the binaries that generated apps download and check before running. When you move one to a new release, change its version and every hash with it. Tailwind CSS publishes `sha256sums.txt` with each release. GitHub records a digest for each Bombadil asset:
+
+   ```bash
+   gh api repos/antithesishq/bombadil/releases/tags/v0.8.1 --jq '.assets[] | "\(.name) \(.digest)"'
+   ```
+
+   Litestream publishes no checksums, so download its `linux-amd64` and `linux-arm64` archives and run `sha256sum` on each. Copy the new values into the workflow example in `docs/src/getting-started/development.md` too, and update the version wherever the docs name it (`git grep -n OLD_VERSION -- docs/src`).
+
+   Refresh `CARGO_CHEF_IMAGE` too, to the newest `<cargo-chef>-rust-<rust>-slim-bookworm` tag whose Rust version is at least the workspace `rust-version`:
 
    ```bash
    curl -fsS 'https://hub.docker.com/v2/repositories/lukemathwalker/cargo-chef/tags?name=slim-bookworm&ordering=last_updated&page_size=25' | jq -r '.results[].name'

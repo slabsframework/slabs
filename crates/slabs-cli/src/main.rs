@@ -2150,23 +2150,47 @@ disallowed-methods = [
 
 // Actions in the CI workflow that `slabs new app` writes, each pinned to a full
 // commit hash so its owner cannot change what runs in a new app's CI. Refresh
-// them before every release, as RELEASING.md describes. rust-toolchain has no
-// release tags, so its pin is the head of its stable branch.
-const CI_USES_CHECKOUT: &str = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0";
+// them before every release, as RELEASING.md describes, on the same major
+// versions as this repository's own workflows. rust-toolchain has no release
+// tags, so its pin is the head of its stable branch.
+const CI_USES_CHECKOUT: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 const CI_USES_RUST_TOOLCHAIN: &str =
     "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable";
 const CI_USES_INSTALL_ACTION: &str =
     "taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16";
 const CI_USES_UPLOAD_ARTIFACT: &str =
-    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2";
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2";
 // The Fly.io deploy workflow that `slabs deploy init --target fly` writes uses
 // CI_USES_CHECKOUT and these, pinned and refreshed the same way.
 const CI_USES_SETUP_FLYCTL: &str =
     "superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6";
 const CI_USES_SETUP_BUILDX: &str =
-    "docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0";
+    "docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1";
 const CI_USES_BUILD_PUSH: &str =
-    "docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2";
+    "docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0";
+
+// Binaries that the generated Dockerfile and CI workflow download, and that
+// `slabs verify ui` tells people to install. Each download is checked against
+// its SHA-256 before it runs, so a replaced release asset fails the build
+// instead of running. Change a version and its hashes together, as
+// RELEASING.md describes. Tailwind CSS publishes sha256sums.txt with each
+// release. Litestream v0.3.13 publishes no checksums, so its hashes are the
+// files its release has served since 2023.
+const TAILWIND_VERSION: &str = "v4.1.4";
+const TAILWIND_SHA256_LINUX_X64: &str =
+    "0fa8bbb8beca7242f6455bf01bbe35d3083878f6308ec4a4cec30aed16bca46d";
+const TAILWIND_SHA256_LINUX_ARM64: &str =
+    "a14537ef51a99c1a55c3764b73b81681d84ff75197ad766f9a6628d610cf274f";
+const LITESTREAM_VERSION: &str = "v0.3.13";
+const LITESTREAM_SHA256_LINUX_AMD64: &str =
+    "eb75a3de5cab03875cdae9f5f539e6aedadd66607003d9b1e7a9077948818ba0";
+const LITESTREAM_SHA256_LINUX_ARM64: &str =
+    "9585f5a508516bd66af2b2376bab4de256a5ef8e2b73ec760559e679628f2d59";
+const BOMBADIL_VERSION: &str = "v0.8.1";
+const BOMBADIL_SHA256_X86_64_LINUX: &str =
+    "5a776ff47bf7408dda3878abd13b8e7757bdf05ec3a7249fcb95b9764181023f";
+const BOMBADIL_SHA256_AARCH64_DARWIN: &str =
+    "9ecba2e924612e403701975580e1f61b4cae1e2c1521aaa3a4d65c2ffda78d89";
 
 // Builder image for the Dockerfile that `slabs new app` writes. A floating tag
 // such as `latest-rust-1-slim-bookworm` moves with every Rust or cargo-chef
@@ -2675,38 +2699,44 @@ mod tests {{
 </svg>
 "##;
 
-    let (tailwind_arg_and_install, tailwind_build_step) = match css_mode {
-        CssMode::Tailwind => (
-            r#"ARG TAILWIND_VERSION=v4.1.4
-RUN apt-get update && apt-get install -y --no-install-recommends \
+    // Both modes install Litestream. The case exits on any architecture that
+    // has no pinned hash, so the Tailwind CSS case after it needs no fallback.
+    let litestream_install = r#"RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev curl ca-certificates tar gzip \
     && rm -rf /var/lib/apt/lists/* \
     && ARCH="${TARGETARCH:-amd64}" \
-    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${ARCH}.tar.gz" \
-      | tar -xz -C /usr/local/bin litestream \
-    && chmod +x /usr/local/bin/litestream \
     && case "${ARCH}" in \
-         amd64) TW_ARCH="x64" ;; \
-         arm64) TW_ARCH="arm64" ;; \
-         *) TW_ARCH="${ARCH}" ;; \
+         amd64) LS_SHA256="${LITESTREAM_SHA256_AMD64}" ;; \
+         arm64) LS_SHA256="${LITESTREAM_SHA256_ARM64}" ;; \
+         *) echo "No pinned Litestream download for ${ARCH}" >&2; exit 1 ;; \
        esac \
-    && curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-${TW_ARCH}" \
-      -o /usr/local/bin/tailwindcss \
-    && chmod +x /usr/local/bin/tailwindcss"#,
+    && curl -fsSL -o /tmp/litestream.tar.gz \
+      "https://github.com/benbjohnson/litestream/releases/download/${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${ARCH}.tar.gz" \
+    && echo "${LS_SHA256}  /tmp/litestream.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/litestream.tar.gz -C /usr/local/bin litestream \
+    && rm /tmp/litestream.tar.gz \
+    && chmod +x /usr/local/bin/litestream"#;
+    let (tailwind_arg_and_install, tailwind_build_step) = match css_mode {
+        CssMode::Tailwind => (
+            format!(
+                r#"ARG TAILWIND_VERSION={TAILWIND_VERSION}
+ARG TAILWIND_SHA256_X64={TAILWIND_SHA256_LINUX_X64}
+ARG TAILWIND_SHA256_ARM64={TAILWIND_SHA256_LINUX_ARM64}
+{litestream_install} \
+    && case "${{ARCH}}" in \
+         amd64) TW_ARCH="x64" TW_SHA256="${{TAILWIND_SHA256_X64}}" ;; \
+         arm64) TW_ARCH="arm64" TW_SHA256="${{TAILWIND_SHA256_ARM64}}" ;; \
+       esac \
+    && curl -fsSL -o /usr/local/bin/tailwindcss \
+      "https://github.com/tailwindlabs/tailwindcss/releases/download/${{TAILWIND_VERSION}}/tailwindcss-linux-${{TW_ARCH}}" \
+    && echo "${{TW_SHA256}}  /usr/local/bin/tailwindcss" | sha256sum -c - \
+    && chmod +x /usr/local/bin/tailwindcss"#
+            ),
             r"RUN mkdir -p /app/assets/styles \
     && /usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify
 ",
         ),
-        CssMode::Plain => (
-            r#"RUN apt-get update && apt-get install -y --no-install-recommends \
-      pkg-config libssl-dev curl ca-certificates tar gzip \
-    && rm -rf /var/lib/apt/lists/* \
-    && ARCH="${TARGETARCH:-amd64}" \
-    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${ARCH}.tar.gz" \
-      | tar -xz -C /usr/local/bin litestream \
-    && chmod +x /usr/local/bin/litestream"#,
-            "",
-        ),
+        CssMode::Plain => (litestream_install.to_owned(), ""),
     };
 
     let dockerfile = format!(
@@ -2724,7 +2754,11 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 ARG TARGETARCH
-ARG LITESTREAM_VERSION=v0.3.13
+# Each download is checked against its SHA-256 before it runs. Change a
+# version and its hashes together.
+ARG LITESTREAM_VERSION={LITESTREAM_VERSION}
+ARG LITESTREAM_SHA256_AMD64={LITESTREAM_SHA256_LINUX_AMD64}
+ARG LITESTREAM_SHA256_ARM64={LITESTREAM_SHA256_LINUX_ARM64}
 {tailwind_arg_and_install}
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
@@ -2869,18 +2903,19 @@ body {
 ";
 
     let tailwind_ci_step = match css_mode {
-        CssMode::Tailwind => {
+        CssMode::Tailwind => format!(
             r#"      - name: Build Tailwind CSS v4
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/tailwindcss" \
-            https://github.com/tailwindlabs/tailwindcss/releases/download/v4.1.4/tailwindcss-linux-x64
+            https://github.com/tailwindlabs/tailwindcss/releases/download/{TAILWIND_VERSION}/tailwindcss-linux-x64
+          echo "{TAILWIND_SHA256_LINUX_X64}  $HOME/.local/bin/tailwindcss" | sha256sum -c -
           chmod +x "$HOME/.local/bin/tailwindcss"
           mkdir -p assets/styles
           "$HOME/.local/bin/tailwindcss" -i assets/input.css -o assets/styles/app.css --minify
 "#
-        }
-        CssMode::Plain => "",
+        ),
+        CssMode::Plain => String::new(),
     };
 
     let ci_yml = format!(
@@ -2921,10 +2956,13 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/bombadil" \
-            https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux
+            https://github.com/antithesishq/bombadil/releases/download/{BOMBADIL_VERSION}/bombadil-x86_64-linux
+          echo "{BOMBADIL_SHA256_X86_64_LINUX}  $HOME/.local/bin/bombadil" | sha256sum -c -
           chmod +x "$HOME/.local/bin/bombadil"
           export PATH="$HOME/.local/bin:$PATH"
-          cargo install --locked slabs-cli || true
+          # Install the slabs CLI release that matches slabs-framework in Cargo.lock.
+          slabs_version="$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "slabs-framework") | .version')"
+          cargo install --locked slabs-cli --version "$slabs_version"
           slabs verify ui --time-limit 20s --trace "$BOMBADIL_TRACE"
       - name: Upload Bombadil failure trace
         if: failure()
@@ -8996,11 +9034,13 @@ fn find_bombadil_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
             return Ok(candidate);
         }
     }
-    Err(concat!(
-        "bombadil binary not found (checked BOMBADIL_BIN, PATH, and ~/.local/bin/bombadil).\n",
-        "Install the standalone binary (zero Node.js required):\n",
-        "  macOS arm64:  mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/bombadil https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-aarch64-darwin && chmod +x ~/.local/bin/bombadil\n",
-        "  Linux x86_64: mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/bombadil https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux && chmod +x ~/.local/bin/bombadil"
+    let release =
+        format!("https://github.com/antithesishq/bombadil/releases/download/{BOMBADIL_VERSION}");
+    Err(format!(
+        "bombadil binary not found (checked BOMBADIL_BIN, PATH, and ~/.local/bin/bombadil).\n\
+         Install the standalone binary (zero Node.js required). Each command checks the SHA-256 before making it executable:\n  \
+         macOS arm64:  mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/bombadil {release}/bombadil-aarch64-darwin && echo \"{BOMBADIL_SHA256_AARCH64_DARWIN}  $HOME/.local/bin/bombadil\" | shasum -a 256 -c - && chmod +x ~/.local/bin/bombadil\n  \
+         Linux x86_64: mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/bombadil {release}/bombadil-x86_64-linux && echo \"{BOMBADIL_SHA256_X86_64_LINUX}  $HOME/.local/bin/bombadil\" | sha256sum -c - && chmod +x ~/.local/bin/bombadil"
     )
     .into())
 }
@@ -13419,9 +13459,27 @@ ENV SLABS_ENV=development
         assert!(dockerfile.contains(&format!("\nFROM {CARGO_CHEF_IMAGE} AS chef\n")));
         assert!(!dockerfile.contains("cargo-chef:latest"));
         assert!(dockerfile.contains("cargo build --release --locked"));
-        assert!(dockerfile.contains("LITESTREAM_VERSION=v0.3.13"));
-        assert!(dockerfile.contains("ARG TAILWIND_VERSION=v4.1.4"));
+        assert!(dockerfile.contains(&format!("ARG LITESTREAM_VERSION={LITESTREAM_VERSION}\n")));
+        assert!(dockerfile.contains(&format!(
+            "ARG LITESTREAM_SHA256_AMD64={LITESTREAM_SHA256_LINUX_AMD64}\n"
+        )));
+        assert!(dockerfile.contains(&format!(
+            "ARG LITESTREAM_SHA256_ARM64={LITESTREAM_SHA256_LINUX_ARM64}\n"
+        )));
+        assert!(dockerfile.contains(&format!("ARG TAILWIND_VERSION={TAILWIND_VERSION}\n")));
+        assert!(dockerfile.contains(&format!(
+            "ARG TAILWIND_SHA256_X64={TAILWIND_SHA256_LINUX_X64}\n"
+        )));
+        assert!(dockerfile.contains(&format!(
+            "ARG TAILWIND_SHA256_ARM64={TAILWIND_SHA256_LINUX_ARM64}\n"
+        )));
         assert!(dockerfile.contains("tailwindcss-linux-${TW_ARCH}"));
+        assert_downloads_checked_before_use(&dockerfile, "/tmp/litestream.tar.gz", "tar -xzf");
+        assert_downloads_checked_before_use(
+            &dockerfile,
+            "/usr/local/bin/tailwindcss",
+            "chmod +x /usr/local/bin/tailwindcss",
+        );
         assert!(dockerfile.contains(
             "/usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify"
         ));
@@ -13629,7 +13687,12 @@ ENV SLABS_ENV=development
 
         let ci = fs::read_to_string(app_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(ci.contains("Build Tailwind CSS v4"));
+        assert!(ci.contains(&format!(
+            "echo \"{TAILWIND_SHA256_LINUX_X64}  $HOME/.local/bin/tailwindcss\" | sha256sum -c -\n"
+        )));
+        assert_downloads_checked_before_use(&ci, "$HOME/.local/bin/tailwindcss", "chmod +x");
         assert!(ci.contains("slabs verify ui"));
+        assert_ci_checks_bombadil_and_installs_matching_cli(&ci);
         assert_ci_actions_pinned(&ci);
         assert_dependabot_watches_actions(&app_dir);
 
@@ -13638,6 +13701,7 @@ ENV SLABS_ENV=development
         let plain_ci = fs::read_to_string(plain_dir.join(".github/workflows/ci.yml")).unwrap();
         assert!(!plain_ci.contains("Build Tailwind CSS v4"));
         assert!(plain_ci.contains("slabs verify ui"));
+        assert_ci_checks_bombadil_and_installs_matching_cli(&plain_ci);
         assert_ci_actions_pinned(&plain_ci);
         assert_dependabot_watches_actions(&plain_dir);
 
@@ -13678,6 +13742,41 @@ ENV SLABS_ENV=development
             assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{action}");
             assert!(!version.is_empty(), "{action}");
         }
+    }
+
+    /// Asserts that a generated CI workflow checks the Bombadil download and
+    /// installs the slabs CLI release that matches the app's Cargo.lock.
+    fn assert_ci_checks_bombadil_and_installs_matching_cli(ci: &str) {
+        assert!(ci.contains(&format!(
+            "/releases/download/{BOMBADIL_VERSION}/bombadil-x86_64-linux\n"
+        )));
+        assert!(ci.contains(&format!(
+            "echo \"{BOMBADIL_SHA256_X86_64_LINUX}  $HOME/.local/bin/bombadil\" | sha256sum -c -\n"
+        )));
+        assert_downloads_checked_before_use(ci, "$HOME/.local/bin/bombadil", "chmod +x");
+        assert!(ci.contains(r#"select(.name == "slabs-framework") | .version"#));
+        assert!(ci.contains("cargo install --locked slabs-cli --version \"$slabs_version\"\n"));
+        assert!(
+            !ci.contains("|| true"),
+            "a failed install must fail the job"
+        );
+    }
+
+    /// Asserts that `text` downloads `path` and checks its SHA-256 before the
+    /// first `next` that follows the download.
+    fn assert_downloads_checked_before_use(text: &str, path: &str, next: &str) {
+        let download = text
+            .find(&format!("-o {path}"))
+            .or_else(|| text.find(&format!("-o \"{path}\"")))
+            .unwrap_or_else(|| panic!("no download to {path}"));
+        let rest = &text[download..];
+        let check = rest
+            .find(&format!("  {path}\" | sha256sum -c -"))
+            .unwrap_or_else(|| panic!("no SHA-256 check for {path}"));
+        let used = rest
+            .find(next)
+            .unwrap_or_else(|| panic!("{path} is never used"));
+        assert!(check < used, "{path} is used before its SHA-256 check");
     }
 
     fn assert_dependabot_watches_actions(app_dir: &Path) {
@@ -13730,6 +13829,32 @@ ENV SLABS_ENV=development
         assert!(
             guide.contains(&format!("`{CARGO_CHEF_IMAGE}`")),
             "update the builder image in docs/src/getting-started/deployment.md"
+        );
+    }
+
+    /// New apps follow the checkout major this repository runs. Only the major
+    /// is compared, so a Dependabot bump within it here does not fail the test.
+    #[test]
+    fn generated_checkout_follows_this_repositorys_major_version() {
+        let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+        if !workflow.is_file() {
+            // Packaged outside the workspace (for example `cargo publish --verify`).
+            return;
+        }
+        let workflow = fs::read_to_string(workflow).unwrap();
+        let ours = workflow
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("- uses: "))
+            .find(|uses| uses.starts_with("actions/checkout@"))
+            .unwrap();
+        let major = |uses: &str| {
+            let (_, version) = uses.split_once(" # ").unwrap();
+            version.split('.').next().unwrap().to_owned()
+        };
+        assert_eq!(
+            major(CI_USES_CHECKOUT),
+            major(ours),
+            "move CI_USES_CHECKOUT to the actions/checkout major in .github/workflows/ci.yml"
         );
     }
 
@@ -16677,6 +16802,10 @@ async fn run(_ctx: AppCtx, _payload: serde_json::Value) -> SlabResult<()> { Ok((
         );
         assert!(dockerfile.contains("SLABS_ENV=production"));
         assert!(dockerfile.contains("--locked"));
+        assert!(dockerfile.contains(&format!(
+            "ARG LITESTREAM_SHA256_AMD64={LITESTREAM_SHA256_LINUX_AMD64}\n"
+        )));
+        assert_downloads_checked_before_use(&dockerfile, "/tmp/litestream.tar.gz", "tar -xzf");
 
         let gitignore = fs::read_to_string(tmp.join(".gitignore")).unwrap();
         assert!(

@@ -337,7 +337,7 @@ For production releases, the generated `Dockerfile` downloads the pinned standal
 
 ## GitHub Actions workflow template
 
-`slabs new app` generates a least-privilege `.github/workflows/ci.yml` with `permissions: { contents: read }`. Each action in it runs from a full commit hash, with its version in a trailing comment, so whoever controls an action's repository cannot change what runs in your CI by moving a tag:
+`slabs new app` generates a least-privilege `.github/workflows/ci.yml` with `permissions: { contents: read }`. Each action in it runs from a full commit hash, with its version in a trailing comment, so whoever controls an action's repository cannot change what runs in your CI by moving a tag. The Tailwind CSS and Bombadil binaries it downloads are checked against their SHA-256 before they run, and it installs the `slabs` CLI release that matches `slabs-framework` in your `Cargo.lock`:
 
 ```yaml
 name: CI
@@ -354,7 +354,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # This action has no release tags. The pin is the head of its stable
       # branch, so Dependabot cannot bump it; update it by hand.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -376,6 +376,7 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/tailwindcss" \
             https://github.com/tailwindlabs/tailwindcss/releases/download/v4.1.4/tailwindcss-linux-x64
+          echo "0fa8bbb8beca7242f6455bf01bbe35d3083878f6308ec4a4cec30aed16bca46d  $HOME/.local/bin/tailwindcss" | sha256sum -c -
           chmod +x "$HOME/.local/bin/tailwindcss"
           mkdir -p assets/styles
           "$HOME/.local/bin/tailwindcss" -i assets/input.css -o assets/styles/app.css --minify
@@ -386,13 +387,16 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/bombadil" \
             https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux
+          echo "5a776ff47bf7408dda3878abd13b8e7757bdf05ec3a7249fcb95b9764181023f  $HOME/.local/bin/bombadil" | sha256sum -c -
           chmod +x "$HOME/.local/bin/bombadil"
           export PATH="$HOME/.local/bin:$PATH"
-          cargo install --locked slabs-cli || true
+          # Install the slabs CLI release that matches slabs-framework in Cargo.lock.
+          slabs_version="$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "slabs-framework") | .version')"
+          cargo install --locked slabs-cli --version "$slabs_version"
           slabs verify ui --time-limit 20s --trace "$BOMBADIL_TRACE"
       - name: Upload Bombadil failure trace
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bombadil-trace
           path: ${{ runner.temp }}/bombadil.trace
@@ -404,3 +408,5 @@ It also writes `.github/dependabot.yml`, which checks the pinned actions weekly 
 ```bash
 gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha
 ```
+
+Dependabot does not track the downloaded binaries. To move one to a new version, change the version in its URL and replace the hash with the SHA-256 of the new file, from the release's checksum file when it publishes one or from `sha256sum` on a copy you downloaded.
