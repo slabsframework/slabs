@@ -58,14 +58,13 @@
 //! # }
 //! ```
 
-use chrono::{Duration as ChronoDuration, SecondsFormat};
 use lettre::{
     message::{header::ContentType, MultiPart},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use slabs_core::{id, AppEnv, Clock, SlabError, SlabResult};
+use slabs_core::{format_rfc3339, id, AppEnv, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -306,8 +305,7 @@ impl Mailer {
     async fn check_global_quota(&self) -> SlabResult<bool> {
         let now = self.clock.now();
         if let Some(max_hr) = self.max_per_hour {
-            let hour_cutoff =
-                (now - ChronoDuration::hours(1)).to_rfc3339_opts(SecondsFormat::Micros, true);
+            let hour_cutoff = format_rfc3339(now - time::Duration::hours(1));
             let (count,): (i64,) =
                 sqlx::query_as("SELECT COUNT(*) FROM slabs_mail_outbox WHERE sent_at >= ?")
                     .bind(&hour_cutoff)
@@ -318,8 +316,7 @@ impl Mailer {
             }
         }
         if let Some(max_day) = self.max_per_day {
-            let day_cutoff =
-                (now - ChronoDuration::hours(24)).to_rfc3339_opts(SecondsFormat::Micros, true);
+            let day_cutoff = format_rfc3339(now - time::Duration::hours(24));
             let (count,): (i64,) =
                 sqlx::query_as("SELECT COUNT(*) FROM slabs_mail_outbox WHERE sent_at >= ?")
                     .bind(&day_cutoff)
@@ -338,8 +335,7 @@ impl Mailer {
         let Some(limit) = self.max_per_scope_day else {
             return Ok(true);
         };
-        let day_cutoff = (self.clock.now() - ChronoDuration::hours(24))
-            .to_rfc3339_opts(SecondsFormat::Micros, true);
+        let day_cutoff = format_rfc3339(self.clock.now() - time::Duration::hours(24));
         let (count,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM slabs_mail_outbox WHERE scope = ? AND sent_at >= ?",
         )
@@ -429,10 +425,7 @@ impl Mailer {
         reject_header_injection("subject", &email.subject)?;
 
         let mail_id = id::new("eml");
-        let sent_at = self
-            .clock
-            .now()
-            .to_rfc3339_opts(SecondsFormat::Micros, true);
+        let sent_at = self.clock.now_rfc3339();
 
         match &self.transport {
             MailTransport::OutboxOnly => {}
@@ -569,12 +562,11 @@ impl Mailer {
         }
         let days = i64::try_from(retention_days)
             .map_err(|_| SlabError::bad_request("mail retention_days overflow"))?;
-        let cutoff = self
-            .clock
-            .now()
-            .checked_sub_signed(ChronoDuration::days(days))
+        let cutoff = days
+            .checked_mul(86_400)
+            .and_then(|secs| self.clock.now().checked_sub(time::Duration::seconds(secs)))
             .ok_or_else(|| SlabError::bad_request("mail retention_days overflow"))?;
-        let cutoff_str = cutoff.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let cutoff_str = format_rfc3339(cutoff);
         let res = sqlx::query("DELETE FROM slabs_mail_outbox WHERE sent_at < ?")
             .bind(&cutoff_str)
             .execute(self.db.pool())
@@ -851,7 +843,7 @@ mod tests {
     async fn mailer_quotas_and_purge_enforce_spend_caps_and_retention() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
-        let clock = Clock::fixed(chrono::Utc::now());
+        let clock = Clock::fixed(time::OffsetDateTime::now_utc());
         let mailer = Mailer::new(db.clone(), "noreply@example.com")
             .with_clock(clock.clone())
             .with_quotas(Some(3), Some(5), Some(1));

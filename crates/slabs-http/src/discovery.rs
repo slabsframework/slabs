@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, SecondsFormat, Utc};
 use slabs_core::{SlabError, SlabResult};
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::AppCtx;
 
@@ -14,7 +14,7 @@ use crate::AppCtx;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SitemapUrl {
     loc: String,
-    lastmod: Option<DateTime<Utc>>,
+    lastmod: Option<OffsetDateTime>,
 }
 
 impl SitemapUrl {
@@ -30,10 +30,19 @@ impl SitemapUrl {
         }
     }
 
-    /// Sets `<lastmod>`. It renders in UTC as a W3C Datetime, such as `2026-01-31T12:00:00Z`.
+    /// Sets `<lastmod>`. It renders in UTC as a W3C Datetime with whole seconds, such as
+    /// `2026-01-31T12:00:00Z`, whatever the offset of `modified_at`.
+    ///
+    /// Pass a [`time::OffsetDateTime`], such as one sqlx decodes from a timestamp column or
+    /// `ctx.clock.now()`, or a [`time::UtcDateTime`].
     #[must_use]
-    pub fn lastmod(mut self, modified_at: impl Into<DateTime<Utc>>) -> Self {
-        self.lastmod = Some(modified_at.into());
+    pub fn lastmod(mut self, modified_at: impl Into<OffsetDateTime>) -> Self {
+        let modified_at = modified_at.into();
+        self.lastmod = Some(
+            modified_at
+                .checked_to_offset(UtcOffset::UTC)
+                .unwrap_or(modified_at),
+        );
         self
     }
 }
@@ -62,8 +71,7 @@ impl From<String> for SitemapUrl {
 /// use slabs_http::{AppCtx, Sitemap, SitemapUrl};
 ///
 /// async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
-///     let updated_at = chrono::DateTime::parse_from_rfc3339("2026-01-31T12:00:00Z")
-///         .expect("valid timestamp");
+///     let updated_at = time::macros::datetime!(2026-01-31 12:00 UTC);
 ///     Sitemap::new()
 ///         .url("/")
 ///         .url(SitemapUrl::new("/incidents/inc_1").lastmod(updated_at))
@@ -183,11 +191,16 @@ impl Sitemap {
             xml.push_str("  <url>\n    <loc>");
             push_xml_escaped(&mut xml, &resolve(&url.loc));
             xml.push_str("</loc>\n");
-            if let Some(lastmod) = url.lastmod {
+            if let Some(at) = url.lastmod {
                 let _ = writeln!(
                     xml,
-                    "    <lastmod>{}</lastmod>",
-                    lastmod.to_rfc3339_opts(SecondsFormat::Secs, true)
+                    "    <lastmod>{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z</lastmod>",
+                    at.year(),
+                    u8::from(at.month()),
+                    at.day(),
+                    at.hour(),
+                    at.minute(),
+                    at.second()
                 );
             }
             xml.push_str("  </url>\n");
@@ -473,7 +486,7 @@ mod tests {
 
     #[test]
     fn sitemap_renders_escaped_absolute_urls_with_w3c_lastmod() {
-        let modified = DateTime::parse_from_rfc3339("2026-01-31T14:30:15.123+02:00").unwrap();
+        let modified = time::macros::datetime!(2026-01-31 14:30:15.123 +02:00);
         let xml = Sitemap::new()
             .url("/")
             .url(SitemapUrl::new("/search?q=a&page=2").lastmod(modified))
@@ -489,6 +502,28 @@ mod tests {
              \x20 <url>\n    <loc>https://example.com/search?q=a&amp;page=2</loc>\n    <lastmod>2026-01-31T12:30:15Z</lastmod>\n  </url>\n\
              \x20 <url>\n    <loc>https://cdn.example.com/&lt;x&gt;</loc>\n  </url>\n\
              </urlset>\n"
+        );
+    }
+
+    #[test]
+    fn sitemap_lastmod_accepts_utc_date_times_and_drops_fractions() {
+        let from_utc =
+            SitemapUrl::new("/a").lastmod(time::macros::utc_datetime!(2026-01-31 12:30:15));
+        let from_offset =
+            SitemapUrl::new("/a").lastmod(time::macros::datetime!(2026-01-31 08:30:15 -04:00));
+        assert_eq!(from_utc, from_offset);
+
+        let with_fraction =
+            SitemapUrl::new("/b").lastmod(time::macros::datetime!(2026-01-31 08:30:15.999 -04:00));
+        let xml = Sitemap::new()
+            .url(from_utc)
+            .url(with_fraction)
+            .render_with(resolve)
+            .unwrap();
+        assert_eq!(
+            xml.matches("<lastmod>2026-01-31T12:30:15Z</lastmod>")
+                .count(),
+            2
         );
     }
 

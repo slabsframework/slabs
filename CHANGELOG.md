@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **`format_rfc3339` and `slabs::time` (`slabs-core`, `slabs-framework`):** `format_rfc3339(at)` formats any `OffsetDateTime` as the fixed-width UTC text Slabs stores, the way `Clock::now_rfc3339` formats the current time. A cutoff such as `format_rfc3339(ctx.clock.now() - Duration::days(30))` then compares correctly with stored timestamps. It is in the prelude. `slabs::time` re-exports the `time` crate that `Clock` uses, so date arithmetic needs no extra dependency.
+
+### Changed
+
+- **Breaking: Slabs uses `time` in place of chrono (all crates):** RustSec lists chrono as unmaintained (RUSTSEC-2026-0543), so chrono is out of the dependency graph and out of the public API, and `deny.toml` no longer ignores the advisory. `Clock::now` returns a `time::OffsetDateTime` in UTC. `Clock::fixed` and `Clock::set` take one and convert any other offset to UTC. `SitemapUrl::lastmod` takes `impl Into<time::OffsetDateTime>`, which also accepts `time::UtcDateTime`. The workspace and the `Cargo.toml` that `slabs new app` writes turn on sqlx's `time` feature in place of `chrono`. Stored data needs no migration. Every timestamp Slabs writes keeps the same `YYYY-MM-DDTHH:MM:SS.ffffffZ` text, byte for byte, so rows written before and after the upgrade compare and sort together, and sqlx decodes the old rows into `OffsetDateTime`. To update an app:
+  - In `Cargo.toml`, change `"chrono"` to `"time"` in the `sqlx` features. Import `time` types from `slabs::time`, which re-exports the crate, and drop the `chrono` dependency. If you use the `datetime!` or `format_description!` macros, depend on `time = { version = "0.3", features = ["macros"] }` directly instead, because they expand to `::time` paths.
+  - Pass `time` values where Slabs took chrono ones. In tests, write `Clock::fixed(datetime!(2026-12-05 0:00 UTC))`. For a sitemap, decode `updated_at` into `OffsetDateTime` instead of `DateTime<Utc>` and pass it to `lastmod` as before.
+  - Where you called `to_rfc3339_opts(SecondsFormat::Micros, true)`, call `format_rfc3339(at)` from the prelude. Use it as well in place of chrono's `to_rfc3339()` for values that SQL compares with Slabs timestamps, since that method wrote `+00:00` and a variable number of digits. Bind the string, not an `OffsetDateTime`. sqlx's `time` encoder writes `Z` with only the fractional digits it needs (its chrono encoder wrote `+00:00`), and values like that do not sort correctly against fixed-width text within one second.
+  - Translate chrono calls: `Duration::days`, `hours`, and `seconds` keep their names on `slabs::time::Duration`. `checked_add_signed` and `checked_sub_signed` become `checked_add` and `checked_sub`. `(a - b).num_seconds()` and `a.signed_duration_since(b).num_seconds()` become `(a - b).whole_seconds()`. `timestamp()` becomes `unix_timestamp()`, `Utc::now()` becomes `OffsetDateTime::now_utc()`, `DateTime::from_timestamp(secs, 0)` becomes `OffsetDateTime::from_unix_timestamp(secs)`, and `DateTime::<Utc>::UNIX_EPOCH` becomes `OffsetDateTime::UNIX_EPOCH`. `DateTime::parse_from_rfc3339(s)` followed by `.with_timezone(&Utc)` becomes `OffsetDateTime::parse(s, &Rfc3339)` followed by `.to_offset(UtcOffset::UTC)`. A strftime pattern such as `"%b %-d, %Y"` becomes a format description such as `"[month repr:short] [day padding:none], [year]"`.
+  - sqlx's `time` decoder reads text and integer Unix seconds, but not the REAL Julian day numbers its chrono decoder accepted. Select such a column as `datetime(col)` to decode it.
+
 ## [0.18.1] - 2026-12-07
 
 ### Security

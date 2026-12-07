@@ -79,13 +79,12 @@
 //! # }
 //! ```
 
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use slabs_core::{id, redact::redact_text, Clock, SlabError, SlabResult};
+use slabs_core::{format_rfc3339, id, redact::redact_text, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use slabs_jobs::Jobs;
 use sqlx::{Sqlite, Transaction};
@@ -100,10 +99,6 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024;
 const MAX_ERROR_SUMMARY_CHARS: usize = 256;
 const DEFAULT_IDEMPOTENCY_TTL_DAYS: i64 = 7;
-
-fn utc_timestamp(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
 
 fn is_global_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _d] = ip.octets();
@@ -590,7 +585,10 @@ impl Webhooks {
     /// Negative `max_skew_secs` values are clamped to `0`.
     #[must_use]
     pub fn verify_timestamp_window(unix_ts: i64, max_skew_secs: i64) -> bool {
-        Utc::now().timestamp().abs_diff(unix_ts) <= max_skew_secs.max(0).unsigned_abs()
+        time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .abs_diff(unix_ts)
+            <= max_skew_secs.max(0).unsigned_abs()
     }
 
     /// Verify an inbound timestamp-bound HMAC-SHA256 webhook signature in constant time.
@@ -626,8 +624,8 @@ impl Webhooks {
         key: &str,
     ) -> SlabResult<bool> {
         let now = self.clock.now();
-        let now_str = utc_timestamp(now);
-        let expires_at = utc_timestamp(now + ChronoDuration::days(DEFAULT_IDEMPOTENCY_TTL_DAYS));
+        let now_str = format_rfc3339(now);
+        let expires_at = format_rfc3339(now + time::Duration::days(DEFAULT_IDEMPOTENCY_TTL_DAYS));
         // Evict an expired key with the same (scope, key) so re-claims do not wait for housekeeping.
         sqlx::query(
             "DELETE FROM slabs_idempotency_keys
@@ -653,7 +651,7 @@ impl Webhooks {
 
     /// Delete all expired rows from `slabs_idempotency_keys` and return the number of rows removed.
     pub async fn purge_expired_idempotency_keys(&self) -> SlabResult<u64> {
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let res = sqlx::query(
             "DELETE FROM slabs_idempotency_keys WHERE expires_at IS NOT NULL AND expires_at <= ?",
         )
@@ -745,7 +743,7 @@ impl Webhooks {
         let signing_secret = format!("whsec_{}", hex::encode(secret_bytes));
         let actions_json = serde_json::to_string(&cleaned_actions)
             .map_err(|e| SlabError::internal(format!("serialize actions: {e}")))?;
-        let created_at = utc_timestamp(self.clock.now());
+        let created_at = self.clock.now_rfc3339();
 
         if let Some(max_hooks) = options.max_per_scope {
             let mut tx = self.db.begin().await?;
@@ -826,7 +824,7 @@ impl Webhooks {
         .fetch_all(&mut **tx)
         .await?;
 
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let envelope = json!({
             "action": action,
             "scope_id": scope_id,
@@ -995,7 +993,7 @@ impl Webhooks {
     /// statement once the count reaches `disable_after_failures`.
     async fn record_delivery_failure(&self, webhook_id: &str) -> SlabResult<()> {
         let limit = i64::from(self.disable_after_failures);
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let row: Option<(i64, bool, Option<String>)> = sqlx::query_as(
             "UPDATE slabs_webhooks
              SET consecutive_failures = consecutive_failures + 1,
@@ -1185,12 +1183,11 @@ impl Webhooks {
         }
         let days = i64::try_from(retention_days)
             .map_err(|_| SlabError::bad_request("webhook delivery retention_days overflow"))?;
-        let cutoff = self
-            .clock
-            .now()
-            .checked_sub_signed(ChronoDuration::days(days))
+        let cutoff = days
+            .checked_mul(86_400)
+            .and_then(|secs| self.clock.now().checked_sub(time::Duration::seconds(secs)))
             .ok_or_else(|| SlabError::bad_request("webhook delivery retention_days overflow"))?;
-        let cutoff_str = utc_timestamp(cutoff);
+        let cutoff_str = format_rfc3339(cutoff);
         let res = sqlx::query("DELETE FROM slabs_webhook_deliveries WHERE created_at < ?")
             .bind(&cutoff_str)
             .execute(self.db.pool())
@@ -1200,7 +1197,7 @@ impl Webhooks {
 
     /// Mark `delivery_id` as `delivered` with `response_status` and clear `last_error`.
     pub async fn mark_delivered(&self, delivery_id: &str, response_status: i64) -> SlabResult<()> {
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         sqlx::query(
             "UPDATE slabs_webhook_deliveries
              SET status = 'delivered', response_status = ?, last_error = NULL, delivered_at = ?
@@ -1660,7 +1657,7 @@ mod tests {
 
     #[test]
     fn verify_timestamp_window_accepts_fresh_and_rejects_stale() {
-        let now = Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
         assert!(Webhooks::verify_timestamp_window(now, 300));
         assert!(Webhooks::verify_timestamp_window(now - 120, 300));
@@ -1797,7 +1794,7 @@ mod tests {
     fn verify_signed_timestamped_webhook_binds_timestamp_and_rejects_replay() {
         let secret = "whsec_inbound_provider_secret";
         let body = br#"{"event":"payment.succeeded","id":"evt_123"}"#;
-        let now = Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
         let signed_payload = format!("{now}.{}", std::str::from_utf8(body).unwrap());
         let valid_sig = Webhooks::sign_payload(secret, &signed_payload);
@@ -1911,7 +1908,7 @@ mod tests {
     async fn register_with_options_enforces_atomic_cap_action_allowlist_and_delete() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
-        let clock = Clock::fixed(Utc::now());
+        let clock = Clock::fixed(time::OffsetDateTime::now_utc());
         let jobs = Jobs::new(db.clone()).with_clock(clock.clone());
         let webhooks = Webhooks::new(db.clone(), jobs).with_clock(clock.clone());
 

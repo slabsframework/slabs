@@ -12,11 +12,11 @@ categories.workspace = true
 description = "Low-level SQLite/SQLx raw-SQL battery with WAL tuning, explicit transactions, migrations, and schema.sql dump"
 
 [dependencies]
-chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slabs-core.workspace = true
 sqlx.workspace = true
+time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

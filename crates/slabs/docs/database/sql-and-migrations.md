@@ -71,7 +71,7 @@ sqlx = { version = "0.9", default-features = false, features = [
     "tls-rustls",
     "sqlite",
     "migrate",
-    "chrono",
+    "time",
     "json",
     "macros",
 ] }
@@ -107,6 +107,26 @@ DATABASE_URL="sqlite://app.db?mode=rwc" slabs db prepare
 ```
 
 Commit the generated `.sqlx/` directory to git. During CI builds (`SQLX_OFFLINE=true`), `rustc` verifies every `sqlx::query!` call against `.sqlx/` without a database connection.
+
+## Store timestamps as fixed-width UTC text
+
+SQLite has no timestamp type, so Slabs keeps times in `TEXT` columns as UTC RFC 3339 strings with exactly six fractional digits, such as `2030-01-02T03:04:05.123456Z`. Every value has the same width and ends in `Z`, so `<`, `>`, `ORDER BY`, and indexes compare the text in the same order as the instants. Every framework table uses this format, from `slabs_sessions.expires_at` to `slabs_jobs.run_at`.
+
+Stamp the current time with `ctx.clock.now_rfc3339()`. For any other instant, such as a cutoff, do the arithmetic on `ctx.clock.now()`, which returns a `time::OffsetDateTime` in UTC, and format the result with `format_rfc3339` from the prelude. `slabs::time` re-exports the `time` crate, so you need no extra dependency:
+
+```rust
+use slabs::time::Duration;
+
+let cutoff = format_rfc3339(ctx.clock.now() - Duration::days(30));
+let stale: Vec<(String,)> = sqlx::query_as("SELECT id FROM cards WHERE updated_at <= ?")
+    .bind(&cutoff)
+    .fetch_all(ctx.db.reader())
+    .await?;
+```
+
+Bind these strings, not an `OffsetDateTime`, wherever SQL compares the column. sqlx writes an `OffsetDateTime` with only the fractional digits it needs (`...05Z`, `...05.5Z`), and two such values in the same second do not sort correctly against each other or against the fixed-width strings.
+
+To read a column as a value, decode it into `slabs::time::OffsetDateTime`. sqlx reads the fixed-width strings, other RFC 3339 strings, the `YYYY-MM-DD HH:MM:SS` text from SQLite's `datetime()`, and integer Unix seconds. To parse a string you already hold, call `OffsetDateTime::parse(&text, &Rfc3339)` with `slabs::time::format_description::well_known::Rfc3339`.
 
 ## Build dynamic queries with `QueryBuilder`
 

@@ -95,11 +95,11 @@ Leave `.canonical(...)` unset on pages marked `Robots::NoIndex` or `Robots::NoIn
 `Sitemap` and `RobotsTxt` build the two files crawlers read first. Pass app paths such as `/incidents`; both resolve them with `ctx.public_url`. `.respond(&ctx, &headers)` returns a `200` response with the right `Content-Type` and a `Cache-Control` header from `ctx.cache_control_for_public_urls`.
 
 ```rust
-use sqlx::types::chrono::{DateTime, Utc};
+use slabs::time::OffsetDateTime;
 
 // slabs/seo/sitemap_xml.rs
 async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
-    let incidents: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+    let incidents: Vec<(String, OffsetDateTime)> = sqlx::query_as(
         "SELECT id, updated_at FROM incidents WHERE published = 1 ORDER BY updated_at DESC LIMIT 5000",
     )
     .fetch_all(ctx.db.reader())
@@ -123,7 +123,7 @@ async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Res
 }
 ```
 
-`Sitemap` writes `<lastmod>` in UTC as a W3C Datetime and escapes `&`, `<`, `>`, and quotes in URLs. One sitemap file holds at most 50,000 URLs and 50 MiB, so `render` and `respond` return an error past either limit. Split a larger set across several sitemap slabs and add a `.sitemap(...)` line for each. `RobotsTxt` rejects values that contain line breaks, so a stray newline in a path cannot add a rule.
+`SitemapUrl::lastmod` takes a `time::OffsetDateTime`, such as one sqlx decodes from a timestamp column or `ctx.clock.now()`, or a `time::UtcDateTime`. `Sitemap` writes `<lastmod>` in UTC as a W3C Datetime with whole seconds and escapes `&`, `<`, `>`, and quotes in URLs. One sitemap file holds at most 50,000 URLs and 50 MiB, so `render` and `respond` return an error past either limit. Split a larger set across several sitemap slabs and add a `.sitemap(...)` line for each. `RobotsTxt` rejects values that contain line breaks, so a stray newline in a path cannot add a rule.
 
 List only canonical pages that return `200` in a sitemap. Leave out redirects, pages behind a login, and noindex pages.
 

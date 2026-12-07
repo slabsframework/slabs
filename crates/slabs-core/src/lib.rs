@@ -9,6 +9,7 @@
 //! - [`SlabError`] and [`SlabResult`]: explicit error enum returned by every transaction script and background job.
 //! - [`Validate`]: multi-field procedural validation builder returning [`SlabError::ValidationErrors`].
 //! - [`DEFAULT_MAX_PASSWORD_CHARS`] and [`MAX_PASSWORD_BYTES`]: the default 128-character hashing cap (`SLABS_MAX_PASSWORD_CHARS`) and hard 1024-byte ceiling that `slabs-auth` enforces and [`Validate::password_len`] shares.
+//! - [`Clock`] and [`format_rfc3339`]: an injectable UTC clock returning [`time::OffsetDateTime`] values, and the fixed-width RFC 3339 microsecond format Slabs stores timestamps in.
 //! - [`AppEnv`] and [`AppConfig`]: deployment environment and runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests and [`AppConfig::validate`] for fail-closed staging/production startup checks.
 //! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`, plus `OpenAPI` 3.1.0 export via [`AppManifest::to_openapi_3_1`].
 //!
@@ -102,7 +103,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -110,12 +110,63 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
+use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
+
+/// The [`time`](https://docs.rs/time/0.3) crate, re-exported because [`Clock`] and
+/// [`format_rfc3339`] take and return its types.
+///
+/// Use it for date arithmetic on [`Clock::now`] without adding a separate dependency, for
+/// example `time::Duration::days(30)`. The `formatting` and `parsing` features are on. Its
+/// macros (`datetime!`, `format_description!`) expand to paths that start with `::time`, so
+/// using them needs `time` with the `macros` feature as a direct dependency.
+pub use time;
+
+/// Format `at` as the fixed-width UTC RFC 3339 microsecond string that Slabs stores in
+/// `SQLite` text columns: `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+///
+/// Every timestamp the framework writes (session, magic-link, cache, and idempotency expiry, job
+/// `run_at`, audit, incident, mail, blob, and webhook times) uses this format, and so does
+/// [`Clock::now_rfc3339`]. Because every value has the same width and ends in `Z`, comparing or
+/// sorting the text in SQL gives the same order as comparing the instants. Bind a string from
+/// this function, not an [`OffsetDateTime`], when a query compares it with those columns: sqlx
+/// encodes an `OffsetDateTime` with a variable number of fractional digits, and such a value
+/// does not sort correctly against these strings within the same second.
+///
+/// The output is in UTC whatever the offset of `at`, and sub-microsecond digits are truncated,
+/// matching what Slabs wrote with chrono's `to_rfc3339_opts(SecondsFormat::Micros, true)`.
+///
+/// ```
+/// use slabs_core::format_rfc3339;
+/// use time::macros::datetime;
+///
+/// assert_eq!(
+///     format_rfc3339(datetime!(2030-01-02 05:04:05.123456789 +02:00)),
+///     "2030-01-02T03:04:05.123456Z"
+/// );
+/// ```
+#[must_use]
+pub fn format_rfc3339(at: OffsetDateTime) -> String {
+    let utc = in_utc(at);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.microsecond()
+    )
+}
 
 /// Injectable UTC clock for production wall-clock reads and deterministic time-travel tests.
 ///
 /// Production code reads real system time via [`Clock::system`] (the default on `AppCtx`).
 /// In co-located tests, call `app.advance_time(Duration)` (or [`Clock::advance`] / [`Clock::fixed`])
 /// to test session expiration, magic links, cache TTLs, and delayed background jobs without sleeps.
+///
+/// Times are [`time::OffsetDateTime`] values, always in UTC: [`Clock::fixed`] and [`Clock::set`]
+/// convert any other offset to UTC, so [`Clock::now`] never returns a local offset.
 #[derive(Debug, Clone)]
 pub struct Clock {
     state: Arc<RwLock<ClockState>>,
@@ -124,13 +175,17 @@ pub struct Clock {
 #[derive(Debug, Clone, Copy)]
 enum ClockState {
     System { offset_ms: i64 },
-    Fixed(DateTime<Utc>),
+    Fixed(OffsetDateTime),
 }
 
 impl Default for Clock {
     fn default() -> Self {
         Self::system()
     }
+}
+
+fn in_utc(at: OffsetDateTime) -> OffsetDateTime {
+    at.checked_to_offset(UtcOffset::UTC).unwrap_or(at)
 }
 
 impl Clock {
@@ -142,34 +197,40 @@ impl Clock {
         }
     }
 
-    /// Create a frozen clock pinned at `at` until [`Clock::advance`] or [`Clock::set`] is called.
+    /// Create a frozen clock pinned at `at` (converted to UTC) until [`Clock::advance`] or
+    /// [`Clock::set`] is called.
     #[must_use]
-    pub fn fixed(at: DateTime<Utc>) -> Self {
+    pub fn fixed(at: OffsetDateTime) -> Self {
         Self {
-            state: Arc::new(RwLock::new(ClockState::Fixed(at))),
+            state: Arc::new(RwLock::new(ClockState::Fixed(in_utc(at)))),
         }
     }
 
-    /// Return the current UTC timestamp according to this clock.
+    /// Return the current time according to this clock, with a UTC offset.
     #[must_use]
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> OffsetDateTime {
         let state = *self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match state {
-            ClockState::System { offset_ms } => Utc::now()
-                .checked_add_signed(ChronoDuration::milliseconds(offset_ms))
-                .unwrap_or_else(Utc::now),
+            ClockState::System { offset_ms } => {
+                let now = OffsetDateTime::now_utc();
+                now.checked_add(TimeDuration::milliseconds(offset_ms))
+                    .unwrap_or(now)
+            }
             ClockState::Fixed(at) => at,
         }
     }
 
     /// Return [`Clock::now`] formatted as a fixed-width UTC RFC 3339 microsecond string
     /// (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) suitable for lexicographic `SQLite` ordering.
+    ///
+    /// Use [`format_rfc3339`] to format any other instant, such as a cutoff computed from
+    /// [`Clock::now`], the same way.
     #[must_use]
     pub fn now_rfc3339(&self) -> String {
-        self.now().to_rfc3339_opts(SecondsFormat::Micros, true)
+        format_rfc3339(self.now())
     }
 
     /// Advance this clock forward by `delta` (visible to all clones sharing this handle).
@@ -187,20 +248,20 @@ impl Clock {
                 *offset_ms = offset_ms.saturating_add(delta_ms).min(MAX_OFFSET_MS);
             }
             ClockState::Fixed(ref mut at) => {
-                if let Some(next) = at.checked_add_signed(ChronoDuration::milliseconds(delta_ms)) {
+                if let Some(next) = at.checked_add(TimeDuration::milliseconds(delta_ms)) {
                     *at = next;
                 }
             }
         }
     }
 
-    /// Pin this clock to an explicit fixed UTC timestamp `at`.
-    pub fn set(&self, at: DateTime<Utc>) {
+    /// Pin this clock to an explicit fixed timestamp `at`, converted to UTC.
+    pub fn set(&self, at: OffsetDateTime) {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = ClockState::Fixed(at);
+        *guard = ClockState::Fixed(in_utc(at));
     }
 
     /// Reset this clock back to live system UTC time with zero offset.
@@ -3036,11 +3097,10 @@ mod tests {
         let t0 = clock.now();
         clock.advance(std::time::Duration::from_secs(120));
         let t1 = cloned.now();
-        assert!((t1 - t0).num_seconds() >= 119);
+        assert!((t1 - t0).whole_seconds() >= 119);
+        assert_eq!(t1.offset(), UtcOffset::UTC);
 
-        let fixed_at = DateTime::parse_from_rfc3339("2030-01-02T03:04:05Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let fixed_at = time::macros::datetime!(2030-01-02 03:04:05 UTC);
         clock.set(fixed_at);
         assert_eq!(cloned.now(), fixed_at);
         assert_eq!(cloned.now_rfc3339(), "2030-01-02T03:04:05.000000Z");
@@ -3049,7 +3109,69 @@ mod tests {
         assert_eq!(cloned.now_rfc3339(), "2030-01-02T03:04:35.000000Z");
 
         clock.reset();
-        assert!((cloned.now() - Utc::now()).num_seconds().abs() <= 2);
+        assert!(
+            (cloned.now() - OffsetDateTime::now_utc())
+                .whole_seconds()
+                .abs()
+                <= 2
+        );
+    }
+
+    #[test]
+    fn clock_converts_fixed_and_set_times_to_utc() {
+        let local = time::macros::datetime!(2030-01-02 05:04:05.5 +02:00);
+        let clock = Clock::fixed(local);
+        assert_eq!(clock.now(), local);
+        assert_eq!(clock.now().offset(), UtcOffset::UTC);
+        assert_eq!(clock.now().hour(), 3);
+        assert_eq!(clock.now_rfc3339(), "2030-01-02T03:04:05.500000Z");
+
+        clock.set(time::macros::datetime!(2030-01-01 20:00 -07:00));
+        assert_eq!(clock.now().offset(), UtcOffset::UTC);
+        assert_eq!(clock.now_rfc3339(), "2030-01-02T03:00:00.000000Z");
+    }
+
+    /// Strings chrono's `to_rfc3339_opts(SecondsFormat::Micros, true)` produced for the same
+    /// instants, which is what Slabs stored before it moved to `time`. New values must match them
+    /// byte for byte so rows written before and after the upgrade compare and sort together.
+    #[test]
+    fn format_rfc3339_matches_the_strings_chrono_stored() {
+        let cases: [(i128, &str); 9] = [
+            (0, "1970-01-01T00:00:00.000000Z"),
+            (1_893_553_445_000_000_000, "2030-01-02T03:04:05.000000Z"),
+            (1_893_553_445_123_456_789, "2030-01-02T03:04:05.123456Z"),
+            (1_893_553_445_999_999_999, "2030-01-02T03:04:05.999999Z"),
+            (1_893_553_445_000_001_000, "2030-01-02T03:04:05.000001Z"),
+            (1_893_553_445_000_000_999, "2030-01-02T03:04:05.000000Z"),
+            (1_765_000_000_500_000_000, "2025-12-06T05:46:40.500000Z"),
+            (-62_135_596_800_000_000_000, "0001-01-01T00:00:00.000000Z"),
+            (253_402_300_799_999_999_999, "9999-12-31T23:59:59.999999Z"),
+        ];
+        for (nanos, stored_by_chrono) in cases {
+            let at = OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap();
+            assert_eq!(format_rfc3339(at), stored_by_chrono);
+        }
+
+        let offset = time::macros::datetime!(2026-01-31 14:30:15.123 +02:00);
+        assert_eq!(format_rfc3339(offset), "2026-01-31T12:30:15.123000Z");
+    }
+
+    #[test]
+    fn format_rfc3339_sorts_like_the_instants_it_formats() {
+        let base = time::macros::datetime!(2030-01-02 03:04:05 UTC);
+        let mut instants: Vec<OffsetDateTime> = [
+            0_i64, 1, 999, 1_000, 500_000, 999_999, 1_000_000, 59_000_000,
+        ]
+        .iter()
+        .map(|micros| base + TimeDuration::microseconds(*micros))
+        .collect();
+        instants.push(base - TimeDuration::microseconds(1));
+        instants.push(base + TimeDuration::days(400));
+        let mut by_text: Vec<String> = instants.iter().copied().map(format_rfc3339).collect();
+        by_text.sort();
+        instants.sort();
+        let by_instant: Vec<String> = instants.into_iter().map(format_rfc3339).collect();
+        assert_eq!(by_text, by_instant);
     }
 
     #[test]

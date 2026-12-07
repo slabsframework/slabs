@@ -52,7 +52,6 @@ use argon2::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use http::{header, HeaderMap};
 use rand_core::{OsRng, RngCore};
@@ -60,7 +59,8 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slabs_core::{
-    id, Clock, SlabError, SlabResult, DEFAULT_MAX_PASSWORD_CHARS, MAX_PASSWORD_BYTES,
+    format_rfc3339, id, Clock, SlabError, SlabResult, DEFAULT_MAX_PASSWORD_CHARS,
+    MAX_PASSWORD_BYTES,
 };
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
@@ -68,10 +68,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration as StdDuration;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
-type MagicLinkFailureMap = Arc<Mutex<HashMap<String, (u32, DateTime<Utc>)>>>;
+type MagicLinkFailureMap = Arc<Mutex<HashMap<String, (u32, OffsetDateTime)>>>;
 
 const DEFAULT_SESSION_TTL_DAYS: i64 = 30;
 const MAGIC_LINK_MAX_ATTEMPTS: u32 = 5;
@@ -89,10 +91,6 @@ fn dummy_password_hash() -> &'static str {
             .expect("dummy Argon2id hash generation must succeed")
             .to_string()
     })
-}
-
-fn utc_timestamp(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 #[derive(Serialize)]
@@ -575,7 +573,7 @@ impl Auth {
         let exp = self
             .clock
             .now()
-            .timestamp()
+            .unix_timestamp()
             .checked_add(ttl_secs)
             .ok_or_else(|| SlabError::bad_request("token expiration timestamp overflow"))?;
         let envelope = SignedTokenEnvelopeRef {
@@ -611,7 +609,7 @@ impl Auth {
         let envelope = sqlx::types::Json::<SignedTokenEnvelope<T>>::decode_from_bytes(&raw)
             .map_err(|_| invalid())?
             .0;
-        if envelope.p != purpose || envelope.exp <= self.clock.now().timestamp() {
+        if envelope.p != purpose || envelope.exp <= self.clock.now().unix_timestamp() {
             return Err(invalid());
         }
         Ok(envelope.d)
@@ -650,7 +648,7 @@ impl Auth {
         let exp = self
             .clock
             .now()
-            .timestamp()
+            .unix_timestamp()
             .checked_add(ttl_secs)
             .ok_or_else(|| SlabError::bad_request("signed URL expiration timestamp overflow"))?;
         let sep = if base.contains('?') { '&' } else { '?' };
@@ -719,7 +717,7 @@ impl Auth {
         let Some(Ok(exp)) = exp_str.map(str::parse::<i64>) else {
             return false;
         };
-        exp > self.clock.now().timestamp()
+        exp > self.clock.now().unix_timestamp()
     }
 
     /// Verify a URL produced by [`Auth::sign_url`] or [`Auth::sign_absolute_url`], checking the
@@ -910,10 +908,10 @@ impl Auth {
         let token_hash = self.hash_token(&raw_token);
         let now = self.clock.now();
         let expires = now
-            .checked_add_signed(Duration::days(ttl_days))
+            .checked_add(Duration::days(ttl_days))
             .ok_or_else(|| SlabError::bad_request("session expiration timestamp overflow"))?;
-        let now_str = utc_timestamp(now);
-        let expires_str = utc_timestamp(expires);
+        let now_str = format_rfc3339(now);
+        let expires_str = format_rfc3339(expires);
 
         sqlx::query(
             "INSERT INTO slabs_sessions (id, user_id, role, token_hash, expires_at, created_at)
@@ -1020,7 +1018,7 @@ impl Auth {
             return Ok(None);
         };
         let token_hash = self.hash_token(cookie.value());
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
 
         let session: Option<Session> = sqlx::query_as(
             "SELECT id, user_id, role, expires_at, created_at
@@ -1142,7 +1140,7 @@ impl Auth {
 
     /// Delete all expired session rows from `slabs_sessions` and return the number of rows removed.
     pub async fn cleanup_expired_sessions(&self) -> SlabResult<u64> {
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let res = sqlx::query("DELETE FROM slabs_sessions WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db()?.pool())
@@ -1223,10 +1221,10 @@ impl Auth {
         let code_hash = self.hash_magic_link_code(&email, purpose, &code);
         let now = self.clock.now();
         let expires = now
-            .checked_add_signed(Duration::minutes(ttl_minutes))
+            .checked_add(Duration::minutes(ttl_minutes))
             .ok_or_else(|| SlabError::bad_request("magic link expiration timestamp overflow"))?;
-        let expires_at = utc_timestamp(expires);
-        let created_at = utc_timestamp(now);
+        let expires_at = format_rfc3339(expires);
+        let created_at = format_rfc3339(now);
 
         let mut tx = self.db()?.begin().await?;
         sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
@@ -1266,8 +1264,7 @@ impl Auth {
             .unwrap_or_else(PoisonError::into_inner);
         if !guard.contains_key(fail_key) && guard.len() >= MAX_MAGIC_LINK_FAILURE_ENTRIES {
             guard.retain(|_, (_, first_failed)| {
-                now.signed_duration_since(*first_failed).num_seconds()
-                    < MAGIC_LINK_LOCKOUT_WINDOW_SECS
+                (now - *first_failed).whole_seconds() < MAGIC_LINK_LOCKOUT_WINDOW_SECS
             });
             if guard.len() >= MAX_MAGIC_LINK_FAILURE_ENTRIES {
                 if let Some(oldest_key) = guard
@@ -1280,7 +1277,7 @@ impl Auth {
             }
         }
         let entry = guard.entry(fail_key.to_string()).or_insert((0, now));
-        if now.signed_duration_since(entry.1).num_seconds() >= MAGIC_LINK_LOCKOUT_WINDOW_SECS {
+        if (now - entry.1).whole_seconds() >= MAGIC_LINK_LOCKOUT_WINDOW_SECS {
             entry.0 = 0;
             entry.1 = now;
         }
@@ -1295,9 +1292,7 @@ impl Auth {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some((count, first_failed)) = guard.get(fail_key).copied() {
-            if now.signed_duration_since(first_failed).num_seconds()
-                >= MAGIC_LINK_LOCKOUT_WINDOW_SECS
-            {
+            if (now - first_failed).whole_seconds() >= MAGIC_LINK_LOCKOUT_WINDOW_SECS {
                 guard.remove(fail_key);
                 return false;
             }
@@ -1354,7 +1349,7 @@ impl Auth {
             return Ok(None);
         }
 
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let mut consumed: Option<(String, String, String)> = None;
         for candidate_key in std::iter::once(self.secret_key.as_str())
             .chain(self.previous_secret_keys.iter().map(String::as_str))
@@ -1399,7 +1394,7 @@ impl Auth {
 
     /// Delete all expired magic link rows and return the number of rows removed.
     pub async fn cleanup_expired_magic_links(&self) -> SlabResult<u64> {
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let res = sqlx::query("DELETE FROM slabs_magic_links WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db()?.pool())
@@ -1435,12 +1430,10 @@ impl Auth {
                         "access token ttl_days must be between 1 and 3650",
                     ));
                 }
-                let exp = now
-                    .checked_add_signed(Duration::days(days))
-                    .ok_or_else(|| {
-                        SlabError::bad_request("access token expiration timestamp overflow")
-                    })?;
-                Some(utc_timestamp(exp))
+                let exp = now.checked_add(Duration::days(days)).ok_or_else(|| {
+                    SlabError::bad_request("access token expiration timestamp overflow")
+                })?;
+                Some(format_rfc3339(exp))
             }
             None => None,
         };
@@ -1448,7 +1441,7 @@ impl Auth {
         let token_id = id::new("pat");
         let raw_token = format!("slb_{}", self.generate_token());
         let token_hash = self.hash_token(&raw_token);
-        let created_at = utc_timestamp(now);
+        let created_at = format_rfc3339(now);
 
         sqlx::query(
             "INSERT INTO slabs_access_tokens (id, user_id, role, description, permission, token_hash, expires_at, created_at)
@@ -1534,7 +1527,7 @@ impl Auth {
     /// databases share one connection between both pools, so a call made while a transaction is
     /// open waits for that connection.
     pub async fn count_active_access_tokens(&self, user_id: &str) -> SlabResult<u64> {
-        let now_str = utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let (count,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM slabs_access_tokens
              WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)",
@@ -1579,7 +1572,7 @@ impl Auth {
 
                 let token_hash = self.hash_token(raw_token);
                 let now = self.clock.now();
-                let now_str = utc_timestamp(now);
+                let now_str = format_rfc3339(now);
 
                 let db = self.db()?;
                 let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
@@ -1595,10 +1588,8 @@ impl Auth {
                 if let Some((token_id, user_id, role, permission, last_used_at)) = row {
                     let should_update_last_used = match last_used_at.as_deref() {
                         None => true,
-                        Some(ts) => DateTime::parse_from_rfc3339(ts).map_or(true, |parsed| {
-                            now.signed_duration_since(parsed.with_timezone(&Utc))
-                                .num_seconds()
-                                >= ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS
+                        Some(ts) => OffsetDateTime::parse(ts, &Rfc3339).map_or(true, |parsed| {
+                            (now - parsed).whole_seconds() >= ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS
                         }),
                     };
 
@@ -1685,6 +1676,108 @@ mod tests {
             cookie_secure,
         );
         (db, auth)
+    }
+
+    /// Sessions and access tokens written while Slabs used chrono keep their stored text, so
+    /// expiry checks, the expired-session sweep, and the `last_used_at` debounce must still read
+    /// those rows correctly.
+    #[tokio::test]
+    async fn rows_stored_before_the_move_to_time_still_expire_and_debounce() {
+        let (db, auth) = db_auth(false).await;
+        let auth = auth.with_clock(Clock::fixed(time::macros::datetime!(
+            2030-01-02 03:04:05.5 UTC
+        )));
+
+        // `expires_at` exactly as chrono's `to_rfc3339_opts(SecondsFormat::Micros, true)` wrote it.
+        for (raw, expires_at) in [
+            ("live", "2030-01-02T03:04:05.500001Z"),
+            ("expired_now", "2030-01-02T03:04:05.500000Z"),
+            ("expired_yesterday", "2030-01-01T03:04:05.500000Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO slabs_sessions (id, user_id, role, token_hash, expires_at, created_at)
+                 VALUES (?, 'usr_1', 'member', ?, ?, '2029-12-01T00:00:00.000000Z')",
+            )
+            .bind(id::new("ses"))
+            .bind(auth.hash_token(raw))
+            .bind(expires_at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let jar =
+            |raw: &str| CookieJar::new().add(Cookie::new(SESSION_COOKIE_NAME, raw.to_owned()));
+        let live = auth.optional_session(&jar("live")).await.unwrap().unwrap();
+        assert_eq!(live.expires_at, "2030-01-02T03:04:05.500001Z");
+        assert!(auth
+            .optional_session(&jar("expired_now"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth
+            .optional_session(&jar("expired_yesterday"))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(auth.cleanup_expired_sessions().await.unwrap(), 2);
+
+        // `last_used_at` written by Slabs (`...Z`) or by an app that bound chrono values through
+        // sqlx (`+00:00`). Only a use five or more minutes ago is rewritten.
+        for (token_id, raw, last_used_at) in [
+            ("tok_recent", "recent", "2030-01-02T03:00:05.500001Z"),
+            (
+                "tok_recent_sqlx",
+                "recent_sqlx",
+                "2030-01-02T03:00:06+00:00",
+            ),
+            ("tok_stale", "stale", "2030-01-02T02:59:05.500000Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO slabs_access_tokens
+                     (id, user_id, role, permission, token_hash, last_used_at, expires_at, created_at)
+                 VALUES (?, 'usr_1', 'member', 'write', ?, ?, '2030-02-01T00:00:00.000000Z',
+                         '2029-12-01T00:00:00.000000Z')",
+            )
+            .bind(token_id)
+            .bind(auth.hash_token(raw))
+            .bind(last_used_at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {raw}").parse().unwrap(),
+            );
+            let principal = auth
+                .optional_auth(&CookieJar::new(), &headers)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(principal.auth_kind, "bearer");
+        }
+        let last_used: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, last_used_at FROM slabs_access_tokens ORDER BY id")
+                .fetch_all(db.reader())
+                .await
+                .unwrap();
+        assert_eq!(
+            last_used,
+            [
+                (
+                    "tok_recent".to_owned(),
+                    "2030-01-02T03:00:05.500001Z".to_owned()
+                ),
+                (
+                    "tok_recent_sqlx".to_owned(),
+                    "2030-01-02T03:00:06+00:00".to_owned()
+                ),
+                (
+                    "tok_stale".to_owned(),
+                    "2030-01-02T03:04:05.500000Z".to_owned()
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

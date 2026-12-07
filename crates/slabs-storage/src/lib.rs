@@ -68,12 +68,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use chrono::SecondsFormat;
 use futures_util::{stream, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slabs_core::{id, Clock, SlabError, SlabResult};
+use slabs_core::{format_rfc3339, id, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -740,10 +739,7 @@ impl Storage {
             }
         };
 
-        let created_at = self
-            .clock
-            .now()
-            .to_rfc3339_opts(SecondsFormat::Micros, true);
+        let created_at = self.clock.now_rfc3339();
         let Ok(byte_size) = i64::try_from(total_bytes) else {
             if let Some(disk_path) = local_written_path {
                 let _ = fs::remove_file(&disk_path).await;
@@ -842,10 +838,7 @@ impl Storage {
             }
         }
 
-        let created_at = self
-            .clock
-            .now()
-            .to_rfc3339_opts(SecondsFormat::Micros, true);
+        let created_at = self.clock.now_rfc3339();
         let byte_size = i64::try_from(data.len())
             .map_err(|_| SlabError::bad_request("blob exceeds maximum size"))?;
 
@@ -1252,12 +1245,11 @@ impl Storage {
         }
         let days = i64::try_from(retention_days)
             .map_err(|_| SlabError::bad_request("storage retention_days overflow"))?;
-        let cutoff = self
-            .clock
-            .now()
-            .checked_sub_signed(chrono::Duration::days(days))
+        let cutoff = days
+            .checked_mul(86_400)
+            .and_then(|secs| self.clock.now().checked_sub(time::Duration::seconds(secs)))
             .ok_or_else(|| SlabError::bad_request("storage retention_days overflow"))?;
-        let cutoff_str = cutoff.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let cutoff_str = format_rfc3339(cutoff);
         let limit = limit.clamp(1, 1000);
 
         let ids: Vec<(String,)> = sqlx::query_as(
@@ -1304,8 +1296,18 @@ impl Storage {
             .unwrap_or("localhost");
 
         let now = self.clock.now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let date_stamp = format!(
+            "{:04}{:02}{:02}",
+            now.year(),
+            u8::from(now.month()),
+            now.day()
+        );
+        let amz_date = format!(
+            "{date_stamp}T{:02}{:02}{:02}Z",
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
         let payload_hash = sha256_hex(&body);
 
         let canonical_headers =
@@ -1542,7 +1544,13 @@ mod tests {
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
-                            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=ak_test/"));
+                            assert!(auth.starts_with(
+                                "AWS4-HMAC-SHA256 Credential=ak_test/20300102/us-east-1/s3/aws4_request,"
+                            ));
+                            assert_eq!(
+                                headers.get("x-amz-date").and_then(|v| v.to_str().ok()),
+                                Some("20300102T030405Z")
+                            );
                             assert!(headers.contains_key("x-amz-content-sha256"));
                             st.lock()
                                 .unwrap()
@@ -1585,7 +1593,10 @@ mod tests {
                 access_key_id: "ak_test".into(),
                 secret_access_key: "sk_secret".into(),
             }),
-        );
+        )
+        .with_clock(Clock::fixed(time::macros::datetime!(
+            2030-01-02 05:04:05.678 +02:00
+        )));
 
         let meta = storage
             .put(
@@ -2321,7 +2332,7 @@ mod image_tests {
     async fn scope_usage_bytes_and_purge_scoped_older_than_enforce_quotas_and_retention() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
-        let clock = Clock::fixed(chrono::Utc::now());
+        let clock = Clock::fixed(time::OffsetDateTime::now_utc());
         let root_dir = std::env::temp_dir().join(format!("slabs_scope_quota_{}", id::new("t")));
         let storage = Storage::new(db, root_dir.clone()).with_clock(clock.clone());
 

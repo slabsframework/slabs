@@ -2275,7 +2275,7 @@ maud = {{ version = "0.27", features = ["axum"] }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1.0.157"
 slabs-framework = "{dep_ver}"
-sqlx = {{ version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "migrate", "chrono", "json", "macros"] }}
+sqlx = {{ version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "migrate", "time", "json", "macros"] }}
 tokio = {{ version = "1", features = ["full"] }}
 tracing = "0.1"
 
@@ -13416,6 +13416,8 @@ ENV SLABS_ENV=development
         assert!(cargo_toml.contains(&format!("slabs-framework = \"{expected_ver}\"")));
         assert!(cargo_toml.contains(&format!("slabs-build = \"{expected_ver}\"")));
         assert!(!cargo_toml.contains("git = "));
+        assert!(cargo_toml.contains("\"migrate\", \"time\", \"json\""));
+        assert!(!cargo_toml.contains("chrono"));
 
         let bug_slab = fs::read_to_string(app_dir.join("slabs/support/report_bug.rs")).unwrap();
         assert!(bug_slab.contains("SlabDef::post(\"/support/report_bug\", handle)"));

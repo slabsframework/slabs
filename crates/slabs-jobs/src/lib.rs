@@ -53,27 +53,23 @@
 //! # }
 //! ```
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use slabs_core::{id, Clock, SlabError, SlabResult};
+use slabs_core::{format_rfc3339, id, Clock, SlabError, SlabResult};
 use slabs_db::{Db, IncidentInput, Incidents};
 use sqlx::{Sqlite, Transaction};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
+use time::Duration;
 
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BYTES: usize = 4096;
 const JOB_LEASE_SECONDS: i64 = 330;
 const JOB_TIMEOUT_SECONDS: u64 = 300;
 const STALE_RECLAIM_INTERVAL_SECS: u64 = 30;
-
-fn format_utc(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
 
 fn truncate_error(msg: &str) -> &str {
     if msg.len() <= MAX_ERROR_BYTES {
@@ -282,10 +278,10 @@ impl Jobs {
         let job_id = id::new("job");
         let now = self.clock.now();
         let run_at = now
-            .checked_add_signed(Duration::seconds(delay_seconds))
+            .checked_add(Duration::seconds(delay_seconds))
             .ok_or_else(|| SlabError::internal("job run_at timestamp overflow"))?;
-        let now_str = format_utc(now);
-        let run_at_str = format_utc(run_at);
+        let now_str = format_rfc3339(now);
+        let run_at_str = format_rfc3339(run_at);
 
         sqlx::query(
             "INSERT INTO slabs_jobs
@@ -337,7 +333,7 @@ impl Jobs {
         }
         let max_attempts = max_attempts.clamp(1, 25);
         let job_id = id::new("job");
-        let now_str = format_utc(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
 
         let res = sqlx::query(
             "INSERT INTO slabs_jobs
@@ -377,11 +373,11 @@ impl Jobs {
     /// attempt accounting as [`Jobs::claim_next`].
     pub async fn claim_next_matching(&self, filter: &ClaimFilter) -> SlabResult<Option<JobRecord>> {
         let now = self.clock.now();
-        let now_str = format_utc(now);
+        let now_str = format_rfc3339(now);
         let locked_until = now
-            .checked_add_signed(Duration::seconds(JOB_LEASE_SECONDS))
+            .checked_add(Duration::seconds(JOB_LEASE_SECONDS))
             .ok_or_else(|| SlabError::internal("job lease timestamp overflow"))?;
-        let locked_until_str = format_utc(locked_until);
+        let locked_until_str = format_rfc3339(locked_until);
 
         let (sql, names) = match filter {
             ClaimFilter::Any => (CLAIM_NEXT_ANY_SQL, None),
@@ -408,7 +404,7 @@ impl Jobs {
     /// and marks rows with `attempts >= max_attempts` as `dead`. Returns the total number
     /// of reclaimed jobs.
     pub async fn reclaim_stale_jobs(&self) -> SlabResult<u64> {
-        let now_str = format_utc(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let mut tx = self.db.begin().await?;
 
         let dead_res = sqlx::query(
@@ -454,7 +450,7 @@ impl Jobs {
     /// Prefer [`Jobs::mark_done_attempt`] inside concurrent workers so a stalled attempt cannot
     /// overwrite a newer worker's active lease after reclamation.
     pub async fn mark_done(&self, job_id: &str) -> SlabResult<()> {
-        let now_str = format_utc(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         sqlx::query(
             "UPDATE slabs_jobs
              SET status = 'done', locked_until = NULL, updated_at = ?
@@ -470,7 +466,7 @@ impl Jobs {
     /// Mark `job` as `done` only if it is still `running` on `job.attempts`, returning `true` if
     /// the row was updated or `false` if its lease was already reclaimed by another attempt.
     pub async fn mark_done_attempt(&self, job: &JobRecord) -> SlabResult<bool> {
-        let now_str = format_utc(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let res = sqlx::query(
             "UPDATE slabs_jobs
              SET status = 'done', locked_until = NULL, updated_at = ?
@@ -489,7 +485,7 @@ impl Jobs {
     /// Prefer [`Jobs::mark_dead_attempt`] inside concurrent workers so a stalled attempt cannot
     /// dead-letter a newer worker's active lease after reclamation.
     pub async fn mark_dead(&self, job_id: &str, error: &str) -> SlabResult<()> {
-        let now_str = format_utc(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let redacted = slabs_core::redact::redact_text(error);
         let truncated = truncate_error(&redacted);
         sqlx::query(
@@ -509,7 +505,7 @@ impl Jobs {
     /// redacting secrets and truncating `error` to 4096 bytes. Returns `true` if the row was
     /// updated or `false` if its lease was already reclaimed by another attempt.
     pub async fn mark_dead_attempt(&self, job: &JobRecord, error: &str) -> SlabResult<bool> {
-        let now_str = format_utc(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let redacted = slabs_core::redact::redact_text(error);
         let truncated = truncate_error(&redacted);
         let res = sqlx::query(
@@ -534,7 +530,7 @@ impl Jobs {
     /// 1024 seconds) plus 0..=30% jitter.
     pub async fn mark_failed(&self, job: &JobRecord, err_msg: &str) -> SlabResult<()> {
         let now = self.clock.now();
-        let now_str = format_utc(now);
+        let now_str = format_rfc3339(now);
         let redacted = slabs_core::redact::redact_text(err_msg);
         let truncated = truncate_error(&redacted);
 
@@ -553,12 +549,12 @@ impl Jobs {
         } else {
             let exp = u32::try_from(job.attempts.clamp(0, 10)).unwrap_or(0);
             let base_backoff_ms = 2_i64.pow(exp) * 1000;
-            let jitter_pct = i64::from(now.timestamp_subsec_nanos() % 31);
+            let jitter_pct = i64::from(now.nanosecond() % 31);
             let backoff_ms = base_backoff_ms + (base_backoff_ms * jitter_pct) / 100;
             let next_run = now
-                .checked_add_signed(Duration::milliseconds(backoff_ms))
+                .checked_add(Duration::milliseconds(backoff_ms))
                 .ok_or_else(|| SlabError::internal("job backoff timestamp overflow"))?;
-            let next_run_str = format_utc(next_run);
+            let next_run_str = format_rfc3339(next_run);
             sqlx::query(
                 "UPDATE slabs_jobs
                  SET status = 'pending', locked_until = NULL, run_at = ?, last_error = ?, updated_at = ?
@@ -585,10 +581,11 @@ impl Jobs {
             return Ok(0);
         }
         let days = i64::try_from(older_than_days).unwrap_or(i64::MAX);
-        let cutoff = Duration::try_days(days)
-            .and_then(|delta| self.clock.now().checked_sub_signed(delta))
+        let cutoff = days
+            .checked_mul(86_400)
+            .and_then(|secs| self.clock.now().checked_sub(Duration::seconds(secs)))
             .ok_or_else(|| SlabError::internal("job retention cutoff timestamp overflow"))?;
-        let cutoff_str = format_utc(cutoff);
+        let cutoff_str = format_rfc3339(cutoff);
         let res = sqlx::query(
             "DELETE FROM slabs_jobs
              WHERE status = 'done'
@@ -1046,6 +1043,62 @@ mod tests {
         (db, jobs)
     }
 
+    /// Jobs queued while Slabs used chrono keep their stored `run_at` text. New jobs must claim
+    /// in `run_at` order alongside them, and only once due.
+    #[tokio::test]
+    async fn jobs_stored_before_the_move_to_time_claim_in_run_at_order() {
+        let (db, jobs) = setup_jobs().await;
+        let clock = Clock::fixed(time::macros::datetime!(2030-01-02 03:04:05.5 UTC));
+        let jobs = jobs.with_clock(clock.clone());
+
+        // `run_at` and `created_at` exactly as chrono's `to_rfc3339_opts(SecondsFormat::Micros, true)`
+        // wrote them.
+        for (job_name, run_at) in [
+            ("old_due_now", "2030-01-02T03:04:05.500000Z"),
+            ("old_not_due", "2030-01-02T03:04:05.500001Z"),
+            ("old_due_earlier", "2030-01-02T03:04:05.499999Z"),
+            ("old_due_yesterday", "2030-01-01T03:04:05.000000Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO slabs_jobs
+                     (id, job_name, queue, payload_json, status, attempts, max_attempts, run_at,
+                      created_at, updated_at)
+                 VALUES (?, ?, 'default', '{}', 'pending', 0, 5, ?,
+                         '2029-12-31T00:00:00.000000Z', '2029-12-31T00:00:00.000000Z')",
+            )
+            .bind(id::new("job"))
+            .bind(job_name)
+            .bind(run_at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        // Runs at the clock's now, the same instant as `old_due_now`, but was created later.
+        jobs.enqueue("new_due_now", json!({})).await.unwrap();
+
+        let mut claimed = Vec::new();
+        while let Some(job) = jobs.claim_next().await.unwrap() {
+            claimed.push(job.job_name);
+        }
+        assert_eq!(
+            claimed,
+            [
+                "old_due_yesterday",
+                "old_due_earlier",
+                "old_due_now",
+                "new_due_now"
+            ]
+        );
+
+        clock.advance(std::time::Duration::from_millis(1));
+        let job = jobs.claim_next().await.unwrap().unwrap();
+        assert_eq!(job.job_name, "old_not_due");
+        assert_eq!(
+            job.locked_until.as_deref(),
+            Some("2030-01-02T03:09:35.501000Z")
+        );
+    }
+
     #[tokio::test]
     async fn enqueue_clamps_options_and_rejects_oversized_payloads() {
         let (db, jobs) = setup_jobs().await;
@@ -1112,7 +1165,7 @@ mod tests {
         assert!(j3.locked_until.is_some());
 
         // Expire leases for retryable and exhausted jobs, leave active lease in the future
-        let past = format_utc(Utc::now() - Duration::seconds(60));
+        let past = format_rfc3339(time::OffsetDateTime::now_utc() - Duration::seconds(60));
         sqlx::query("UPDATE slabs_jobs SET locked_until = ? WHERE id IN (?, ?)")
             .bind(&past)
             .bind(&retryable_id)
@@ -1519,7 +1572,7 @@ mod tests {
         let j3 = jobs.claim_next().await.unwrap().unwrap();
         jobs.mark_dead(&j3.id, "fatal").await.unwrap();
 
-        let ten_days_ago = format_utc(Utc::now() - Duration::days(10));
+        let ten_days_ago = format_rfc3339(time::OffsetDateTime::now_utc() - Duration::days(10));
         sqlx::query("UPDATE slabs_jobs SET updated_at = ? WHERE id IN (?, ?, ?)")
             .bind(&ten_days_ago)
             .bind(&old_done_id)

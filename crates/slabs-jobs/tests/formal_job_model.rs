@@ -12,7 +12,6 @@
 //! - `WorkerMarkFailed` -> `Jobs::mark_failed` (`lib.rs:372-414`, worker calls at `lib.rs:636, 694, 743`)
 //! - `WorkerCrash` -> mid-handler process crash / `SIGKILL` (drops worker memory without DB update)
 
-use chrono::{TimeZone, Utc};
 use serde_json::json;
 use slabs_core::Clock;
 use slabs_db::Db;
@@ -784,7 +783,7 @@ fn stale_worker_cannot_clobber_active_lease_on_done_or_dead() {
 /// Conformance test replaying key safety traces against real SQLite `Jobs` + `Clock::fixed`.
 #[tokio::test]
 async fn real_sqlite_conformance_matches_model_transitions() {
-    let t0 = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap();
+    let t0 = time::macros::datetime!(2026-12-05 0:00 UTC);
     let clock = Clock::fixed(t0);
 
     let db = Db::connect("sqlite::memory:").await.unwrap();
@@ -850,7 +849,7 @@ async fn real_sqlite_conformance_matches_model_transitions() {
 /// can still complete normally.
 #[tokio::test]
 async fn real_sqlite_stale_worker_cannot_clobber_active_lease_on_done_or_dead() {
-    let t0 = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap();
+    let t0 = time::macros::datetime!(2026-12-05 0:00 UTC);
     let clock = Clock::fixed(t0);
 
     let db = Db::connect("sqlite::memory:").await.unwrap();

@@ -65,7 +65,6 @@ use axum::{
     routing::{delete, get, patch, post, put, MethodRouter},
     Json, Router,
 };
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures_util::{future::BoxFuture, FutureExt as _};
 use hmac::{Hmac, Mac as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -91,6 +90,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tower_http::{
@@ -142,7 +142,7 @@ impl MakeRequestId for MakeUlidRequestId {
 struct RateLimitBucket {
     used: u64,
     limit: u64,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
 }
 
 impl RateLimitBucket {
@@ -250,9 +250,9 @@ impl RateLimiter {
         let now = self.clock.now();
         let window_secs = window_secs.clamp(1, MAX_RATE_LIMIT_WINDOW_SECS);
         // Clamped to 31 days, so the conversion and the addition below cannot overflow.
-        let window = ChronoDuration::seconds(i64::try_from(window_secs).unwrap_or(i64::MAX));
-        let retry_after = |expires_at: DateTime<Utc>| {
-            u64::try_from((expires_at - now).num_seconds().max(1)).unwrap_or(window_secs)
+        let window = TimeDuration::seconds(i64::try_from(window_secs).unwrap_or(i64::MAX));
+        let retry_after = |expires_at: OffsetDateTime| {
+            u64::try_from((expires_at - now).whole_seconds().max(1)).unwrap_or(window_secs)
         };
         let mut guard = self
             .state
@@ -323,7 +323,7 @@ impl RateLimiter {
             // leaves behind at least one bucket that has used as much of its limit. When fewer
             // than two candidates remain, the new key is refused instead. Batching means a flood
             // pays for one scan per batch instead of one per request.
-            let mut candidates: Vec<(u128, std::cmp::Reverse<DateTime<Utc>>, String)> = buckets
+            let mut candidates: Vec<(u128, std::cmp::Reverse<OffsetDateTime>, String)> = buckets
                 .iter()
                 .filter(|(_, bucket)| !bucket.is_exhausted())
                 .map(|(k, bucket)| {
@@ -1350,11 +1350,11 @@ impl AppCtx {
         let grace_cutoff_dt = self
             .clock
             .now()
-            .checked_sub_signed(chrono::Duration::hours(BUG_REPORT_ORPHAN_GRACE_HOURS))
+            .checked_sub(TimeDuration::hours(BUG_REPORT_ORPHAN_GRACE_HOURS))
             .ok_or_else(|| {
                 SlabError::internal("orphan bug_report blob cutoff timestamp overflow")
             })?;
-        let grace_cutoff = grace_cutoff_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let grace_cutoff = slabs_core::format_rfc3339(grace_cutoff_dt);
 
         let mut deleted = 0u64;
         for (blob_id, created_at) in blobs {
@@ -2422,7 +2422,7 @@ fn spawn_incident_webhook_from_config(
     let payload = json!({
         "protocol": INCIDENT_PROTOCOL_VERSION,
         "event": event,
-        "sent_at": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+        "sent_at": slabs_core::format_rfc3339(OffsetDateTime::now_utc()),
         "app": cfg.app_name,
         "env": cfg.env.as_str(),
         "incident": record,
@@ -6340,12 +6340,10 @@ mod tests {
         let ctx = AppCtx::connect(config).await.unwrap();
         ctx.db.init_system_tables().await.unwrap();
 
-        let old_incident_ts =
-            (Utc::now() - chrono::Duration::days(60)).to_rfc3339_opts(SecondsFormat::Micros, true);
-        let recent_incident_ts =
-            (Utc::now() - chrono::Duration::days(5)).to_rfc3339_opts(SecondsFormat::Micros, true);
-        let old_orphan_ts =
-            (Utc::now() - chrono::Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Micros, true);
+        let now = OffsetDateTime::now_utc();
+        let old_incident_ts = slabs_core::format_rfc3339(now - TimeDuration::days(60));
+        let recent_incident_ts = slabs_core::format_rfc3339(now - TimeDuration::days(5));
+        let old_orphan_ts = slabs_core::format_rfc3339(now - TimeDuration::hours(2));
 
         let open_blob = ctx
             .storage
@@ -6664,7 +6662,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_namespaces_cost_and_clock_expiration_work() {
-        let clock = Clock::fixed(Utc::now());
+        let clock = Clock::fixed(OffsetDateTime::now_utc());
         let rl = RateLimiter::with_clock(clock.clone());
 
         // Namespaces are isolated even for identical keys.
@@ -6697,7 +6695,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_flood_never_evicts_throttled_buckets() {
-        let clock = Clock::fixed(Utc::now());
+        let clock = Clock::fixed(OffsetDateTime::now_utc());
         let rl = RateLimiter::with_clock(clock);
 
         rl.check_in("login", "victim", 1, 60).unwrap();
@@ -6715,7 +6713,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_flood_with_matching_usage_cannot_evict_older_nearly_exhausted_bucket() {
-        let clock = Clock::fixed(Utc::now());
+        let clock = Clock::fixed(OffsetDateTime::now_utc());
         let rl = RateLimiter::with_clock(clock.clone());
 
         // The victim has used 4 of 5 attempts.
@@ -6739,7 +6737,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_rejects_new_keys_when_namespace_is_full_of_throttled_buckets() {
-        let clock = Clock::fixed(Utc::now());
+        let clock = Clock::fixed(OffsetDateTime::now_utc());
         let rl = RateLimiter::with_clock(clock.clone());
 
         for i in 0..MAX_RATE_LIMIT_KEYS_PER_NAMESPACE {

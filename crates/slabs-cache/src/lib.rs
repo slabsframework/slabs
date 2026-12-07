@@ -48,38 +48,32 @@
 //! }
 //! ```
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{de::DeserializeOwned, Serialize};
-use slabs_core::{Clock, SlabError, SlabResult};
+use slabs_core::{format_rfc3339, Clock, SlabError, SlabResult};
 use slabs_db::Db;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use time::{Duration, OffsetDateTime};
 
 const DEFAULT_MAX_MEMORY_ENTRIES: usize = 256;
 
-fn format_utc_timestamp(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
-
-fn compute_expiry_dt(now: DateTime<Utc>, ttl_seconds: i64) -> SlabResult<DateTime<Utc>> {
+fn compute_expiry_dt(now: OffsetDateTime, ttl_seconds: i64) -> SlabResult<OffsetDateTime> {
     if ttl_seconds <= 0 {
         return Err(SlabError::bad_request(
             "cache ttl_seconds must be greater than zero",
         ));
     }
-    let delta = Duration::try_seconds(ttl_seconds)
-        .ok_or_else(|| SlabError::bad_request("cache ttl_seconds overflow"))?;
-    now.checked_add_signed(delta)
+    now.checked_add(Duration::seconds(ttl_seconds))
         .ok_or_else(|| SlabError::bad_request("cache ttl_seconds overflow"))
 }
 
-fn compute_expiry(now: DateTime<Utc>, ttl_seconds: i64) -> SlabResult<String> {
-    Ok(format_utc_timestamp(compute_expiry_dt(now, ttl_seconds)?))
+fn compute_expiry(now: OffsetDateTime, ttl_seconds: i64) -> SlabResult<String> {
+    Ok(format_rfc3339(compute_expiry_dt(now, ttl_seconds)?))
 }
 
 #[derive(Debug, Default)]
 struct MemoryCacheState {
-    entries: HashMap<String, (String, DateTime<Utc>)>,
+    entries: HashMap<String, (String, OffsetDateTime)>,
 }
 
 /// `SQLite`-backed TTL key-value cache reading and writing the `slabs_cache` table, paired with
@@ -140,7 +134,7 @@ impl Cache {
     pub async fn set(&self, key: &str, value: &str, ttl_seconds: i64) -> SlabResult<()> {
         let now = self.clock.now();
         let expires_at = compute_expiry(now, ttl_seconds)?;
-        let updated_at = format_utc_timestamp(now);
+        let updated_at = format_rfc3339(now);
 
         sqlx::query(
             "INSERT INTO slabs_cache (cache_key, value_text, expires_at, updated_at)
@@ -160,11 +154,11 @@ impl Cache {
         Ok(())
     }
 
-    /// Fetches the string value for `key` from `slabs_cache` when `expires_at > Utc::now()`.
+    /// Fetches the string value for `key` from `slabs_cache` when `expires_at` is later than the clock's now.
     ///
     /// Returns `Ok(None)` if `key` is absent or expired. Does not delete expired rows.
     pub async fn get(&self, key: &str) -> SlabResult<Option<String>> {
-        let now_str = format_utc_timestamp(self.clock.now());
+        let now_str = self.clock.now_rfc3339();
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT value_text FROM slabs_cache WHERE cache_key = ? AND expires_at > ?",
         )
@@ -308,7 +302,7 @@ impl Cache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.entries.retain(|_, (_, exp)| *exp > now);
         }
-        let now_str = format_utc_timestamp(now);
+        let now_str = format_rfc3339(now);
         let res = sqlx::query("DELETE FROM slabs_cache WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db.pool())
@@ -446,9 +440,49 @@ impl ScopedCache {
 mod tests {
     use super::*;
 
+    /// Cache rows written while Slabs used chrono keep their stored `expires_at` text, so reads
+    /// and the expiry sweep must treat them as before.
+    #[tokio::test]
+    async fn rows_stored_before_the_move_to_time_expire_on_time() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let clock = Clock::fixed(time::macros::datetime!(2030-01-02 03:04:05.5 UTC));
+        let cache = Cache::new(db.clone()).with_clock(clock.clone());
+
+        // `expires_at` exactly as chrono's `to_rfc3339_opts(SecondsFormat::Micros, true)` wrote it.
+        for (key, expires_at) in [
+            ("live", "2030-01-02T03:04:05.500001Z"),
+            ("expired_now", "2030-01-02T03:04:05.500000Z"),
+            ("expired_last_year", "2029-01-02T03:04:05.500000Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO slabs_cache (cache_key, value_text, expires_at, updated_at)
+                 VALUES (?, ?, ?, '2030-01-01T00:00:00.000000Z')",
+            )
+            .bind(key)
+            .bind(format!("value for {key}"))
+            .bind(expires_at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            cache.get("live").await.unwrap().as_deref(),
+            Some("value for live")
+        );
+        assert_eq!(cache.get("expired_now").await.unwrap(), None);
+        assert_eq!(cache.get("expired_last_year").await.unwrap(), None);
+        assert_eq!(cache.purge_expired().await.unwrap(), 2);
+
+        clock.advance(std::time::Duration::from_millis(1));
+        assert_eq!(cache.get("live").await.unwrap(), None);
+        assert_eq!(cache.purge_expired().await.unwrap(), 1);
+    }
+
     #[test]
     fn rejects_non_positive_and_overflow_ttl() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         assert!(compute_expiry(now, 0).is_err());
         assert!(compute_expiry(now, -10).is_err());
         assert!(compute_expiry(now, i64::MAX).is_err());
@@ -456,11 +490,11 @@ mod tests {
 
     #[test]
     fn formats_fixed_width_microsecond_rfc3339_timestamps() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let ts = compute_expiry(now, 60).unwrap();
         assert_eq!(ts.len(), 27);
         assert!(ts.ends_with('Z'));
-        assert!(ts > format_utc_timestamp(now));
+        assert!(ts > format_rfc3339(now));
     }
 
     #[test]
@@ -507,7 +541,7 @@ mod tests {
     async fn memory_tier_respects_ttl_capacity_eviction_and_delete_invalidation() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.init_system_tables().await.unwrap();
-        let clock = Clock::fixed(Utc::now());
+        let clock = Clock::fixed(OffsetDateTime::now_utc());
         let cache = Cache::new(db)
             .with_clock(clock.clone())
             .with_max_memory_entries(2);

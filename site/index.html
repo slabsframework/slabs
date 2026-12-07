@@ -688,7 +688,7 @@
             <pre><code><span class="hl-keyword">use</span> std::time::<span class="hl-type">Duration</span>;
 <span class="hl-keyword">use</span> serde_json::{json, <span class="hl-type">Value</span>};
 <span class="hl-keyword">use</span> slabs::prelude::*;
-<span class="hl-keyword">use</span> sqlx::types::chrono::<span class="hl-type">Duration</span> <span class="hl-keyword">as</span> <span class="hl-type">ChronoDuration</span>;
+<span class="hl-keyword">use</span> slabs::time::<span class="hl-type">Duration</span> <span class="hl-keyword">as</span> <span class="hl-type">TimeDuration</span>;
 
 <span class="hl-keyword">pub fn</span> <span class="hl-func">job</span>() -&gt; <span class="hl-type">JobDef</span> {
     <span class="hl-type">JobDef</span>::<span class="hl-func">new</span>(<span class="hl-string">"archive_stale_cards"</span>, run)
@@ -703,7 +703,7 @@
 
 <span class="hl-keyword">async fn</span> <span class="hl-func">run</span>(ctx: <span class="hl-type">AppCtx</span>, _payload: <span class="hl-type">Value</span>) -&gt; <span class="hl-type">SlabResult</span>&lt;()&gt; {
     <span class="hl-keyword">let</span> now = ctx.clock.<span class="hl-func">now_rfc3339</span>();
-    <span class="hl-keyword">let</span> cutoff = (ctx.clock.<span class="hl-func">now</span>() - <span class="hl-type">ChronoDuration</span>::<span class="hl-func">days</span>(<span class="hl-number">30</span>)).<span class="hl-func">to_rfc3339</span>();
+    <span class="hl-keyword">let</span> cutoff = <span class="hl-func">format_rfc3339</span>(ctx.clock.<span class="hl-func">now</span>() - <span class="hl-type">TimeDuration</span>::<span class="hl-func">days</span>(<span class="hl-number">30</span>));
     <span class="hl-keyword">let mut</span> tx = ctx.db.<span class="hl-func">begin</span>().<span class="hl-keyword">await</span>?;
 
     sqlx::<span class="hl-func">query</span>(

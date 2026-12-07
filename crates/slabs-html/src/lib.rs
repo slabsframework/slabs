@@ -56,12 +56,12 @@
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
 use http::{header, HeaderMap, HeaderValue, StatusCode};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use slabs_auth::Auth;
 use slabs_core::{SlabError, SlabResult};
+use time::OffsetDateTime;
 
 pub use maud::{html, Markup, PreEscaped, Render, DOCTYPE};
 pub use slabs_core::Theme;
@@ -305,8 +305,8 @@ pub fn json_ld<T: Serialize>(value: &T) -> SlabResult<Markup> {
 pub mod htmx {
     use super::{
         header, html, is_safe_relative_path, Auth, Cookie, CookieJar, Deserialize, Flash,
-        FlashKind, HeaderMap, HeaderValue, IntoResponse, Markup, PreEscaped, Response, SameSite,
-        Serialize, StatusCode, Utc, FLASH_COOKIE_NAME, URL_SAFE_NO_PAD,
+        FlashKind, HeaderMap, HeaderValue, IntoResponse, Markup, OffsetDateTime, PreEscaped,
+        Response, SameSite, Serialize, StatusCode, FLASH_COOKIE_NAME, URL_SAFE_NO_PAD,
     };
     use base64::Engine as _;
 
@@ -350,7 +350,7 @@ pub mod htmx {
         let envelope = FlashEnvelope {
             kind: flash.kind,
             message: flash.message.clone(),
-            exp: Utc::now().timestamp() + 60,
+            exp: OffsetDateTime::now_utc().unix_timestamp() + 60,
         };
         let Ok(json) = serde_json::to_vec(&envelope) else {
             return jar;
@@ -443,7 +443,7 @@ pub mod htmx {
         }
         let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
         let envelope: FlashEnvelope = serde_json::from_slice(&bytes).ok()?;
-        if envelope.exp < Utc::now().timestamp() {
+        if envelope.exp < OffsetDateTime::now_utc().unix_timestamp() {
             return None;
         }
         Some(Flash {
@@ -1407,7 +1407,7 @@ fn sign_csrf(auth: &Auth, domain: &str, scope: &str) -> String {
     let mut nonce_bytes = [0u8; 16];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = hex::encode(nonce_bytes);
-    let exp = Utc::now().timestamp() + 4 * 3600;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 4 * 3600;
     let payload = format!("{scope}\0{exp}\0{nonce}");
     let sig = auth.sign_with_domain(domain, &payload);
     format!("{exp}.{nonce}.{sig}")
@@ -1426,7 +1426,7 @@ fn verify_signed_csrf(auth: &Auth, domain: &str, scope: &str, token: &str) -> Sl
     let exp: i64 = exp_str
         .parse()
         .map_err(|_| SlabError::forbidden("invalid csrf token format"))?;
-    if Utc::now().timestamp() > exp {
+    if OffsetDateTime::now_utc().unix_timestamp() > exp {
         return Err(SlabError::forbidden("csrf token expired"));
     }
     let payload = format!("{scope}\0{exp}\0{nonce}");
@@ -1625,7 +1625,7 @@ mod tests {
         assert!(verify_csrf(&auth, "ses_123", "not-a-valid-token").is_err());
 
         // Expired token signed with valid domain key must be rejected
-        let expired_exp = Utc::now().timestamp() - 10;
+        let expired_exp = OffsetDateTime::now_utc().unix_timestamp() - 10;
         let nonce = "0123456789abcdef0123456789abcdef";
         let sig = auth.sign_with_domain("csrf:v1", &format!("ses_123\0{expired_exp}\0{nonce}"));
         let expired = format!("{expired_exp}.{nonce}.{sig}");
@@ -1715,7 +1715,7 @@ mod tests {
         let expired_json = serde_json::json!({
             "kind": "info",
             "message": "stale",
-            "exp": Utc::now().timestamp() - 5,
+            "exp": OffsetDateTime::now_utc().unix_timestamp() - 5,
         });
         let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expired_json).unwrap());
         let sig = auth.sign_with_domain("flash:v1", &encoded);

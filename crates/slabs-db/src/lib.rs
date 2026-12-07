@@ -63,7 +63,7 @@
 //! }
 //! ```
 
-use slabs_core::{SlabError, SlabResult};
+use slabs_core::{format_rfc3339, SlabError, SlabResult};
 use sqlx::{
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
@@ -484,12 +484,11 @@ impl AuditLog {
         }
         let days = i64::try_from(retention_days)
             .map_err(|_| SlabError::bad_request("audit retention_days overflow"))?;
-        let cutoff = self
-            .clock
-            .now()
-            .checked_sub_signed(chrono::Duration::days(days))
+        let cutoff = days
+            .checked_mul(86_400)
+            .and_then(|secs| self.clock.now().checked_sub(time::Duration::seconds(secs)))
             .ok_or_else(|| SlabError::bad_request("audit retention_days overflow"))?;
-        let cutoff_str = format_utc_micros(cutoff);
+        let cutoff_str = format_rfc3339(cutoff);
         let res = sqlx::query("DELETE FROM slabs_audit_log WHERE created_at < ?")
             .bind(&cutoff_str)
             .execute(self.db.pool())
@@ -522,10 +521,6 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &input[..end]
-}
-
-fn format_utc_micros(dt: chrono::DateTime<chrono::Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 /// Persisted runtime incident row stored in `slabs_incidents`.
@@ -705,7 +700,7 @@ impl Incidents {
         let context_json = serde_json::to_string(&redacted_context).map_err(|e| {
             SlabError::internal(format!("failed to serialize incident context: {e}"))
         })?;
-        let now = format_utc_micros(self.clock.now());
+        let now = self.clock.now_rfc3339();
         let occurrence_snapshot = serde_json::json!({
             "seen_at": now,
             "git_sha": input.git_sha,
@@ -971,9 +966,9 @@ impl Incidents {
         let days = i64::try_from(stale_days.min(3650)).unwrap_or(3650);
         let now_dt = self.clock.now();
         let cutoff_dt = now_dt
-            .checked_sub_signed(chrono::Duration::days(days))
+            .checked_sub(time::Duration::days(days))
             .ok_or_else(|| SlabError::internal("stale incident cutoff timestamp overflow"))?;
-        let cutoff = format_utc_micros(cutoff_dt);
+        let cutoff = format_rfc3339(cutoff_dt);
         let res = sqlx::query(
             "UPDATE slabs_incidents
              SET status = 'resolved',
@@ -1017,9 +1012,9 @@ impl Incidents {
         let cutoff_dt = self
             .clock
             .now()
-            .checked_sub_signed(chrono::Duration::days(days))
+            .checked_sub(time::Duration::days(days))
             .ok_or_else(|| SlabError::internal("incident retention cutoff timestamp overflow"))?;
-        let cutoff = format_utc_micros(cutoff_dt);
+        let cutoff = format_rfc3339(cutoff_dt);
 
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT status, last_seen_at, context_json
@@ -1841,6 +1836,157 @@ impl Db {
 mod tests {
     use super::*;
 
+    /// Rows that Slabs and sqlx wrote while they used chrono, and rows that `SQLite` date
+    /// functions wrote, must still decode now that apps read timestamps as `OffsetDateTime`.
+    #[tokio::test]
+    async fn sqlx_decodes_timestamps_stored_before_the_move_to_time() {
+        use time::macros::datetime;
+        use time::OffsetDateTime;
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        // No declared type, so each value keeps the storage class it was written with.
+        sqlx::query("CREATE TABLE stamps (label TEXT NOT NULL, at)")
+            .execute(db.writer())
+            .await
+            .unwrap();
+
+        let text_cases = [
+            // `to_rfc3339_opts(SecondsFormat::Micros, true)`: every timestamp Slabs wrote.
+            ("slabs", "2030-01-02T03:04:05.123456Z"),
+            // sqlx's chrono encoder for `DateTime<Utc>`: `to_rfc3339_opts(AutoSi, false)`.
+            (
+                "sqlx_chrono_datetime",
+                "2030-01-02T03:04:05.123456789+00:00",
+            ),
+            (
+                "sqlx_chrono_datetime_whole_second",
+                "2030-01-02T03:04:05+00:00",
+            ),
+            // chrono's `to_rfc3339()` on a `DateTime<FixedOffset>`.
+            ("chrono_fixed_offset", "2030-01-02T05:04:05.123+02:00"),
+            // sqlx's chrono encoder for `NaiveDateTime`: `%F %T%.f`, read as UTC.
+            ("sqlx_chrono_naive", "2030-01-02 03:04:05.123456789"),
+        ];
+        for (label, at) in text_cases {
+            sqlx::query("INSERT INTO stamps (label, at) VALUES (?, ?)")
+                .bind(label)
+                .bind(at)
+                .execute(db.writer())
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO stamps (label, at) VALUES
+                 ('sqlite_datetime', datetime('2030-01-02 03:04:05')),
+                 ('sqlite_strftime_ms', strftime('%Y-%m-%dT%H:%M:%fZ', '2030-01-02 03:04:05.123')),
+                 ('unix_seconds', 1893553445)",
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+
+        let rows: Vec<(String, OffsetDateTime)> =
+            sqlx::query_as("SELECT label, at FROM stamps ORDER BY rowid")
+                .fetch_all(db.reader())
+                .await
+                .unwrap();
+        let expected = [
+            ("slabs", datetime!(2030-01-02 03:04:05.123456 UTC)),
+            (
+                "sqlx_chrono_datetime",
+                datetime!(2030-01-02 03:04:05.123456789 UTC),
+            ),
+            (
+                "sqlx_chrono_datetime_whole_second",
+                datetime!(2030-01-02 03:04:05 UTC),
+            ),
+            (
+                "chrono_fixed_offset",
+                datetime!(2030-01-02 03:04:05.123 UTC),
+            ),
+            (
+                "sqlx_chrono_naive",
+                datetime!(2030-01-02 03:04:05.123456789 UTC),
+            ),
+            ("sqlite_datetime", datetime!(2030-01-02 03:04:05 UTC)),
+            ("sqlite_strftime_ms", datetime!(2030-01-02 03:04:05.123 UTC)),
+            ("unix_seconds", datetime!(2030-01-02 03:04:05 UTC)),
+        ];
+        assert_eq!(rows.len(), expected.len());
+        for ((label, decoded), (expected_label, expected_at)) in rows.iter().zip(expected) {
+            assert_eq!(label, expected_label);
+            assert_eq!(
+                *decoded, expected_at,
+                "{label} decoded to the wrong instant"
+            );
+        }
+    }
+
+    /// Text comparisons in SQL must order rows written before the move to `time` and rows
+    /// written after it the same way as the instants they hold.
+    #[tokio::test]
+    async fn stored_timestamps_compare_across_the_move_to_time() {
+        use time::macros::datetime;
+        use time::Duration;
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE stamps (label TEXT NOT NULL, at TEXT NOT NULL)")
+            .execute(db.writer())
+            .await
+            .unwrap();
+
+        let now = datetime!(2030-01-02 03:04:05.5 UTC);
+        let rows = [
+            // Strings chrono's `to_rfc3339_opts(SecondsFormat::Micros, true)` wrote.
+            ("old_earlier", "2030-01-02T03:04:05.499999Z".to_owned()),
+            ("old_same_instant", "2030-01-02T03:04:05.500000Z".to_owned()),
+            ("old_later", "2030-01-02T03:04:05.500001Z".to_owned()),
+            ("old_previous_day", "2030-01-01T23:59:59.999999Z".to_owned()),
+            // Strings `format_rfc3339` writes now.
+            (
+                "new_earlier",
+                format_rfc3339(now - Duration::microseconds(2)),
+            ),
+            ("new_later", format_rfc3339(now + Duration::seconds(1))),
+        ];
+        for (label, at) in &rows {
+            sqlx::query("INSERT INTO stamps (label, at) VALUES (?, ?)")
+                .bind(label)
+                .bind(at)
+                .execute(db.writer())
+                .await
+                .unwrap();
+        }
+
+        let ordered: Vec<(String,)> = sqlx::query_as("SELECT label FROM stamps ORDER BY at")
+            .fetch_all(db.reader())
+            .await
+            .unwrap();
+        let ordered: Vec<&str> = ordered.iter().map(|(label,)| label.as_str()).collect();
+        assert_eq!(
+            ordered,
+            [
+                "old_previous_day",
+                "new_earlier",
+                "old_earlier",
+                "old_same_instant",
+                "old_later",
+                "new_later",
+            ]
+        );
+
+        let now_str = format_rfc3339(now);
+        assert_eq!(now_str, "2030-01-02T03:04:05.500000Z");
+        let unexpired: Vec<(String,)> =
+            sqlx::query_as("SELECT label FROM stamps WHERE at > ? ORDER BY at")
+                .bind(&now_str)
+                .fetch_all(db.reader())
+                .await
+                .unwrap();
+        let unexpired: Vec<&str> = unexpired.iter().map(|(label,)| label.as_str()).collect();
+        assert_eq!(unexpired, ["old_later", "new_later"]);
+    }
+
     #[test]
     fn detects_sqlite_and_postgres_urls() {
         assert_eq!(DbEngine::detect("sqlite::memory:"), DbEngine::Sqlite);
@@ -2640,7 +2786,7 @@ mod tests {
         assert_eq!(incidents.list(Some("reopened"), 10).await.unwrap().len(), 1);
 
         // Age the reopened incident past 30 days (45 days old)
-        let old_ts = format_utc_micros(chrono::Utc::now() - chrono::Duration::days(45));
+        let old_ts = format_rfc3339(time::OffsetDateTime::now_utc() - time::Duration::days(45));
         sqlx::query("UPDATE slabs_incidents SET last_seen_at = ? WHERE id = ?")
             .bind(&old_ts)
             .bind(&inc_id)

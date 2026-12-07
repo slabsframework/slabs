@@ -12,7 +12,6 @@ categories.workspace = true
 description = "Low-level transactional mailer battery with SQLite dev/test outbox, Resend HTTP, and SMTP (lettre) transports"
 
 [dependencies]
-chrono.workspace = true
 lettre.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -20,6 +19,7 @@ serde_json.workspace = true
 slabs-core.workspace = true
 slabs-db.workspace = true
 sqlx.workspace = true
+time.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

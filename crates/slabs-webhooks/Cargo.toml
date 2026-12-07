@@ -12,7 +12,6 @@ categories.workspace = true
 description = "Low-level outbound webhooks battery: HMAC-SHA256 signing, SSRF-checked URL validation, transactional delivery logging, and live HTTP deliverer"
 
 [dependencies]
-chrono.workspace = true
 hex.workspace = true
 hmac.workspace = true
 rand_core.workspace = true
@@ -24,6 +23,7 @@ slabs-core.workspace = true
 slabs-db.workspace = true
 slabs-jobs.workspace = true
 sqlx.workspace = true
+time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true

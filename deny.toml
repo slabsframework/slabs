@@ -3,12 +3,7 @@
 all-features = true
 
 [advisories]
-ignore = [
-    # chrono is unmaintained (no known vulnerability) and has no maintained
-    # successor release. It is in the public API (Clock in slabs-core), so
-    # replacing it is a breaking change. Revisit by 2027-03-07.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is part of the public API; replacing it needs a breaking release" },
-]
+ignore = []
 
 [licenses]
 allow = [
