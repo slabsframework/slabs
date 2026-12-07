@@ -23,6 +23,11 @@ updates:
     schedule:
       interval: weekly
     versioning-strategy: lockfile-only
+    # Cover transitive dependencies too, so a fix in a crate the workspace
+    # reaches only through another one lands without waiting for a direct
+    # dependency to release.
+    allow:
+      - dependency-type: all
     cooldown:
       default-days: 7
     groups:
