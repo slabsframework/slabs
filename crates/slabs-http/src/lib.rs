@@ -952,6 +952,7 @@ impl AppCtx {
         let db = Db::connect(&config.database_url).await?;
         let auth = Auth::new(db.clone(), config.secret_key.clone(), config.cookie_secure)
             .with_previous_secret_keys(config.previous_secret_keys.clone())
+            .with_max_password_chars(config.max_password_chars)
             .with_clock(clock.clone());
         let jobs = Jobs::new(db.clone()).with_clock(clock.clone());
         let mail_from = resolve_mail_from(
@@ -6888,6 +6889,26 @@ mod tests {
             1
         );
 
+        let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn app_ctx_connect_propagates_max_password_chars_to_auth() {
+        let storage_dir =
+            std::env::temp_dir().join(format!("slabs_http_pw_{}", slabs_core::id::new("tmp")));
+        let config =
+            AppConfig::for_test("pw_cap_app", storage_dir.clone()).with_max_password_chars(64);
+        let ctx = AppCtx::connect(config).await.unwrap();
+        assert_eq!(ctx.auth.max_password_chars(), 64);
+        assert!(ctx.auth.hash_password(&"a".repeat(64)).await.is_ok());
+        assert_eq!(
+            ctx.auth
+                .hash_password(&"a".repeat(65))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::BAD_REQUEST
+        );
         let _ = std::fs::remove_dir_all(&storage_dir);
     }
 }

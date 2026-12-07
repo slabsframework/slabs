@@ -8,7 +8,7 @@
 //! - [`id::new`]: generates lowercase, time-sortable prefixed ULIDs such as `msg_01j...`.
 //! - [`SlabError`] and [`SlabResult`]: explicit error enum returned by every transaction script and background job.
 //! - [`Validate`]: multi-field procedural validation builder returning [`SlabError::ValidationErrors`].
-//! - [`MAX_PASSWORD_BYTES`]: the password byte cap that `slabs-auth` enforces when hashing and [`Validate::password_len`] enforces when validating.
+//! - [`DEFAULT_MAX_PASSWORD_CHARS`] and [`MAX_PASSWORD_BYTES`]: the default 128-character hashing cap (`SLABS_MAX_PASSWORD_CHARS`) and hard 1024-byte ceiling that `slabs-auth` enforces and [`Validate::password_len`] shares.
 //! - [`AppEnv`] and [`AppConfig`]: deployment environment and runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests and [`AppConfig::validate`] for fail-closed staging/production startup checks.
 //! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`, plus `OpenAPI` 3.1.0 export via [`AppManifest::to_openapi_3_1`].
 //!
@@ -62,6 +62,7 @@
 //! - `SLABS_METRICS_TOKEN`: optional bearer token guarding `/_slabs/metrics` and `/_slabs/incidents*`.
 //! - `SLABS_MAX_BODY_BYTES`: maximum HTTP request body size in bytes. Defaults to `4 MiB`.
 //! - `SLABS_MAX_BLOB_BYTES`: maximum blob upload size in bytes. Defaults to `10 MiB`.
+//! - `SLABS_MAX_PASSWORD_CHARS`: maximum password length in Unicode scalar characters accepted by `Auth::hash_password` (`1..=1024`). Defaults to `128`. Verification keeps the fixed `1024`-byte ceiling so lowering this setting never locks out existing accounts.
 //! - `SLABS_CSRF_ENFORCE`: enforces CSRF origin checks on cookie-authenticated mutations. Defaults to `true`.
 //! - `SLABS_SLOW_REQUEST_MS`: HTTP latency threshold in milliseconds for recording `slow_request` incidents. Defaults to `500`.
 //! - `SLABS_SLOW_JOB_MS`: background job latency threshold in milliseconds for recording `slow_job` incidents. Defaults to `5000`.
@@ -448,12 +449,25 @@ impl IntoResponse for SlabError {
 /// Result alias using [`SlabError`] as the error type.
 pub type SlabResult<T> = Result<T, SlabError>;
 
+/// Default maximum password length, in Unicode scalar characters, accepted when hashing a new
+/// password (`SLABS_MAX_PASSWORD_CHARS`, default `128`).
+///
+/// Apps can override this with [`AppConfig::with_max_password_chars`] or the
+/// `SLABS_MAX_PASSWORD_CHARS` environment variable (within `1..=MAX_PASSWORD_BYTES`). Pass
+/// `ctx.auth.max_password_chars()` to [`Validate::password_len`] so form validation stays in sync
+/// with `Auth::hash_password`. Verification (`Auth::verify_password` and
+/// `Auth::verify_password_constant_time`) stays on the fixed [`MAX_PASSWORD_BYTES`] ceiling so
+/// lowering this cap never locks out existing accounts.
+pub const DEFAULT_MAX_PASSWORD_CHARS: usize = 128;
+
 /// Longest password, in UTF-8 bytes, that `slabs-auth` will hash or verify.
 ///
-/// `Auth::hash_password`, `Auth::verify_password`, and `Auth::verify_password_constant_time`
-/// reject longer input with HTTP 400. [`Validate::password_len`] rejects it with HTTP 422, so a
-/// password that passes validation can always be hashed. The cap bounds the work one request can
-/// ask Argon2id to do.
+/// `Auth::hash_password` enforces both the configurable character cap (`SLABS_MAX_PASSWORD_CHARS`,
+/// default [`DEFAULT_MAX_PASSWORD_CHARS`] = 128) and this byte ceiling. `Auth::verify_password`
+/// and `Auth::verify_password_constant_time` enforce only this byte ceiling so lowering the
+/// character cap does not lock out existing users. [`Validate::password_len`] rejects input over
+/// this cap with HTTP 422, so a password that passes validation can always be hashed. The cap
+/// bounds the work one request can ask Argon2id to do.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 
 /// Multi-field procedural validation builder for transaction scripts.
@@ -503,7 +517,9 @@ impl Validate {
     ///
     /// Use this for passwords instead of [`Validate::min_len`] and [`Validate::max_len`], which
     /// trim first. Leading and trailing spaces belong to a password, so `"       a"` counts as 8
-    /// characters here and as 1 there. Records `"must be at least {min} characters"`,
+    /// characters here and as 1 there. Pass `ctx.auth.max_password_chars()` (default
+    /// [`DEFAULT_MAX_PASSWORD_CHARS`] = `128`, configurable via `SLABS_MAX_PASSWORD_CHARS`) as
+    /// `max` so validation matches `Auth::hash_password`. Records `"must be at least {min} characters"`,
     /// `"must be at most {max} characters"`, or, when a multibyte value fits `max` but not the
     /// byte cap that `slabs-auth` enforces when hashing, `"must be at most 1024 bytes"`.
     ///
@@ -834,6 +850,10 @@ const fn default_webhook_disable_after_failures() -> u32 {
     50
 }
 
+const fn default_max_password_chars() -> usize {
+    DEFAULT_MAX_PASSWORD_CHARS
+}
+
 /// Parse `SLABS_JOB_QUEUE_WORKERS`-style `queue=count` pairs, skipping blank names, zero counts,
 /// and malformed entries. A queue listed twice keeps its last count.
 #[must_use]
@@ -948,6 +968,14 @@ pub struct AppConfig {
     pub max_body_bytes: usize,
     /// Maximum blob upload size in bytes (`SLABS_MAX_BLOB_BYTES`, default `10 MiB`).
     pub max_blob_bytes: usize,
+    /// Maximum password length in Unicode scalar characters accepted when hashing a new password
+    /// (`SLABS_MAX_PASSWORD_CHARS`, default `128`; valid range `1..=MAX_PASSWORD_BYTES`).
+    ///
+    /// Enforced by `Auth::hash_password` and exposed as `ctx.auth.max_password_chars()`.
+    /// Verification stays on [`MAX_PASSWORD_BYTES`] so lowering this cap does not lock out
+    /// existing accounts.
+    #[serde(default = "default_max_password_chars")]
+    pub max_password_chars: usize,
     /// Enforces CSRF checks on cookie-authenticated mutations (`SLABS_CSRF_ENFORCE`, default `true`).
     pub csrf_enforce: bool,
     /// HTTP request latency threshold in milliseconds for slow-request incident capture (`SLABS_SLOW_REQUEST_MS`, default `500`).
@@ -1037,6 +1065,7 @@ impl fmt::Debug for AppConfig {
             .field("metrics_token", &redacted_metrics_token)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_blob_bytes", &self.max_blob_bytes)
+            .field("max_password_chars", &self.max_password_chars)
             .field("csrf_enforce", &self.csrf_enforce)
             .field("slow_request_ms", &self.slow_request_ms)
             .field("slow_job_ms", &self.slow_job_ms)
@@ -1087,6 +1116,7 @@ impl AppConfig {
         "SLABS_MAIL_OUTBOX_RETENTION_DAYS",
         "SLABS_MAX_BLOB_BYTES",
         "SLABS_MAX_BODY_BYTES",
+        "SLABS_MAX_PASSWORD_CHARS",
         "SLABS_METRICS_TOKEN",
         "SLABS_PREVIOUS_SECRET_KEYS",
         "SLABS_PUBLIC_DIR",
@@ -1335,6 +1365,10 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10 * 1024 * 1024),
+            max_password_chars: std::env::var("SLABS_MAX_PASSWORD_CHARS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(default_max_password_chars),
             csrf_enforce: parse_bool_env("SLABS_CSRF_ENFORCE").unwrap_or(true),
             slow_request_ms: std::env::var("SLABS_SLOW_REQUEST_MS")
                 .ok()
@@ -1406,6 +1440,7 @@ impl AppConfig {
             metrics_token: None,
             max_body_bytes: 4 * 1024 * 1024,
             max_blob_bytes: 10 * 1024 * 1024,
+            max_password_chars: default_max_password_chars(),
             csrf_enforce: true,
             slow_request_ms: 500,
             slow_job_ms: 5_000,
@@ -1517,6 +1552,15 @@ impl AppConfig {
     #[must_use]
     pub fn with_max_blob_bytes(mut self, max_blob_bytes: usize) -> Self {
         self.max_blob_bytes = max_blob_bytes;
+        self
+    }
+
+    /// Override the maximum password length in Unicode scalar characters accepted when hashing a
+    /// new password (`SLABS_MAX_PASSWORD_CHARS`, default [`DEFAULT_MAX_PASSWORD_CHARS`] = `128`;
+    /// valid range `1..=MAX_PASSWORD_BYTES`).
+    #[must_use]
+    pub const fn with_max_password_chars(mut self, max_password_chars: usize) -> Self {
+        self.max_password_chars = max_password_chars;
         self
     }
 
@@ -1731,6 +1775,12 @@ impl AppConfig {
                     "invalid SLABS_INCIDENT_NOTIFY_EMAIL address `{addr}`"
                 )));
             }
+        }
+        if self.max_password_chars == 0 || self.max_password_chars > MAX_PASSWORD_BYTES {
+            return Err(SlabError::internal(format!(
+                "invalid SLABS_MAX_PASSWORD_CHARS value `{}`: must be between 1 and {MAX_PASSWORD_BYTES}",
+                self.max_password_chars
+            )));
         }
         if self.env.is_prod_like() {
             let trimmed = self.secret_key.trim();
@@ -2383,6 +2433,34 @@ mod tests {
         assert_eq!(config.webhook_disable_after_failures, 50);
         let config = config.with_webhook_disable_after_failures(0);
         assert_eq!(config.webhook_disable_after_failures, 0);
+    }
+
+    #[test]
+    fn max_password_chars_defaults_to_128_and_validates_bounds() {
+        let config = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
+        assert_eq!(config.max_password_chars, DEFAULT_MAX_PASSWORD_CHARS);
+        assert_eq!(config.max_password_chars, 128);
+        assert!(config.validate().is_ok());
+
+        let raised = config.clone().with_max_password_chars(256);
+        assert_eq!(raised.max_password_chars, 256);
+        assert!(raised.validate().is_ok());
+
+        let at_ceiling = config.clone().with_max_password_chars(MAX_PASSWORD_BYTES);
+        assert!(at_ceiling.validate().is_ok());
+
+        let zero = config.clone().with_max_password_chars(0);
+        assert!(zero.validate().is_err());
+
+        let over_ceiling = config
+            .clone()
+            .with_max_password_chars(MAX_PASSWORD_BYTES + 1);
+        assert!(over_ceiling.validate().is_err());
+
+        assert_eq!(
+            AppConfig::unknown_slabs_env_vars_from(["SLABS_MAX_PASSWORD_CHARS"]),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

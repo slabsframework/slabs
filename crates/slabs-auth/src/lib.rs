@@ -19,7 +19,7 @@
 //!   - [`Auth::require_admin`]: requires a valid session with `role == "admin"` (HTTP 401 or 403).
 //!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
-//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and the 1024-byte [`MAX_PASSWORD_BYTES`] cap shared with `Validate::password_len`) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
+//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore, the configurable character cap from `SLABS_MAX_PASSWORD_CHARS` defaulting to [`DEFAULT_MAX_PASSWORD_CHARS`] = 128, and the 1024-byte [`MAX_PASSWORD_BYTES`] ceiling) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`] (which keep only the 1024-byte ceiling so lowering the cap never locks out existing accounts).
 //! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`) and with at least one digit, hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
@@ -59,7 +59,9 @@ use rand_core::{OsRng, RngCore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slabs_core::{id, Clock, SlabError, SlabResult, MAX_PASSWORD_BYTES};
+use slabs_core::{
+    id, Clock, SlabError, SlabResult, DEFAULT_MAX_PASSWORD_CHARS, MAX_PASSWORD_BYTES,
+};
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
@@ -220,6 +222,7 @@ pub struct Auth {
     secret_key: String,
     previous_secret_keys: Vec<String>,
     cookie_secure: bool,
+    max_password_chars: usize,
     password_permits: Arc<Semaphore>,
     magic_link_failures: MagicLinkFailureMap,
 }
@@ -234,6 +237,7 @@ impl fmt::Debug for Auth {
                 &self.previous_secret_keys.len(),
             )
             .field("cookie_secure", &self.cookie_secure)
+            .field("max_password_chars", &self.max_password_chars)
             .finish_non_exhaustive()
     }
 }
@@ -270,6 +274,7 @@ impl Auth {
             secret_key: secret_key.into(),
             previous_secret_keys: Vec::new(),
             cookie_secure,
+            max_password_chars: DEFAULT_MAX_PASSWORD_CHARS,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -284,6 +289,7 @@ impl Auth {
             secret_key: secret_key.into(),
             previous_secret_keys: Vec::new(),
             cookie_secure,
+            max_password_chars: DEFAULT_MAX_PASSWORD_CHARS,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -316,6 +322,28 @@ impl Auth {
         self.cookie_secure
     }
 
+    /// Override the maximum password length, in Unicode scalar characters, accepted by
+    /// [`Auth::hash_password`] (default [`DEFAULT_MAX_PASSWORD_CHARS`] = `128`, clamped to
+    /// `1..=MAX_PASSWORD_BYTES`).
+    ///
+    /// [`Auth::verify_password`] and [`Auth::verify_password_constant_time`] continue to enforce
+    /// only [`MAX_PASSWORD_BYTES`] so lowering this cap does not lock out existing accounts.
+    #[must_use]
+    pub fn with_max_password_chars(mut self, max_password_chars: usize) -> Self {
+        self.max_password_chars = max_password_chars.clamp(1, MAX_PASSWORD_BYTES);
+        self
+    }
+
+    /// Return the configured maximum password length, in Unicode scalar characters, accepted by
+    /// [`Auth::hash_password`] (default `128`).
+    ///
+    /// Pass this to `Validate::password_len` and HTML `maxlength` attributes so form validation
+    /// and [`Auth::hash_password`] stay in sync with `SLABS_MAX_PASSWORD_CHARS`.
+    #[must_use]
+    pub fn max_password_chars(&self) -> usize {
+        self.max_password_chars
+    }
+
     /// Return the active session cookie name (`"__Host-slabs_session"` when `cookie_secure` is `true`,
     /// or `"slabs_session"` when `false`).
     #[must_use]
@@ -335,11 +363,21 @@ impl Auth {
 
     /// Hash a plaintext password asynchronously with `Argon2id` and a random OS salt, returning a PHC string.
     ///
-    /// Rejects passwords longer than [`MAX_PASSWORD_BYTES`] (1024 bytes) and runs hashing inside `tokio::task::spawn_blocking`
-    /// guarded by a bounded concurrency semaphore so CPU-heavy hashing cannot starve the async runtime.
+    /// Rejects passwords exceeding [`Auth::max_password_chars`] (default `128` Unicode scalar
+    /// characters, configurable via `SLABS_MAX_PASSWORD_CHARS`) or [`MAX_PASSWORD_BYTES`] (1024
+    /// UTF-8 bytes) with HTTP 400, and runs hashing inside `tokio::task::spawn_blocking` guarded
+    /// by a bounded concurrency semaphore so CPU-heavy hashing cannot starve the async runtime.
     pub async fn hash_password(&self, password: &str) -> SlabResult<String> {
+        if password.chars().take(self.max_password_chars + 1).count() > self.max_password_chars {
+            return Err(SlabError::bad_request(format!(
+                "password must be at most {} characters",
+                self.max_password_chars
+            )));
+        }
         if password.len() > MAX_PASSWORD_BYTES {
-            return Err(SlabError::bad_request("password exceeds maximum length"));
+            return Err(SlabError::bad_request(format!(
+                "password must be at most {MAX_PASSWORD_BYTES} bytes"
+            )));
         }
         let password_owned = password.to_owned();
         self.run_password_work("hashing", move || {
@@ -378,7 +416,9 @@ impl Auth {
     ///
     /// Rejects passwords longer than [`MAX_PASSWORD_BYTES`] (1024 bytes), requires the parsed PHC hash to use
     /// [`argon2::Algorithm::Argon2id`], and executes verification inside `tokio::task::spawn_blocking`
-    /// guarded by the password semaphore.
+    /// guarded by the password semaphore. Verification intentionally enforces only the fixed
+    /// [`MAX_PASSWORD_BYTES`] ceiling—not [`Auth::max_password_chars`]—so lowering
+    /// `SLABS_MAX_PASSWORD_CHARS` never locks out existing accounts.
     pub async fn verify_password(&self, password: &str, encoded_hash: &str) -> SlabResult<bool> {
         if password.len() > MAX_PASSWORD_BYTES {
             return Err(SlabError::bad_request("password exceeds maximum length"));
@@ -409,6 +449,8 @@ impl Auth {
     ///
     /// When `encoded_hash` is `None`, still runs an `Argon2id` verification against a precomputed
     /// dummy hash inside `spawn_blocking` and returns `Ok(false)` to prevent login timing enumeration.
+    /// Enforces only the fixed [`MAX_PASSWORD_BYTES`] (1024-byte) ceiling so lowering
+    /// `SLABS_MAX_PASSWORD_CHARS` never locks out existing accounts.
     pub async fn verify_password_constant_time(
         &self,
         password: &str,
@@ -1700,19 +1742,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hash_password_enforces_default_128_char_cap_while_verify_keeps_existing_accounts() {
+        let default_auth = test_auth();
+        assert_eq!(default_auth.max_password_chars(), 128);
+
+        // Exactly 128 chars (ASCII and 4-byte Unicode) succeeds under the default cap.
+        let at_ascii_cap = "a".repeat(128);
+        let at_emoji_cap = "🔑".repeat(128);
+        assert!(default_auth.hash_password(&at_ascii_cap).await.is_ok());
+        assert!(default_auth.hash_password(&at_emoji_cap).await.is_ok());
+
+        // 129 chars is rejected by hash_password under the default 128-char cap.
+        let over_default = "a".repeat(129);
+        let err = default_auth.hash_password(&over_default).await.unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::BAD_REQUEST);
+        assert!(err.to_string().contains("128 characters"));
+
+        // Raising the cap lets new accounts use longer passwords; lowering it back to 128 still
+        // allows existing accounts to verify, while blocking new hashes over 128 chars.
+        let raised_auth = test_auth().with_max_password_chars(256);
+        assert_eq!(raised_auth.max_password_chars(), 256);
+        let long_pw = "p".repeat(200);
+        let long_hash = raised_auth.hash_password(&long_pw).await.unwrap();
+
+        assert!(default_auth
+            .verify_password(&long_pw, &long_hash)
+            .await
+            .unwrap());
+        assert!(default_auth
+            .verify_password_constant_time(&long_pw, Some(&long_hash))
+            .await
+            .unwrap());
+        assert_eq!(
+            default_auth
+                .hash_password(&long_pw)
+                .await
+                .unwrap_err()
+                .status_code(),
+            http::StatusCode::BAD_REQUEST
+        );
+
+        // Direct Auth builder clamps out-of-range values to 1..=MAX_PASSWORD_BYTES.
+        assert_eq!(
+            test_auth().with_max_password_chars(0).max_password_chars(),
+            1
+        );
+        assert_eq!(
+            test_auth()
+                .with_max_password_chars(MAX_PASSWORD_BYTES + 100)
+                .max_password_chars(),
+            MAX_PASSWORD_BYTES
+        );
+    }
+
+    #[tokio::test]
     async fn validate_password_len_and_hash_password_share_the_byte_cap() {
-        let auth = test_auth();
+        let auth = test_auth().with_max_password_chars(MAX_PASSWORD_BYTES);
         let at_cap = "é".repeat(MAX_PASSWORD_BYTES / 2);
         let over_cap = format!("{at_cap}é");
         assert_eq!(at_cap.len(), MAX_PASSWORD_BYTES);
 
         let mut v = slabs_core::Validate::new();
-        v.password_len("password", &at_cap, 8, 4096);
+        v.password_len("password", &at_cap, 8, auth.max_password_chars());
         assert!(v.is_empty());
         assert!(auth.hash_password(&at_cap).await.is_ok());
 
         let mut v = slabs_core::Validate::new();
-        v.password_len("password", &over_cap, 8, 4096);
+        v.password_len("password", &over_cap, 8, auth.max_password_chars());
         assert!(!v.is_empty());
         assert_eq!(
             auth.hash_password(&over_cap)

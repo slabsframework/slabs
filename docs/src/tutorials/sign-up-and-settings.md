@@ -70,7 +70,7 @@ async fn handle(
     let mut v = Validate::new();
     v.email("email", &email);
     v.required("display_name", &display_name);
-    v.password_len("password", &input.password, 10, 128);
+    v.password_len("password", &input.password, 10, ctx.auth.max_password_chars());
     v.finish()?;
 
     let user_id = id::new("usr");

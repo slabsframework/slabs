@@ -70,7 +70,7 @@ async fn handle(
 
     let mut v = Validate::new();
     v.email("email", &email)
-        .password_len("password", &input.password, 8, 128);
+        .password_len("password", &input.password, 8, ctx.auth.max_password_chars());
     v.finish()?;
 
     let user_id = id::new("usr");
@@ -99,7 +99,9 @@ async fn handle(
 }
 ```
 
-During sign-in, prefer `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?`. When `stored_hash` is `None`, it still runs an Argon2id check against a dummy hash so callers cannot measure response timing to enumerate registered emails. To verify against a known hash directly, call `ctx.auth.verify_password(&input.password, &stored_hash).await?`. To sign out, call `let clear = ctx.auth.destroy_session(&jar).await?;` and return `jar.add(clear)`.
+`ctx.auth.hash_password` enforces a framework-level character cap (`SLABS_MAX_PASSWORD_CHARS`, default `128`, range `1..=1024`, overridable with `AppConfig::with_max_password_chars`) alongside the fixed `MAX_PASSWORD_BYTES` (1024-byte) Argon2id ceiling. Pass `ctx.auth.max_password_chars()` to `Validate::password_len` and HTML `maxlength` attributes so form validation and hashing always agree.
+
+During sign-in, prefer `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?`. When `stored_hash` is `None`, it still runs an Argon2id check against a dummy hash so callers cannot measure response timing to enumerate registered emails. To verify against a known hash directly, call `ctx.auth.verify_password(&input.password, &stored_hash).await?`. Both verification methods check only the fixed `MAX_PASSWORD_BYTES` (1024-byte) ceiling—not `SLABS_MAX_PASSWORD_CHARS`—so lowering the cap later never locks out existing accounts. To sign out, call `let clear = ctx.auth.destroy_session(&jar).await?;` and return `jar.add(clear)`.
 
 ## Sign in with single-use 6-character magic links
 

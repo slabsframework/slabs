@@ -78,7 +78,7 @@ let config = slabs::AppConfig::from_env("campfire")
     .with_trust_proxy(true);
 ```
 
-Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_trusted_proxy_header`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_audit_retention_days`, `with_mail_outbox_retention_days`, `with_webhook_delivery_retention_days`, `with_mail_max_per_hour`, `with_mail_max_per_day`, `with_mail_max_per_scope_day`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_notify_email`, `with_incident_notify_emails`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_trusted_proxy_header`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_max_password_chars`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_audit_retention_days`, `with_mail_outbox_retention_days`, `with_webhook_delivery_retention_days`, `with_mail_max_per_hour`, `with_mail_max_per_day`, `with_mail_max_per_scope_day`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_notify_email`, `with_incident_notify_emails`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_webhook_disable_after_failures`, `with_shutdown_timeout_secs`, and `with_public_dir`.
 
 ### Unknown `SLABS_*` environment variable detection
 
@@ -121,6 +121,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_u
 | `SLABS_METRICS_TOKEN` | Unset | Bearer token protecting `GET /_slabs/metrics` and the four `/_slabs/incidents*` endpoints, and read by `slabs incidents`. In `staging` and `production`, these endpoints return `404` when unset. |
 | `SLABS_MAX_BODY_BYTES` | `4194304` (4 MiB) | Default maximum HTTP request body size enforced per route via `DefaultBodyLimit` and `RequestBodyLimitLayer`. Override per slab with `SlabDef::max_body_bytes(limit)`. |
 | `SLABS_MAX_BLOB_BYTES` | `10485760` (10 MiB) | Maximum blob upload size enforced by `slabs-storage` (`put`, `put_scoped`, `put_stream`, and `put_scoped_stream`, aborting streams immediately on overflow). |
+| `SLABS_MAX_PASSWORD_CHARS` | `128` | Maximum password length in Unicode scalar characters accepted by `Auth::hash_password` (`1..=1024`, exposed as `ctx.auth.max_password_chars()`). Verification (`verify_password` and `verify_password_constant_time`) keeps only the fixed `MAX_PASSWORD_BYTES` (1024-byte) ceiling so lowering this setting never locks out existing accounts. |
 | `SLABS_WEBHOOKS_LIVE` | `false` | Sends live HTTP requests for outbound webhooks when `"1"` or `"true"`. When `false`, marks deliveries `200` in the outbox without network I/O. |
 | `SLABS_WEBHOOKS_ALLOW_LOCAL` | `false` | Permits outbound webhooks to target loopback or private addresses when `"1"` or `"true"`. Leave `false` in production. |
 | `RUST_LOG` | `info,tower_http=info,sqlx=warn` | Tracing filter read by `slabs::init_tracing()`. |
