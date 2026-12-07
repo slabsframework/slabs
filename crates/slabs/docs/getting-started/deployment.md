@@ -58,9 +58,9 @@ slabs deploy init --target vps
 
 Each template configures `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/health/ready` health checks, a 20-second `SIGTERM` drain window, and single-writer SQLite rollout guards:
 
-- On Kamal 2, the generated `config/deploy.yml` sets `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests briefly while the old container drains in-flight traffic, checkpoints SQLite with `PRAGMA wal_checkpoint(TRUNCATE)`, and exits before the new container mounts the volume and passes `/health/ready`. That keeps single-writer SQLite deploys free of dropped requests and lock contention.
+- On Kamal 2, the generated `config/deploy.yml` sets `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests briefly while the old container drains in-flight traffic, checkpoints SQLite with `PRAGMA wal_checkpoint(TRUNCATE)`, and exits before the new container mounts the volume and passes `/health/ready`. That keeps single-writer SQLite deploys free of dropped requests and lock contention. Its `builder` section sets the `arch` that Kamal 2 requires and passes the commit Kamal builds as `SLABS_GIT_SHA`.
 - On Fly.io, the generated `fly.toml` mounts a persistent volume at `/data`, uses `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"` and `kill_timeout = "20s"`, and pins `SLABS_TRUSTED_PROXY_HEADER = "fly-client-ip"` so rate limits key on the real client address. The generated `.github/workflows/deploy.yml` builds the image in GitHub Actions and has Fly.io release it, as the next section explains.
-- On a bare Linux VPS, the generated `deploy/Caddyfile` and `systemd` unit run a single hardened process with `TimeoutStopSec=20s` and `health_uri /health/ready`.
+- On a bare Linux VPS, the generated `deploy/Caddyfile` and `systemd` unit run a single hardened process with `TimeoutStopSec=20s` and `health_uri /health/ready`. The unit also reads `SLABS_GIT_SHA` from `release.env` in the current release directory, so a rollback reports the commit it restored.
 
 ## Build Fly.io images in GitHub Actions
 
@@ -103,12 +103,12 @@ Save the token as the `FLY_API_TOKEN` repository secret. If another workflow alr
 - Container defaults set `SLABS_ENV=production`, `SLABS_COOKIE_SECURE=true`, `SLABS_TRUST_PROXY=true`, `PORT=3000`, `DATABASE_URL=sqlite:///data/<name>.db?mode=rwc`, `SLABS_STORAGE_DIR=/data/storage`, `SLABS_ASSETS_DIR=/app/assets`, `SLABS_PUBLIC_DIR=/app/public`, and `SLABS_LOG_FORMAT=json`.
 - The `HEALTHCHECK` probes `GET http://127.0.0.1:${PORT:-3000}/health/ready`.
 
-Always tag container images with an immutable git commit SHA instead of `:latest`:
+Always tag container images with an immutable git commit SHA instead of `:latest`, and pass the same SHA as the `SLABS_GIT_SHA` build argument so incidents and error logs record which commit is running:
 
 ```bash
 SHA=$(git rev-parse --short HEAD)
-docker build -t registry.example.com/myapp:${SHA} .
-docker push registry.example.com/myapp:${SHA}
+docker build --build-arg SLABS_GIT_SHA="${SHA}" -t "registry.example.com/myapp:${SHA}" .
+docker push "registry.example.com/myapp:${SHA}"
 ```
 
 ## Replicate SQLite WAL continuously with Litestream
@@ -170,7 +170,7 @@ Single-volume SQLite with Litestream allows only one writer process to mount `/d
 
 - On Kamal 2, keep `boot.limit: 1` and `drain_timeout: 20`. `kamal-proxy` buffers incoming requests while the old container drains on `SIGTERM` and runs `PRAGMA wal_checkpoint(TRUNCATE)`, then hands traffic to the new container as soon as it passes `/health/ready` with zero dropped requests.
 - On Fly.io, keep `[deploy] strategy = "immediate"` with `kill_signal = "SIGTERM"`, `kill_timeout = "20s"`, and the `/health/ready` check.
-- On a bare VPS with Caddy and `systemd`, place each release at `/opt/<app>/releases/<sha>/<app>`, swap `/opt/<app>/current` with `ln -sfn`, and run `systemctl restart <app>` with `TimeoutStopSec=20s` and `health_uri /health/ready`.
+- On a bare VPS with Caddy and `systemd`, place each release at `/opt/<app>/releases/<sha>/<app>`, write `SLABS_GIT_SHA=<sha>` to `/opt/<app>/releases/<sha>/release.env`, swap `/opt/<app>/current` with `ln -sfn`, and run `systemctl restart <app>` with `TimeoutStopSec=20s` and `health_uri /health/ready`.
 
 ## Expand-and-contract migrations and fast rollbacks
 
