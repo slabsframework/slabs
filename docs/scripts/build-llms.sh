@@ -35,11 +35,14 @@ LLMS_FULL="$BOOK_DIR/llms-full.txt"
 cat <<EOF > "$LLMS_TXT"
 # Slabs Documentation
 
-> MIT-licensed, batteries-included Rust web framework (v0.15.6) built for parallel AI agents and humans.
+> Slabs (\`slabs-framework\` on crates.io, CLI \`slabs-cli\`) is an MIT-licensed, full-stack Rust web framework (v0.15.6) built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4 for parallel AI agents and humans. Distinct from Tokio's low-level \`slab\` data structure crate.
 
 - Homepage: $HOMEPAGE_URL
+- Root llms.txt: ${HOMEPAGE_URL}llms.txt
 - Docs: $BASE_URL/
 - Full concatenated handbook: $BASE_URL/llms-full.txt
+- XML Sitemap: ${HOMEPAGE_URL}sitemap.xml
+- Rustdoc API reference: https://docs.rs/slabs-framework/latest/slabs/
 - Framework repository: https://github.com/slabsframework/slabs
 - Reference apps: https://github.com/slabsframework/reference-apps
 EOF
@@ -48,6 +51,40 @@ cat <<'EOF' > "$LLMS_FULL"
 # Slabs Documentation (Full Handbook)
 EOF
 
+extract_summary() {
+    python3 - "$1" <<'PYSUM'
+from pathlib import Path
+import re, sys
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+lines = text.splitlines()
+para = []
+in_code = False
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("```"):
+        in_code = not in_code
+        continue
+    if in_code:
+        continue
+    if not stripped:
+        if para:
+            break
+        continue
+    if stripped.startswith("#") or stripped.startswith("|") or stripped.startswith(">") or stripped.startswith("- "):
+        if para:
+            break
+        continue
+    para.append(stripped)
+summary = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", " ".join(para))
+summary = re.sub(r"\s+", " ", summary).strip()
+if len(summary) > 180:
+    cut = summary[:179].rsplit(" ", 1)[0]
+    summary = cut.rstrip(" ,;:-") + "..."
+print(summary)
+PYSUM
+}
+
 emit_section() {
     heading="$1"
     shift
@@ -55,7 +92,12 @@ emit_section() {
     for rel in "$@"; do
         file="$DOCS_DIR/$rel"
         title="$(head -n 1 "$file" | sed 's/^# *//')"
-        printf -- '- [%s](%s/raw/%s)\n' "$title" "$BASE_URL" "$rel" >> "$LLMS_TXT"
+        summary="$(extract_summary "$file")"
+        if [ -n "$summary" ]; then
+            printf -- '- [%s](%s/raw/%s): %s\n' "$title" "$BASE_URL" "$rel" "$summary" >> "$LLMS_TXT"
+        else
+            printf -- '- [%s](%s/raw/%s)\n' "$title" "$BASE_URL" "$rel" >> "$LLMS_TXT"
+        fi
         printf '\n---\n\n' >> "$LLMS_FULL"
         cat "$file" >> "$LLMS_FULL"
         printf '\n' >> "$LLMS_FULL"
