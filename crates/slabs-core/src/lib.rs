@@ -770,6 +770,9 @@ pub struct AppConfig {
     pub app_name: String,
     /// Socket address to bind the HTTP server to (`SLABS_BIND`, default `"127.0.0.1:3000"`).
     pub bind_addr: String,
+    /// Optional public HTTP(S) origin used to construct absolute links in emails and callbacks (`SLABS_PUBLIC_URL`, for example `"https://status.example.com"`).
+    #[serde(default)]
+    pub public_url: Option<String>,
     /// Connection string for the primary database (`DATABASE_URL`, default `"sqlite://{app_name}.db?mode=rwc"`).
     pub database_url: String,
     /// Secret key for signing cookies, tokens, and HMAC digests (`SLABS_SECRET_KEY`).
@@ -855,6 +858,7 @@ impl fmt::Debug for AppConfig {
             .field("env", &self.env)
             .field("app_name", &self.app_name)
             .field("bind_addr", &self.bind_addr)
+            .field("public_url", &self.public_url)
             .field("database_url", &redacted_db_url)
             .field("secret_key", &"[REDACTED]")
             .field("previous_secret_keys", &redacted_previous_keys)
@@ -917,6 +921,7 @@ impl AppConfig {
         "SLABS_METRICS_TOKEN",
         "SLABS_PREVIOUS_SECRET_KEYS",
         "SLABS_PUBLIC_DIR",
+        "SLABS_PUBLIC_URL",
         "SLABS_RESEND_API_KEY",
         "SLABS_RESEND_URL",
         "SLABS_RUN_JOB",
@@ -1042,6 +1047,11 @@ impl AppConfig {
             env,
         );
 
+        let public_url = std::env::var("SLABS_PUBLIC_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
+
         let incident_webhook_url = std::env::var("SLABS_INCIDENT_WEBHOOK_URL")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -1064,6 +1074,7 @@ impl AppConfig {
             env,
             app_name: app_name.clone(),
             bind_addr,
+            public_url,
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| format!("sqlite://{app_name}.db?mode=rwc")),
             secret_key,
@@ -1155,6 +1166,7 @@ impl AppConfig {
             env: AppEnv::Test,
             app_name,
             bind_addr: "127.0.0.1:0".into(),
+            public_url: None,
             database_url: "sqlite::memory:".into(),
             secret_key: "test-only-slabs-secret-key-at-least-32-bytes-long!".into(),
             previous_secret_keys: Vec::new(),
@@ -1190,6 +1202,20 @@ impl AppConfig {
     #[must_use]
     pub fn with_bind_addr(mut self, bind_addr: impl Into<String>) -> Self {
         self.bind_addr = bind_addr.into();
+        self
+    }
+
+    /// Set the public HTTP(S) origin (`public_url`) used to build absolute links in emails and callbacks.
+    ///
+    /// Trailing slashes are stripped; passing an empty or whitespace-only string clears `public_url`.
+    #[must_use]
+    pub fn with_public_url(mut self, public_url: impl Into<String>) -> Self {
+        let trimmed = public_url.into().trim().trim_end_matches('/').to_owned();
+        self.public_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
         self
     }
 
@@ -1321,6 +1347,23 @@ impl AppConfig {
             return Err(SlabError::internal(format!(
                 "invalid SLABS_ENV value `{invalid}`: expected one of development, test, staging, production"
             )));
+        }
+        if let Some(ref raw_public_url) = self.public_url {
+            let trimmed = raw_public_url.trim().trim_end_matches('/');
+            let rest = trimmed
+                .strip_prefix("https://")
+                .or_else(|| trimmed.strip_prefix("http://"));
+            let valid = rest.is_some_and(|after_scheme| {
+                !after_scheme.is_empty()
+                    && !after_scheme
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+            });
+            if !valid {
+                return Err(SlabError::internal(format!(
+                    "invalid SLABS_PUBLIC_URL value `{raw_public_url}`: must start with http:// or https:// with a non-empty host"
+                )));
+            }
         }
         if self.env.is_prod_like() {
             let trimmed = self.secret_key.trim();
@@ -2551,5 +2594,32 @@ mod tests {
             redact::redact_text("café résumé 日本語 Bearer tok123456"),
             "café résumé 日本語 Bearer [FILTERED]"
         );
+    }
+
+    #[test]
+    fn public_url_builder_and_validation() {
+        assert!(AppConfig::KNOWN_SLABS_ENV_VARS.contains(&"SLABS_PUBLIC_URL"));
+
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
+            .with_public_url("https://status.example.com/");
+        assert_eq!(
+            cfg.public_url.as_deref(),
+            Some("https://status.example.com")
+        );
+        cfg.validate().unwrap();
+
+        let bad_scheme = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
+            .with_public_url("javascript:alert(1)");
+        assert!(bad_scheme.validate().is_err());
+
+        let empty_host =
+            AppConfig::for_test("demo", PathBuf::from("/tmp/demo")).with_public_url("https://");
+        assert!(empty_host.validate().is_err());
+
+        let cleared = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
+            .with_public_url("https://status.example.com")
+            .with_public_url("   ");
+        assert!(cleared.public_url.is_none());
+        cleared.validate().unwrap();
     }
 }

@@ -688,6 +688,50 @@ fn resolve_mail_from(env_val: Option<&str>, app_name: &str) -> String {
         .map_or_else(|| format!("noreply@{app_name}.local"), ToOwned::to_owned)
 }
 
+fn is_valid_host_header(host: &str) -> bool {
+    !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@'))
+}
+
+fn parse_configured_public_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn fallback_base_url_from_bind(config: &AppConfig) -> String {
+    let bind = config.bind_addr.trim();
+    let host = if matches!(bind, "0.0.0.0:0" | "127.0.0.1:0" | "0.0.0.0") {
+        "127.0.0.1:3000".to_owned()
+    } else if matches!(bind, "[::]:0" | "[::1]:0" | "[::]" | "::") {
+        "[::1]:3000".to_owned()
+    } else if let Some(rest) = bind.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{rest}")
+    } else if let Some(rest) = bind.strip_prefix("[::]:") {
+        format!("[::1]:{rest}")
+    } else if is_valid_host_header(bind) {
+        bind.to_owned()
+    } else {
+        "127.0.0.1:3000".to_owned()
+    };
+
+    let is_loopback =
+        host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
+    let proto = if config.cookie_secure && !is_loopback {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{proto}://{host}")
+}
+
 impl AppCtx {
     /// Initialize database connections and all framework subsystems from `config`.
     ///
@@ -770,6 +814,78 @@ impl AppCtx {
     pub fn http_client(&self) -> &reqwest::Client {
         self.http_client
             .get_or_init(slabs_webhooks::build_ssrf_safe_http_client)
+    }
+
+    /// Resolve the application's absolute public origin (scheme and host, without trailing slash)
+    /// for building clickable links in emails, webhooks, and background jobs.
+    ///
+    /// Precedence:
+    /// 1. Configured `SLABS_PUBLIC_URL` (`self.config.public_url`), when valid `http://` or `https://`.
+    /// 2. Incoming request `X-Forwarded-Host` (only when `self.config.trust_proxy` is `true`) or
+    ///    `Host` header, paired with `https` if `self.config.cookie_secure` or `X-Forwarded-Proto`
+    ///    is `https`.
+    /// 3. Loopback-normalized fallback derived from `self.config.bind_addr` (`0.0.0.0` / `:0`
+    ///    becomes `127.0.0.1:3000`).
+    #[must_use]
+    pub fn public_base_url(&self, headers: Option<&HeaderMap>) -> String {
+        if let Some(raw) = self.config.public_url.as_deref() {
+            if let Some(parsed) = parse_configured_public_url(raw) {
+                return parsed;
+            }
+        }
+
+        if let Some(headers) = headers {
+            let forwarded_host = if self.config.trust_proxy {
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .filter(|h| is_valid_host_header(h))
+            } else {
+                None
+            };
+            let host = forwarded_host.or_else(|| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|h| is_valid_host_header(h))
+            });
+
+            if let Some(host) = host {
+                let proto = if self.config.cookie_secure
+                    || headers
+                        .get("x-forwarded-proto")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.split(',').next())
+                        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+                {
+                    "https"
+                } else {
+                    "http"
+                };
+                return format!("{proto}://{host}");
+            }
+        }
+
+        fallback_base_url_from_bind(&self.config)
+    }
+
+    /// Resolve a relative application path (or existing `http://` / `https://` URL) into a full
+    /// clickable URL using [`AppCtx::public_base_url`].
+    #[must_use]
+    pub fn public_url(&self, headers: Option<&HeaderMap>, path_or_url: &str) -> String {
+        let trimmed = path_or_url.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return trimmed.to_owned();
+        }
+        let base = self.public_base_url(headers);
+        if trimmed.starts_with('/') {
+            format!("{base}{trimmed}")
+        } else {
+            format!("{base}/{trimmed}")
+        }
     }
 
     /// Mark this server instance as draining so `GET /health/ready` immediately returns HTTP `503`.
@@ -4804,5 +4920,55 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("read_only"));
         assert!(body.contains("Preview is read-only."));
+    }
+
+    #[tokio::test]
+    async fn app_ctx_public_url_resolves_config_headers_and_bind_fallback() {
+        let dir = std::env::temp_dir().join(format!("slabs_pub_url_{}", slabs_core::id::new("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_cfg = AppConfig::for_test("demo", dir.clone());
+        let ctx = AppCtx::connect(base_cfg).await.unwrap();
+        assert_eq!(ctx.public_base_url(None), "http://127.0.0.1:3000");
+        assert_eq!(
+            ctx.public_url(None, "/incidents/inc_1"),
+            "http://127.0.0.1:3000/incidents/inc_1"
+        );
+        assert_eq!(
+            ctx.public_url(None, "https://other.example/path"),
+            "https://other.example/path"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("app.example.com"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("proxy.example.com"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        // Without trust_proxy, x-forwarded-host is ignored in favor of Host.
+        assert_eq!(
+            ctx.public_url(Some(&headers), "/confirm?id=1"),
+            "https://app.example.com/confirm?id=1"
+        );
+
+        // With trust_proxy enabled, x-forwarded-host is respected.
+        let proxy_cfg = AppConfig::for_test("demo", dir.clone()).with_trust_proxy(true);
+        let proxy_ctx = AppCtx::connect(proxy_cfg).await.unwrap();
+        assert_eq!(
+            proxy_ctx.public_url(Some(&headers), "/confirm?id=1"),
+            "https://proxy.example.com/confirm?id=1"
+        );
+
+        // Configured SLABS_PUBLIC_URL takes highest precedence.
+        let configured_cfg =
+            AppConfig::for_test("demo", dir.clone()).with_public_url("https://beaconprobes.com/");
+        let configured_ctx = AppCtx::connect(configured_cfg).await.unwrap();
+        assert_eq!(
+            configured_ctx.public_url(Some(&headers), "/invitations/tok"),
+            "https://beaconprobes.com/invitations/tok"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

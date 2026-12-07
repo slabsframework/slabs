@@ -66,7 +66,7 @@ The local verification commands operate directly on the repository without exter
 
 Slabs splits configuration into two buckets without adding YAML or TOML config files:
 
-1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`** using `AppConfig::with_*` builders on top of `AppConfig::from_env(...)` (while still letting operators override individual values with env vars during incidents):
 
 ```rust
@@ -78,7 +78,7 @@ let config = slabs::AppConfig::from_env("campfire")
     .with_trust_proxy(true);
 ```
 
-Available typed builders on `AppConfig` include `with_bind_addr`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_public_url`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
 
 ### Unknown `SLABS_*` environment variable detection
 
@@ -96,6 +96,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_theme`, 
 | `SLABS_ENV` | `development` | Deployment environment (`development` / `dev`, `test`, `staging` / `review`, `production` / `prod`). Unrecognized values fail closed as `production` and fail `AppConfig::validate()`. `staging` and `production` enforce fail-closed validation in `AppConfig::validate()`. |
 | `SLABS_THEME` | `system` | Default app-level color theme (`system`, `light`, or `dark`) stored in `ctx.config.default_theme`. `system` follows OS `prefers-color-scheme` with zero JS and no UI toggle; `light` emits pure single-theme HTML with no dark classes. |
 | `SLABS_BIND` | `127.0.0.1:3000` (or `0.0.0.0:$PORT` / `127.0.0.1:$PORT` when `PORT` is set) | Socket address passed to `TcpListener::bind`. When unset and `PORT` is set, binds `0.0.0.0:<PORT>` in `staging`/`production` and `127.0.0.1:<PORT>` in `development`/`test`. |
+| `SLABS_PUBLIC_URL` | Unset | Optional public HTTP(S) origin (such as `https://status.example.com`) used by `ctx.public_base_url` and `ctx.public_url` to build full clickable links in emails and callbacks. Validated by `AppConfig::validate()`. |
 | `PORT` | Unset | Fallback port honored when `SLABS_BIND` is unset (used by Render, Railway, and local multi-app runs). |
 | `SLABS_EPHEMERAL_URL` | Printed by `slabs dev --ephemeral` | Output variable (`http://127.0.0.1:<port>`) printed to stdout once an ephemeral local dev server is listening, for use by parallel browser tests and scripts. |
 | `DATABASE_URL` | `sqlite://{app_name}.db?mode=rwc` | SQLite connection URL. `sqlite::memory:` uses a shared in-memory connection. `postgres://` and `postgresql://` URLs fail closed in `Db::connect` with `400 Bad Request`. |

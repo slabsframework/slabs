@@ -2,7 +2,7 @@
 
 Slabs splits configuration into two buckets without adding YAML, TOML, or JSON config files:
 
-1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`.** Set defaults with `AppConfig::with_*` builders so code review, autocomplete, and the Rust compiler verify your settings.
 
 ## Configure application policy in `src/main.rs`
@@ -33,6 +33,7 @@ Available typed builders on `AppConfig`:
 | Builder method | Field | Default |
 | --- | --- | --- |
 | `with_bind_addr(addr)` | `bind_addr` | `127.0.0.1:3000` (or `0.0.0.0:$PORT` in staging/production) |
+| `with_public_url(url)` | `public_url` | `None` (resolved from `SLABS_PUBLIC_URL`, request `Host`, or loopback `bind_addr` via `ctx.public_url`) |
 | `with_theme(Theme)` | `default_theme` | `Theme::System` (automatic OS light/dark; set `Theme::Light` or `Theme::Dark` for a single theme) |
 | `with_cookie_secure(bool)` | `cookie_secure` | `true` in staging/production, `false` in dev/test |
 | `with_csrf_enforce(bool)` | `csrf_enforce` | `true` |
