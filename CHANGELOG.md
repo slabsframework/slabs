@@ -4,6 +4,23 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.6] - 2026-12-07
+
+### Added
+
+- **Built-in incident email notifications (`slabs-core`, `slabs-db`, `slabs-http`):** Added optional `SLABS_INCIDENT_NOTIFY_EMAIL` (accepting one address or a comma-/semicolon-separated list, normalized, deduplicated, validated with warning-and-skip on invalid entries) along with `AppConfig::with_incident_notify_email`, `AppConfig::with_incident_notify_emails`, and `Incidents::with_on_transition`. Automatically dispatches non-blocking responsive HTML (`email_layout`) and plaintext alerts via `ctx.mail` on `incident.opened` and `incident.reopened` across HTTP errors, panics, slow routes/jobs, dead-letter jobs, and app-recorded `user_bug_report` incidents without spamming on repeat occurrences.
+- **Automatic cleanup of stale and orphaned `bug_report` blobs (`slabs-db`, `slabs-storage`, `slabs-http`):** Extended `AppCtx::run_housekeeping_once` and `HousekeepingReport` (`purged_bug_report_blobs`) with `idx_slabs_blobs_scope_created`, `Storage::list_ids_by_scope`, and `Incidents::partition_attachment_blobs` to delete `bug_report`-scoped blobs belonging to stale `resolved` incidents past `SLABS_INCIDENT_STALE_DAYS` (disabled when `0`) plus unreferenced `bug_report` blobs older than a 1-hour upload grace window, while preserving active (`open`/`reopened`), recently resolved, shared, in-flight, and non-`bug_report` blobs.
+- **Transactional magic-link revocation (`slabs-auth`):** Added `Auth::revoke_magic_links_in_tx(&mut tx, email, purpose)` to invalidate outstanding magic-link codes atomically inside domain transactions.
+
+### Changed
+
+- **Hardened `slabs new bug-report` scaffold (`slabs-cli`):** Dropped `video/mp4` and `video/webm` from default accepted formats (keeping `PNG`, `JPEG`, `WebP`, `GIF`, `TXT`, and `LOG`), added zero-dependency server-side magic-byte verification (PNG, JPEG, GIF87a/GIF89a, RIFF/WEBP, and NUL-free valid UTF-8 text), tightened defaults to 5 MiB per file, 10 MiB total across up to 3 files, 11 MiB route `max_body_bytes`, and 5 reports per 15 minutes per IP and per user, updated form `accept`/hint accessibility copy, and added co-located template tests.
+
+### Fixed
+
+- **Strict invalid Bearer handling in `Auth::optional_auth` (`slabs-auth`):** Return `401 Unauthorized` when an explicit `Authorization: Bearer` header is present but invalid or expired, rather than silently treating the caller as anonymous.
+- **Subdirectory app diffs and CTE scan checks (`slabs-cli`):** Fixed `slabs manifest --diff` for subdirectory apps and git job discovery, and updated `slabs check --explain` to ignore materialized and co-routine subquery aliases while continuing to flag real unindexed inner table scans.
+
 ## [0.15.5] - 2026-12-07
 
 ### Added

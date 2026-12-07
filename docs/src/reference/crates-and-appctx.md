@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-This reference lists all 16 crates in the Slabs `v0.15.5` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
+This reference lists all 16 crates in the Slabs `v0.15.6` workspace, every field on `AppCtx`, and every symbol exported by `slabs::prelude::*`.
 
 ## Rustdoc API reference
 

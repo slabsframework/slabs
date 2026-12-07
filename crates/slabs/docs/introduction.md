@@ -1,6 +1,6 @@
 # Introduction
 
-Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQL (SQLite-first behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL, MySQL, and other SQL adapters), explicit transactions, and server-rendered HTML. This site documents Slabs `v0.15.5`. For the project overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
+Slabs is an MIT-licensed Rust web framework built around self-contained route files, raw SQL (SQLite-first behind a `#[non_exhaustive]` `DbAdapter` seam built for future PostgreSQL, MySQL, and other SQL adapters), explicit transactions, and server-rendered HTML. This site documents Slabs `v0.15.6`. For the project overview, visit the [Slabs homepage](https://slabsframework.github.io/slabs/).
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ slabs dev
 
 ## Version and source
 
-This documentation covers Slabs `v0.15.5`. Use the version selector in the top bar to switch to `main` or archived releases such as `v0.15.4`, `v0.15.3`, `v0.15.2`, `v0.15.1`, `v0.15.0`, `v0.14.1`, `v0.14.0`, `v0.13.0`, `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
+This documentation covers Slabs `v0.15.6`. Use the version selector in the top bar to switch to `main` or archived releases such as `v0.15.5`, `v0.15.4`, `v0.15.3`, `v0.15.2`, `v0.15.1`, `v0.15.0`, `v0.14.1`, `v0.14.0`, `v0.13.0`, `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, or `v0.6.0`.
 
 - Rustdoc API reference for every crate, struct, trait, and method lives on [docs.rs/slabs-framework](https://docs.rs/slabs-framework/latest/slabs/).
 - Offline version-matched Markdown guides ship inside the `slabs-framework` crate. Run `slabs docs path`, `slabs docs list`, or `slabs docs read <topic>` inside any Slabs app to read the exact documentation pinned in `Cargo.lock`.
