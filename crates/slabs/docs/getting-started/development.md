@@ -149,6 +149,14 @@ slabs verify ui --env DEMO_MODE=true
 
 `slabs verify ui` automatically rebuilds Tailwind CSS if `assets/input.css` is newer than `assets/styles/app.css`, discovers `tests/bombadil/app.ts` (or the first `*.ts` spec under `tests/bombadil/`), checks universal LTL invariants (zero uncaught browser errors, zero HTTP 4xx/5xx asset failures, zero server error pages, visible `<main>` content, zero horizontal overflow, consistent `data-theme`/`html.dark` state, and zero raw JSON leaks), cleans up the ephemeral sandbox on exit, and preserves the `.trace` file on violation for `bombadil browser inspect <trace>`. Pass `--url http://127.0.0.1:3000` to verify an already-running dev server.
 
+Before the browser run, `slabs verify ui` crawls up to 200 public pages, starting at `/` and the first 100 URLs in the sitemap. It skips links marked `rel="nofollow"` and fails when crawler signals conflict:
+
+- A noindex page has a canonical link.
+- robots.txt blocks a noindex page, so crawlers never read the noindex tag.
+- A sitemap URL redirects, returns an error, carries noindex, is blocked by robots.txt, or names another URL as canonical.
+
+Pass `--skip-seo-check` to turn the crawl off.
+
 New specifications also check that visible dialogs have names and that explicitly declared `aria-errormessage` references resolve while their fields are marked invalid. These are deliberately narrow checks: native validation and `aria-describedby` remain valid alternatives, and passing does not certify accessibility.
 
 `slabs new app` and `slabs verify init` create `tests/bombadil/ui-checks.js`, an app-owned browser module exposing `auditDocument`, `dialogState`, `associatedErrorState`, `layoutState`, and `motionState`. Use these in targeted browser tests after real keyboard input, HTMX replacements, viewport/text-size changes, and reduced-motion emulation. A synthetic `KeyboardEvent` does not exercise browser default keyboard behavior. The `verify-ui` skill specifies the scenarios and expected observations.

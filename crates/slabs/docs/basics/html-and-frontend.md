@@ -123,6 +123,8 @@ Do not add a `Disallow` rule for a page that relies on a noindex tag, such as a 
 
 Set `SLABS_PUBLIC_URL` in staging and production. Without it, `ctx.public_url` takes the host from each request's `Host` header, which any client can forge. `ctx.has_pinned_public_url()` reports which case applies, and `ctx.cache_control_for_public_urls(max_age)` returns `no-store` when the host is not pinned, so a CDN never stores a sitemap that points at another site. Use it on any response that embeds absolute URLs. `slabs doctor` warns, and `SlabsApp::boot` logs a warning, when `SLABS_ENV` is `staging` or `production` and `SLABS_PUBLIC_URL` is unset.
 
+`slabs verify ui` crawls the public pages before its browser run and fails when these signals conflict. See [Autonomous browser UI verification](../getting-started/development.md#autonomous-browser-ui-verification-with-slabs-verify-ui).
+
 ### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
 
 If you want to write your own native CSS design system (without Tailwind CSS v4 or Basecoat) or strip unused vendor JavaScript, start with `html::Page::bare(title, body)` and opt into only the pieces you need:

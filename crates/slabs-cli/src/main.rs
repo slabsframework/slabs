@@ -83,7 +83,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use slabs_db::{Db, DbEngine};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -265,6 +265,9 @@ enum VerifyAction {
         /// Show the browser window instead of running headless
         #[arg(long)]
         headed: bool,
+        /// Skip the crawl that checks canonical links, noindex directives, robots.txt, and sitemap.xml for conflicts
+        #[arg(long)]
+        skip_seo_check: bool,
     },
     /// Run Stateright formal state-machine model tests (`tests/formal_*.rs`)
     Model {
@@ -901,6 +904,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 env,
                 no_seed,
                 headed,
+                skip_seo_check,
             } => {
                 run_verify_ui(
                     &cli.app_dir,
@@ -913,6 +917,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         extra_env: &env,
                         seed: !no_seed,
                         headed,
+                        seo_check: !skip_seo_check,
                     },
                 )
                 .await?;
@@ -9013,6 +9018,7 @@ struct VerifyUiOptions<'a> {
     extra_env: &'a [String],
     seed: bool,
     headed: bool,
+    seo_check: bool,
 }
 
 async fn run_verify_ui(
@@ -9080,6 +9086,50 @@ async fn run_verify_ui(
         app_child = Some(child);
         origin
     };
+
+    if opts.seo_check {
+        let failure = match run_seo_consistency_check(&origin).await {
+            Ok(report) => {
+                let mut summary = format!(
+                    "[slabs verify ui] SEO check: {} page(s) crawled",
+                    report.pages_checked
+                );
+                if report.sitemap_urls_total > 0 {
+                    let _ = write!(
+                        summary,
+                        ", {} of {} sitemap URL(s) checked",
+                        report.sitemap_urls_checked, report.sitemap_urls_total
+                    );
+                }
+                if let Some(reason) = &report.stopped_early {
+                    let _ = write!(summary, " ({reason})");
+                }
+                println!("{summary}");
+                (!report.problems.is_empty()).then(|| {
+                    let mut message = format!(
+                        "SEO check found {} conflicting crawler signal(s):",
+                        report.problems.len()
+                    );
+                    for problem in &report.problems {
+                        let _ = write!(message, "\n  - {problem}");
+                    }
+                    message.push_str("\nFix them, or pass --skip-seo-check to skip this check.");
+                    message
+                })
+            }
+            Err(err) => Some(format!(
+                "SEO check could not crawl {origin}: {err}\nPass --skip-seo-check to skip this check."
+            )),
+        };
+        if let Some(message) = failure {
+            if let Some(mut child) = app_child.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            drop(sandbox_guard);
+            return Err(message.into());
+        }
+    }
 
     let (trace_path, user_requested_trace) = match opts.trace {
         Some(path) => (path.to_path_buf(), true),
@@ -9153,6 +9203,541 @@ async fn run_verify_ui(
     }
     println!("[slabs verify ui] PASS — zero property violations.");
     Ok(())
+}
+
+const SEO_MAX_PAGES: usize = 200;
+const SEO_MAX_SITEMAP_URLS: usize = 100;
+const SEO_MAX_SITEMAP_FILES: usize = 10;
+const SEO_MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct SeoCheckReport {
+    pages_checked: usize,
+    sitemap_urls_total: usize,
+    sitemap_urls_checked: usize,
+    stopped_early: Option<String>,
+    problems: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct HtmlSeoSignals {
+    noindex: bool,
+    canonicals: Vec<String>,
+    links: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RobotsTxtGroup {
+    user_agents: Vec<String>,
+    rules: Vec<(bool, String)>,
+}
+
+#[derive(Debug, Default)]
+struct SeoPage {
+    status: u16,
+    location: Option<String>,
+    noindex: bool,
+    canonicals: Vec<String>,
+}
+
+type HtmlTag = (String, Vec<(String, String)>);
+
+/// Crawl the public pages of a running app and report conflicting crawler signals: canonical
+/// links on `noindex` pages, `robots.txt` rules that hide a `noindex` directive, and sitemap
+/// entries that redirect, fail, carry `noindex`, are blocked, or name another canonical URL.
+async fn run_seo_consistency_check(
+    origin: &str,
+) -> Result<SeoCheckReport, Box<dyn std::error::Error>> {
+    let base = reqwest::Url::parse(&format!("{}/", origin.trim_end_matches('/')))?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .user_agent("slabs-verify-ui")
+        .build()?;
+    let mut report = SeoCheckReport::default();
+
+    let robots_url = base.join("/robots.txt")?;
+    let (robots_groups, robots_sitemaps) = match seo_fetch(&client, &robots_url).await? {
+        (200, _, body) => parse_robots_txt(&String::from_utf8_lossy(&body)),
+        _ => (Vec::new(), Vec::new()),
+    };
+
+    let listed_sitemaps = !robots_sitemaps.is_empty();
+    let mut sitemap_queue: VecDeque<String> = if listed_sitemaps {
+        robots_sitemaps
+            .iter()
+            .filter_map(|raw| seo_rebase(&base, raw))
+            .collect()
+    } else {
+        VecDeque::from(["/sitemap.xml".to_string()])
+    };
+    let mut sitemap_files_seen = HashSet::new();
+    let mut sitemap_pages: Vec<String> = Vec::new();
+    while let Some(sitemap_key) = sitemap_queue.pop_front() {
+        if sitemap_files_seen.len() >= SEO_MAX_SITEMAP_FILES
+            || !sitemap_files_seen.insert(sitemap_key.clone())
+        {
+            continue;
+        }
+        let (status, _, body) = seo_fetch(&client, &base.join(&sitemap_key)?).await?;
+        if status != 200 {
+            if listed_sitemaps {
+                report.problems.push(format!(
+                    "robots.txt lists the sitemap {sitemap_key}, which returns HTTP {status}."
+                ));
+            }
+            continue;
+        }
+        let xml = String::from_utf8_lossy(&body);
+        let locs = sitemap_locs(&xml);
+        if xml.contains("<sitemapindex") {
+            sitemap_queue.extend(locs.iter().filter_map(|loc| seo_rebase(&base, loc)));
+        } else {
+            report.sitemap_urls_total += locs.len();
+            sitemap_pages.extend(locs.iter().filter_map(|loc| seo_rebase(&base, loc)));
+        }
+    }
+    let mut unique_sitemap_pages = HashSet::new();
+    sitemap_pages.retain(|key| unique_sitemap_pages.insert(key.clone()));
+    sitemap_pages.truncate(SEO_MAX_SITEMAP_URLS);
+    report.sitemap_urls_checked = sitemap_pages.len();
+
+    let mut queue: VecDeque<String> = sitemap_pages.iter().cloned().collect();
+    queue.push_back("/".to_string());
+    let mut seen: HashSet<String> = queue.iter().cloned().collect();
+    let mut pages: BTreeMap<String, SeoPage> = BTreeMap::new();
+
+    while let Some(key) = queue.pop_front() {
+        if pages.len() >= SEO_MAX_PAGES {
+            report.stopped_early = Some(format!("stopped after {SEO_MAX_PAGES} pages"));
+            break;
+        }
+        let url = base.join(&key)?;
+        let (status, headers, body) = seo_fetch(&client, &url).await?;
+        if status == 429 {
+            report.stopped_early = Some(format!("{key} returned HTTP 429"));
+            break;
+        }
+
+        let mut page = SeoPage {
+            status,
+            noindex: headers
+                .get_all("x-robots-tag")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(robots_directives_include_noindex),
+            ..SeoPage::default()
+        };
+        let mut discovered = Vec::new();
+        if (300..400).contains(&status) {
+            if let Some(location) = headers
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                page.location = Some(location.to_string());
+                discovered.push(location.to_string());
+            }
+        } else if status == 200
+            && headers
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        {
+            let html = String::from_utf8_lossy(&body);
+            let signals = scan_html_seo_signals(&html);
+            page.noindex |= signals.noindex;
+            page.canonicals = signals.canonicals;
+            discovered = signals.links;
+        }
+        for href in discovered {
+            if let Some(next) = url
+                .join(&href)
+                .ok()
+                .and_then(|u| seo_same_origin_key(&base, &u))
+            {
+                if seen.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        pages.insert(key, page);
+    }
+    report.pages_checked = pages.len();
+
+    for (key, page) in &pages {
+        if page.status != 200 || !page.noindex {
+            continue;
+        }
+        if !page.canonicals.is_empty() {
+            report.problems.push(format!(
+                "{key} has a canonical link and a noindex directive. Remove the canonical link: it asks search engines to index the URL that noindex excludes."
+            ));
+        }
+        if let Some(agents) = robots_txt_blocking_agents(&robots_groups, key) {
+            report.problems.push(format!(
+                "robots.txt blocks {key} for {agents}, so crawlers never read its noindex directive and can still list the URL. Remove the Disallow rule and keep the noindex."
+            ));
+        }
+    }
+
+    for key in &sitemap_pages {
+        let Some(page) = pages.get(key) else {
+            continue;
+        };
+        if let Some(location) = &page.location {
+            report.problems.push(format!(
+                "The sitemap lists {key}, which redirects to {location}. List the final URL instead."
+            ));
+        } else if page.status != 200 {
+            report.problems.push(format!(
+                "The sitemap lists {key}, which returns HTTP {}. List only public pages that return 200.",
+                page.status
+            ));
+        } else if page.noindex {
+            report.problems.push(format!(
+                "The sitemap lists {key}, which has a noindex directive. Drop it from the sitemap or make the page indexable."
+            ));
+        } else if let Some(agents) = robots_txt_blocking_agents(&robots_groups, key) {
+            report.problems.push(format!(
+                "The sitemap lists {key}, which robots.txt blocks for {agents}."
+            ));
+        } else if let Some(canonical) = page.canonicals.first() {
+            let page_url = base.join(key)?;
+            let canonical_key = page_url.join(canonical).ok().map(|u| seo_path_key(&u));
+            if canonical_key.as_deref() != Some(key.as_str()) {
+                report.problems.push(format!(
+                    "The sitemap lists {key}, but its canonical link points to {canonical}. List the canonical URL instead."
+                ));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+async fn seo_fetch(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), Box<dyn std::error::Error>> {
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|err| format!("GET {url} failed: {err}"))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let mut body = response
+        .bytes()
+        .await
+        .map_err(|err| format!("reading {url} failed: {err}"))?
+        .to_vec();
+    body.truncate(SEO_MAX_BODY_BYTES);
+    Ok((status, headers, body))
+}
+
+/// Path and query of `url`, without the fragment, as the key for one crawled page.
+fn seo_path_key(url: &reqwest::Url) -> String {
+    match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    }
+}
+
+fn seo_same_origin_key(base: &reqwest::Url, url: &reqwest::Url) -> Option<String> {
+    (url.origin() == base.origin()).then(|| seo_path_key(url))
+}
+
+/// Map a URL from `robots.txt` or a sitemap onto the origin under test by keeping its path and
+/// query. The app may build these URLs from `SLABS_PUBLIC_URL`, which names the production host.
+fn seo_rebase(base: &reqwest::Url, raw: &str) -> Option<String> {
+    base.join(raw.trim()).ok().map(|url| seo_path_key(&url))
+}
+
+fn robots_directives_include_noindex(value: &str) -> bool {
+    value
+        .split(|c: char| c == ',' || c == ':' || c.is_whitespace())
+        .map(str::trim)
+        .any(|token| token.eq_ignore_ascii_case("noindex") || token.eq_ignore_ascii_case("none"))
+}
+
+fn scan_html_seo_signals(html: &str) -> HtmlSeoSignals {
+    let mut signals = HtmlSeoSignals::default();
+    for (name, attrs) in html_start_tags(html) {
+        let attr = |key: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        let rel_has = |token: &str| {
+            attr("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case(token))
+            })
+        };
+        match name.as_str() {
+            "meta" => {
+                let robots_meta = attr("name").is_some_and(|n| {
+                    n.eq_ignore_ascii_case("robots") || n.eq_ignore_ascii_case("googlebot")
+                });
+                if robots_meta && attr("content").is_some_and(robots_directives_include_noindex) {
+                    signals.noindex = true;
+                }
+            }
+            "link" if rel_has("canonical") => {
+                if let Some(href) = attr("href") {
+                    signals.canonicals.push(href.trim().to_string());
+                }
+            }
+            "a" if !rel_has("nofollow") && attr("download").is_none() => {
+                if let Some(href) = attr("href") {
+                    let href = href.trim();
+                    let lower = href.to_ascii_lowercase();
+                    let skip = href.is_empty()
+                        || href.starts_with('#')
+                        || ["mailto:", "tel:", "javascript:", "data:"]
+                            .iter()
+                            .any(|scheme| lower.starts_with(scheme));
+                    if !skip {
+                        signals.links.push(href.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    signals
+}
+
+/// Start tags with lowercase names and lowercase attribute names, entity-decoded values. Skips
+/// comments, end tags, declarations, and the contents of `<script>` and `<style>`.
+fn html_start_tags(html: &str) -> Vec<HtmlTag> {
+    let bytes = html.as_bytes();
+    let mut tags = Vec::new();
+    let mut i = 0;
+    while let Some(offset) = html[i..].find('<') {
+        let start = i + offset;
+        let rest = &html[start..];
+        if rest.starts_with("<!--") {
+            i = rest.find("-->").map_or(html.len(), |end| start + end + 3);
+            continue;
+        }
+        if rest.starts_with("</") || rest.starts_with("<!") || rest.starts_with("<?") {
+            i = rest.find('>').map_or(html.len(), |end| start + end + 1);
+            continue;
+        }
+
+        let mut j = start + 1;
+        while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j == start + 1 {
+            i = start + 1;
+            continue;
+        }
+        let name = html[start + 1..j].to_ascii_lowercase();
+        let mut attrs = Vec::new();
+        loop {
+            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] == b'>' {
+                j += 1;
+                break;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'=' | b'>' | b'/')
+            {
+                j += 1;
+            }
+            let attr_name = html[name_start..j].to_ascii_lowercase();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let mut value = String::new();
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let quote = char::from(bytes[j]);
+                    let value_start = j + 1;
+                    let value_end = html[value_start..]
+                        .find(quote)
+                        .map_or(html.len(), |end| value_start + end);
+                    value = decode_html_entities(&html[value_start..value_end]);
+                    j = (value_end + 1).min(html.len());
+                } else {
+                    let value_start = j;
+                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                        j += 1;
+                    }
+                    value = decode_html_entities(&html[value_start..j]);
+                }
+            }
+            if !attr_name.is_empty() {
+                attrs.push((attr_name, value));
+            }
+        }
+        i = j.min(html.len());
+
+        if name == "script" || name == "style" {
+            let close = format!("</{name}");
+            i = html[i..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .map_or(html.len(), |end| i + end);
+        }
+        tags.push((name, attrs));
+    }
+    tags
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let entity = &rest[1..end];
+            let ch = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .map_or_else(
+                        || entity.strip_prefix('#').and_then(|n| n.parse().ok()),
+                        |hex| u32::from_str_radix(hex, 16).ok(),
+                    )
+                    .and_then(char::from_u32),
+            }?;
+            Some((ch, end))
+        });
+        if let Some((ch, end)) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn sitemap_locs(xml: &str) -> Vec<String> {
+    let mut locs = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<loc>") {
+        rest = &rest[start + 5..];
+        let Some(end) = rest.find("</loc>") else {
+            break;
+        };
+        locs.push(decode_html_entities(rest[..end].trim()));
+        rest = &rest[end + 6..];
+    }
+    locs
+}
+
+/// Parse `robots.txt` groups and `Sitemap:` lines as RFC 9309 describes them.
+fn parse_robots_txt(body: &str) -> (Vec<RobotsTxtGroup>, Vec<String>) {
+    let mut groups: Vec<RobotsTxtGroup> = Vec::new();
+    let mut sitemaps = Vec::new();
+    let mut in_rules = true;
+    for line in body.trim_start_matches('\u{feff}').lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "user-agent" => {
+                if in_rules {
+                    groups.push(RobotsTxtGroup {
+                        user_agents: Vec::new(),
+                        rules: Vec::new(),
+                    });
+                    in_rules = false;
+                }
+                if let Some(group) = groups.last_mut() {
+                    group.user_agents.push(value.to_string());
+                }
+            }
+            field @ ("allow" | "disallow") => {
+                in_rules = true;
+                if let Some(group) = groups.last_mut() {
+                    if !value.is_empty() {
+                        group.rules.push((field == "allow", value.to_string()));
+                    }
+                }
+            }
+            "sitemap" => sitemaps.push(value.to_string()),
+            _ => {}
+        }
+    }
+    (groups, sitemaps)
+}
+
+/// The `User-agent` lines of the groups whose rules disallow `path`, or `None` when every group
+/// allows it. The longest matching rule wins, and `Allow` wins a tie.
+fn robots_txt_blocking_agents(groups: &[RobotsTxtGroup], path: &str) -> Option<String> {
+    let blocking: Vec<&RobotsTxtGroup> = groups
+        .iter()
+        .filter(|group| {
+            group
+                .rules
+                .iter()
+                .filter(|(_, pattern)| robots_pattern_matches(pattern, path))
+                .max_by_key(|(allow, pattern)| (pattern.len(), *allow))
+                .is_some_and(|(allow, _)| !allow)
+        })
+        .collect();
+    let first = blocking.first()?;
+    let agents = first
+        .user_agents
+        .iter()
+        .map(|agent| format!("`User-agent: {agent}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(match blocking.len() {
+        1 => agents,
+        n => format!("{agents} and {} other group(s)", n - 1),
+    })
+}
+
+/// RFC 9309 path matching: `*` matches any run of characters and a trailing `$` anchors the end.
+fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
+    let (pattern, anchored) = pattern
+        .strip_suffix('$')
+        .map_or((pattern, false), |p| (p, true));
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = path;
+    for (index, part) in parts.iter().enumerate() {
+        if index == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if index == parts.len() - 1 && anchored {
+            return rest.ends_with(part);
+        } else if let Some(found) = rest.find(part) {
+            rest = &rest[found + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    !anchored || rest.is_empty()
 }
 
 fn list_formal_models(app_dir: &Path) -> Vec<String> {
@@ -15787,5 +16372,181 @@ unsafe_code = "forbid"
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seo_scan_reads_robots_meta_canonical_and_followable_links() {
+        let html = r##"<!DOCTYPE html><html><head>
+            <meta name="robots" content="noindex, follow">
+            <link rel="canonical" href="https://example.com/login">
+            <!-- <a href="/commented-out">x</a> -->
+            <script>const t = '<a href="/inside-script">';</script>
+            </head><body>
+            <a href="/search?q=a&amp;page=2">Search</a>
+            <a href='/single'>Single</a>
+            <a href=/unquoted>Unquoted</a>
+            <a rel="nofollow noopener" href="/go/mon_1">Visit</a>
+            <a href="mailto:hi@example.com">Mail</a>
+            <a href="#main">Skip</a>
+            <a href="/report.csv" download>Download</a>
+            <A HREF="/upper">Upper</A>
+            </body></html>"##;
+        let signals = scan_html_seo_signals(html);
+        assert!(signals.noindex);
+        assert_eq!(signals.canonicals, vec!["https://example.com/login"]);
+        assert_eq!(
+            signals.links,
+            vec!["/search?q=a&page=2", "/single", "/unquoted", "/upper"]
+        );
+
+        let indexable = scan_html_seo_signals(
+            r#"<meta name="robots" content="index, follow, max-image-preview:large">"#,
+        );
+        assert!(!indexable.noindex);
+        assert!(robots_directives_include_noindex("googlebot: noindex"));
+        assert!(robots_directives_include_noindex("none"));
+        assert!(!robots_directives_include_noindex("noarchive, nosnippet"));
+    }
+
+    #[test]
+    fn seo_robots_txt_matching_follows_rfc_9309_precedence() {
+        let (groups, sitemaps) = parse_robots_txt(
+            "\u{feff}# policy\nUser-agent: *\nAllow: /\nDisallow: /monitors\nDisallow: /go/\nAllow: /go/public\nDisallow: /*.json$\n\nUser-agent: GPTBot\nUser-agent: CCBot\nDisallow: /\n\nSitemap: https://example.com/sitemap.xml\n",
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].user_agents, vec!["GPTBot", "CCBot"]);
+        assert_eq!(sitemaps, vec!["https://example.com/sitemap.xml"]);
+
+        let star_only = &groups[..1];
+        assert_eq!(robots_txt_blocking_agents(star_only, "/login"), None);
+        assert_eq!(
+            robots_txt_blocking_agents(star_only, "/monitors/mon_1").as_deref(),
+            Some("`User-agent: *`")
+        );
+        assert_eq!(robots_txt_blocking_agents(star_only, "/go/public"), None);
+        assert!(robots_txt_blocking_agents(star_only, "/go/mon_1").is_some());
+        assert!(robots_txt_blocking_agents(star_only, "/status.json").is_some());
+        assert_eq!(
+            robots_txt_blocking_agents(star_only, "/status.json?x=1"),
+            None
+        );
+        assert_eq!(
+            robots_txt_blocking_agents(&groups, "/login").as_deref(),
+            Some("`User-agent: GPTBot`, `User-agent: CCBot`")
+        );
+        assert_eq!(
+            robots_txt_blocking_agents(&groups, "/monitors").as_deref(),
+            Some("`User-agent: *` and 1 other group(s)")
+        );
+
+        assert!(robots_pattern_matches("/", "/anything"));
+        assert!(robots_pattern_matches("/a*c$", "/abc"));
+        assert!(!robots_pattern_matches("/a*c$", "/abcd"));
+        assert!(robots_pattern_matches("*", "/x"));
+        assert!(!robots_pattern_matches("/admin", "/adm"));
+    }
+
+    #[test]
+    fn seo_sitemap_locs_decode_entities() {
+        let xml = "<urlset><url><loc> https://example.com/a?x=1&amp;y=2 </loc></url><url><loc>https://example.com/b</loc></url></urlset>";
+        assert_eq!(
+            sitemap_locs(xml),
+            vec!["https://example.com/a?x=1&y=2", "https://example.com/b"]
+        );
+        assert_eq!(
+            decode_html_entities("a&#39;b&#x27;c&unknown;d&"),
+            "a'b'c&unknown;d&"
+        );
+    }
+
+    #[tokio::test]
+    async fn seo_check_reports_conflicting_crawler_signals() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        fn page(head: &str, body: &str) -> String {
+            format!("<!DOCTYPE html><html><head><title>t</title>{head}</head><body>{body}</body></html>")
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let noindex = r#"<meta name="robots" content="noindex, nofollow">"#;
+                let (status, extra, content_type, body) = match path.as_str() {
+                    "/" => ("200 OK", "", "text/html", page(
+                        r#"<link rel="canonical" href="https://example.com/">"#,
+                        r#"<a href="/login">Log in</a><a href="/about">About</a><a href="/private">Private</a><a rel="nofollow" href="/go/x">Go</a>"#,
+                    )),
+                    // `/dupe` serves the same page as `/about`, so its canonical link names `/about`.
+                    "/about" | "/dupe" => ("200 OK", "", "text/html", page(
+                        r#"<link rel="canonical" href="https://example.com/about">"#,
+                        "",
+                    )),
+                    "/login" => ("200 OK", "", "text/html", page(
+                        &format!(r#"{noindex}<link rel="canonical" href="https://example.com/login">"#),
+                        "",
+                    )),
+                    "/private" => ("200 OK", "X-Robots-Tag: noindex\r\n", "text/html", page("", "")),
+                    "/moved" => ("308 Permanent Redirect", "Location: /about\r\n", "text/plain", String::new()),
+                    "/robots.txt" => ("200 OK", "", "text/plain",
+                        "User-agent: *\nAllow: /\nDisallow: /private\n\nSitemap: https://example.com/sitemap.xml\n".to_string()),
+                    "/sitemap.xml" => ("200 OK", "", "application/xml", [
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset>",
+                        "<url><loc>https://example.com/</loc></url>",
+                        "<url><loc>https://example.com/about</loc></url>",
+                        "<url><loc>https://example.com/login</loc></url>",
+                        "<url><loc>https://example.com/moved</loc></url>",
+                        "<url><loc>https://example.com/dupe</loc></url>",
+                        "<url><loc>https://example.com/missing</loc></url>",
+                        "</urlset>",
+                    ].concat()),
+                    _ => ("404 Not Found", "", "text/html", page(noindex, "Not found")),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let report = run_seo_consistency_check(&origin).await.unwrap();
+        assert_eq!(report.sitemap_urls_total, 6);
+        assert_eq!(report.sitemap_urls_checked, 6);
+        assert!(report.stopped_early.is_none());
+        assert!(
+            !report.problems.iter().any(|p| p.contains("/go/x")),
+            "nofollow links are not crawled: {:#?}",
+            report.problems
+        );
+        let expected = [
+            "/login has a canonical link and a noindex directive",
+            "robots.txt blocks /private for `User-agent: *`",
+            "The sitemap lists /login, which has a noindex directive",
+            "The sitemap lists /moved, which redirects to /about",
+            "The sitemap lists /dupe, but its canonical link points to https://example.com/about",
+            "The sitemap lists /missing, which returns HTTP 404",
+        ];
+        for needle in expected {
+            assert!(
+                report.problems.iter().any(|p| p.contains(needle)),
+                "missing {needle:?} in {:#?}",
+                report.problems
+            );
+        }
+        assert_eq!(
+            report.problems.len(),
+            expected.len(),
+            "{:#?}",
+            report.problems
+        );
     }
 }
