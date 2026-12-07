@@ -3333,7 +3333,13 @@ fn render_kamal_config(app: &str, db_name: &str) -> String {
 #   the replacement container passes `/health/ready`.
 
 service: {app}
-image: your-registry/{app}
+image: {app}
+
+# Kamal 2.8 and later run this registry on the server and push the image to it
+# over SSH, so no registry account is needed. To push to a hosted registry
+# instead, see https://kamal-deploy.org/docs/configuration/docker-registry/
+registry:
+  server: localhost:5555
 
 # Kamal 2 requires `builder.arch` (use arm64 for ARM servers). Kamal builds
 # from a clean checkout of HEAD, and the build arg records that commit as
@@ -13022,6 +13028,10 @@ ENV SLABS_ENV=development
         assert!(kamal.contains("limit: 1"));
         assert!(kamal.contains("/var/lib/my-app/data:/data"));
         assert!(kamal.contains("LITESTREAM_BUCKET"));
+        // Kamal 2 refuses a config without registry credentials unless the registry is local.
+        assert!(kamal.contains("\nimage: my-app\n"));
+        assert!(kamal.contains("\nregistry:\n  server: localhost:5555\n"));
+        assert!(!kamal.contains("your-registry"));
         assert!(kamal.contains("builder:\n  arch: amd64\n"));
         assert!(kamal.contains("    SLABS_GIT_SHA: \"<%= `git rev-parse HEAD`.strip %>\"\n"));
         // Refuses overwrite without --force, allows with --force
