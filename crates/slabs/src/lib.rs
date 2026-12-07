@@ -169,11 +169,8 @@ impl SlabsApp {
     /// plus any explicitly allowlisted mutation routes while rejecting all other writes with
     /// `403 Forbidden`.
     #[must_use]
-    pub fn with_read_only_mode(mut self, mode: ReadOnlyMode) -> Self {
-        self.router = self.router.layer(axum::middleware::from_fn_with_state(
-            mode,
-            slabs_http::read_only_middleware,
-        ));
+    pub fn with_read_only_mode(self, mode: ReadOnlyMode) -> Self {
+        self.ctx.set_read_only_mode(Some(mode));
         self
     }
 

@@ -2,7 +2,7 @@
 
 Slabs splits configuration into two buckets without adding YAML, TOML, or JSON config files:
 
-1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`.** Set defaults with `AppConfig::with_*` builders so code review, autocomplete, and the Rust compiler verify your settings.
 
 ## Configure application policy in `src/main.rs`
@@ -49,6 +49,7 @@ Available typed builders on `AppConfig`:
 | `with_webhooks_live(bool)` | `webhooks_live` | `false` |
 | `with_webhooks_allow_local(bool)` | `webhooks_allow_local` | `false` |
 | `with_shutdown_timeout_secs(u64)` | `shutdown_timeout_secs` | `15` (bounded HTTP + worker drain on `SIGINT`/`SIGTERM`) |
+| `with_public_dir(path)` | `public_dir` | `./public` (replacement `404.html`, `422.html`, `500.html`, and other `{status}.html` pages) |
 
 To override a single route's payload limit without changing the app-wide cap, call `.max_body_bytes(limit)` directly on `SlabDef` in that slab file.
 

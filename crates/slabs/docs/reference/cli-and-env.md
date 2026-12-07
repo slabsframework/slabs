@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.15.2`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.15.3`.
 
 ## CLI global options
 
@@ -66,7 +66,7 @@ The local verification commands operate directly on the repository without exter
 
 Slabs splits configuration into two buckets without adding YAML or TOML config files:
 
-1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables**: `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`/`PORT`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`** using `AppConfig::with_*` builders on top of `AppConfig::from_env(...)` (while still letting operators override individual values with env vars during incidents):
 
 ```rust
@@ -78,7 +78,7 @@ let config = slabs::AppConfig::from_env("campfire")
     .with_trust_proxy(true);
 ```
 
-Available typed builders on `AppConfig` include `with_bind_addr`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, and `with_shutdown_timeout_secs`.
+Available typed builders on `AppConfig` include `with_bind_addr`, `with_theme`, `with_cookie_secure`, `with_csrf_enforce`, `with_trust_proxy`, `with_cors_origins`, `with_max_body_bytes`, `with_max_blob_bytes`, `with_job_concurrency`, `with_job_poll_interval_ms`, `with_job_retention_days`, `with_slow_request_ms`, `with_slow_job_ms`, `with_incident_stale_days`, `with_webhooks_live`, `with_webhooks_allow_local`, `with_shutdown_timeout_secs`, and `with_public_dir`.
 
 ### Unknown `SLABS_*` environment variable detection
 
@@ -103,6 +103,7 @@ Available typed builders on `AppConfig` include `with_bind_addr`, `with_theme`, 
 | `SLABS_PREVIOUS_SECRET_KEYS` | Unset | Optional comma-separated previous signing keys accepted during HMAC verification (`verify_with_domain`, `verify_token`, flash cookies, and CSRF tokens) for zero-downtime key rotation. Each entry must be at least 32 bytes in `staging` and `production`. |
 | `SLABS_STORAGE_DIR` | `./storage/{app_name}` | Local filesystem root for `StorageBackend::Local`. |
 | `SLABS_ASSETS_DIR` | `./assets` (or `./examples/{app_name}/assets`) | Directory scanned at boot by `Assets::from_dir`. |
+| `SLABS_PUBLIC_DIR` | `./public` | Directory of replacement static error pages. `404.html`, `422.html`, `500.html`, or any other `{status}.html` replaces the built-in page for that status. `500.html` also covers other 5xx responses that have no file of their own. Missing files use the built-in pages. Override in code with `AppConfig::with_public_dir`. |
 | `SLABS_JOB_POLL_MS` | `500` | Background job worker poll interval in milliseconds (minimum `50`). |
 | `SLABS_JOB_CONCURRENCY` | `4` | Maximum concurrent background job worker tasks (minimum `1`). |
 | `SLABS_JOB_RETENTION_DAYS` | `7` | Days completed (`status = 'done'`) rows in `slabs_jobs` are retained before automatic hourly housekeeping purges them. Set to `0` to disable pruning. Pending, running, and dead-letter jobs are never purged. |

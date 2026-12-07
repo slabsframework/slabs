@@ -238,6 +238,7 @@
             <h3>Server-rendered pages without Node.js</h3>
             <ul class="cap-list">
               <li>Axum 0.8 routing, compile-time <code>routes::*</code> URL builders, structured <code>SlabJson</code>/<code>SlabForm</code>/<code>SlabQuery</code> extractors, and <code>HtmlOrJson</code>.</li>
+              <li>Static browser error pages you replace by editing <code>public/404.html</code>, <code>public/422.html</code>, and <code>public/500.html</code>.</li>
               <li>Compile-time <code>maud!</code> templates, <code>html::Page</code> automatic system light/dark themes, zero-vendor <code>Page::bare</code> with granular toggles, and safe <code>html::render_markdown</code>.</li>
               <li>Vendored Basecoat UI, HTMX 2, Idiomorph, Alpine.js 3, and standalone Tailwind CSS v4 (or <code>--css plain</code>).</li>
             </ul>
@@ -453,11 +454,11 @@
         app.<span class="hl-func">post_json_with_cookie</span>(
             &amp;<span class="hl-keyword">crate</span>::routes::cards::<span class="hl-func">create_card</span>(<span class="hl-string">"brd_1"</span>),
             &amp;cookie,
-            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.2"</span> }),
+            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.15.3"</span> }),
         )
         .<span class="hl-keyword">await</span>
         .<span class="hl-func">assert_created</span>()
-        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.2"</span>);
+        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.15.3"</span>);
 
         <span class="hl-comment">// Catch accidental full table scans inside co-located tests</span>
         <span class="hl-keyword">let</span> plan = app.ctx.db

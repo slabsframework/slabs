@@ -2282,7 +2282,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slabs-assets"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "bytes",
  "hex",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-auth"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "argon2",
  "axum-extra",
@@ -2315,11 +2315,11 @@ dependencies = [
 
 [[package]]
 name = "slabs-build"
-version = "0.15.2"
+version = "0.15.3"
 
 [[package]]
 name = "slabs-cache"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "chrono",
  "serde",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-cli"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "clap",
  "reqwest",
@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-core"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "chrono",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-db"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "chrono",
  "serde",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-framework"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "serde_json",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-html"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "axum-extra",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-http"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "chrono",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-jobs"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-mail"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "chrono",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-realtime"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-storage"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "bytes",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-test"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "axum-extra",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "slabs-webhooks"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "axum",
  "chrono",

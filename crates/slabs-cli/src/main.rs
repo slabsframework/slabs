@@ -2458,7 +2458,8 @@ ARG LITESTREAM_VERSION=v0.3.13
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
-{tailwind_build_step}RUN cargo build --release --locked \
+{tailwind_build_step}RUN mkdir -p /app/public \
+    && cargo build --release --locked \
     && strip /app/target/release/{name}
 
 FROM debian:bookworm-slim AS runtime
@@ -2472,8 +2473,9 @@ COPY --from=builder /usr/local/bin/litestream /usr/local/bin/litestream
 COPY --from=builder /app/litestream.yml /etc/litestream.yml
 COPY --from=builder /app/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=builder --chown=root:root /app/assets /app/assets
+COPY --from=builder --chown=root:root /app/public /app/public
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
-    && chmod -R a-w /app/assets \
+    && chmod -R a-w /app/assets /app/public \
     && mkdir -p /data /data/storage \
     && chown -R slabs:slabs /data
 
@@ -2488,6 +2490,7 @@ ENV PORT=3000
 ENV DATABASE_URL=sqlite:///data/{name}.db?mode=rwc
 ENV SLABS_STORAGE_DIR=/data/storage
 ENV SLABS_ASSETS_DIR=/app/assets
+ENV SLABS_PUBLIC_DIR=/app/public
 ENV SLABS_LOG_FORMAT=json
 ENV SLABS_GIT_SHA=${{SLABS_GIT_SHA}}
 EXPOSE 3000
@@ -2668,6 +2671,7 @@ jobs:
 - Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `verify-model`, `build-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
 - Browser support: essential interactions use Baseline Widely Available features. Newer capabilities require feature detection and a usable fallback; honor an explicit application browser policy. Read `.agents/skills/build-ui/SKILL.md` for UI recipes and verify keyboard, focus, form errors, and reduced motion.
 - Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, `slabs verify model` (when formal models exist), and `slabs verify ui` (after UI changes) before finishing changes.
+- Browser error pages are the static files `public/404.html`, `public/422.html`, and `public/500.html`. Edit a file to customize that page. Add `public/403.html` (or any other status) to override that code. `public/500.html` also covers other 5xx responses that have no file of their own. Delete a file to restore the built-in page.
 "
     );
 
@@ -2694,6 +2698,10 @@ jobs:
         }
     }
     fs::write(dir.join("assets/icon.svg"), icon_svg)?;
+    fs::create_dir_all(dir.join("public"))?;
+    fs::write(dir.join("public/404.html"), ERROR_PAGE_404)?;
+    fs::write(dir.join("public/422.html"), ERROR_PAGE_422)?;
+    fs::write(dir.join("public/500.html"), ERROR_PAGE_500)?;
     fs::write(dir.join("Dockerfile"), dockerfile)?;
     let entrypoint_path = dir.join("docker-entrypoint.sh");
     fs::write(&entrypoint_path, entrypoint_sh)?;
@@ -2710,6 +2718,10 @@ jobs:
 
     Ok(())
 }
+
+const ERROR_PAGE_404: &str = include_str!("../templates/errors/404.html");
+const ERROR_PAGE_422: &str = include_str!("../templates/errors/422.html");
+const ERROR_PAGE_500: &str = include_str!("../templates/errors/500.html");
 
 const BUNDLED_SKILLS: &[(&str, &str)] = &[
     ("add-slab", SKILL_ADD_SLAB),
@@ -11899,6 +11911,11 @@ ENV SLABS_ENV=development
             "/usr/local/bin/tailwindcss -i /app/assets/input.css -o /app/assets/styles/app.css --minify"
         ));
         assert!(dockerfile.contains("ENV SLABS_ENV=production"));
+        assert!(
+            dockerfile.contains("COPY --from=builder --chown=root:root /app/public /app/public")
+        );
+        assert!(dockerfile.contains("chmod -R a-w /app/assets /app/public"));
+        assert!(dockerfile.contains("ENV SLABS_PUBLIC_DIR=/app/public"));
         assert!(dockerfile.contains("ENV SLABS_COOKIE_SECURE=true"));
         assert!(dockerfile.contains("ENV SLABS_TRUST_PROXY=true"));
         assert!(dockerfile.contains("/health/ready"));
@@ -11937,6 +11954,15 @@ ENV SLABS_ENV=development
         let agents_md = fs::read_to_string(app_dir.join("AGENTS.md")).unwrap();
         assert!(agents_md.contains(".agents/skills/"));
         assert!(agents_md.contains(".claude/skills"));
+        assert!(agents_md.contains("public/404.html"));
+
+        let not_found_page = fs::read_to_string(app_dir.join("public/404.html")).unwrap();
+        assert!(not_found_page.contains("Page not found"));
+        assert!(not_found_page.contains("public/404.html"));
+        let unprocessable_page = fs::read_to_string(app_dir.join("public/422.html")).unwrap();
+        assert!(unprocessable_page.contains("This couldn't be processed"));
+        let server_page = fs::read_to_string(app_dir.join("public/500.html")).unwrap();
+        assert!(server_page.contains("Something went wrong on our side"));
 
         #[cfg(unix)]
         {

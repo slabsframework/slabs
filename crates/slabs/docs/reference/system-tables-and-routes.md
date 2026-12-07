@@ -71,13 +71,15 @@ Individual sweep failures are logged via `tracing::error!` without aborting the 
 9. `X-Frame-Options: SAMEORIGIN` is set if absent.
 10. `X-Content-Type-Options: nosniff` is set if absent.
 11. `CompressionLayer` compresses responses with gzip and brotli (`br`).
-12. `csrf_middleware` (`route_layer`) enforces Fetch Metadata (`Sec-Fetch-Site: cross-site`) and `Origin` checks on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `SLABS_CSRF_ENFORCE=true`. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
-13. `metrics_middleware` (`route_layer`) records per-route request counts, 5xx counts, latency histograms, `slab_file`-tagged `tracing` logs, and `http_5xx`, `panic`, and `slow_request` incidents in `slabs_incidents`.
-14. Per-slab `RequestBodyLimitLayer` and `DefaultBodyLimit` enforce each slab's `SlabDef::max_body_bytes(limit)` override when set, falling back to `SLABS_MAX_BODY_BYTES` (default 4 MiB) on slabs without an override and on built-in routes.
+12. Static error pages replace an empty, `text/plain`, or JSON 4xx/5xx body with self-contained HTML when `Accept` prefers `text/html` (excluding non-boosted HTMX fragment requests; `HEAD` keeps an empty body). Built-in pages are embedded in the binary. `public/{status}.html` (directory `SLABS_PUBLIC_DIR`, default `./public`) replaces that status, and `public/500.html` also covers other 5xx codes without their own file; in `development`, files are read on error without restarting. Responses that are already `text/html` are left alone. Requests with `Accept: application/json` or no `Accept` header keep the JSON body. Replaced pages set `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`, and `Vary: Accept`.
+13. Opt-in `ReadOnlyMode` (via `SlabsApp::with_read_only_mode` or `ctx.set_read_only_mode`) rejects non-allowlisted mutations with `403 Forbidden` inside the error-page and security-header layers.
+14. `csrf_middleware` (`route_layer`) enforces Fetch Metadata (`Sec-Fetch-Site: cross-site`) and `Origin` checks on cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests when `SLABS_CSRF_ENFORCE=true`. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
+15. `metrics_middleware` (`route_layer`) records per-route request counts, 5xx counts, latency histograms, `slab_file`-tagged `tracing` logs, and `http_5xx`, `panic`, and `slow_request` incidents in `slabs_incidents`.
+16. Per-slab `RequestBodyLimitLayer` and `DefaultBodyLimit` enforce each slab's `SlabDef::max_body_bytes(limit)` override when set, falling back to `SLABS_MAX_BODY_BYTES` (default 4 MiB) on slabs without an override and on built-in routes.
 
 ## `SlabError` HTTP mapping
 
-Every slab returns `SlabResult<T>` (`Result<T, SlabError>`). `SlabError::into_response` serializes a JSON object with `error` and `message` fields:
+Every slab returns `SlabResult<T>` (`Result<T, SlabError>`). `SlabError::into_response` serializes a JSON object with `error` and `message` fields. When the request `Accept` header prefers `text/html`, the static error page middleware replaces that JSON with HTML. Render field errors yourself with `form_error_response` or `form_error_retarget` so they stay `text/html` and are not replaced.
 
 | Variant | HTTP status | JSON `error` field | Extra headers or fields |
 | --- | --- | --- | --- |

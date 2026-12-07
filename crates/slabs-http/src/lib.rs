@@ -13,6 +13,7 @@
 //!   - Dev/test only (`env.is_dev_or_test()`): `GET /_slabs/manifest`, `GET /_slabs/openapi.json`, and `GET /_slabs/mail`.
 //!   - `GET /_slabs/vendor/{*path}`: serves embedded `basecoat.min.css` (with `@view-transition { navigation: auto; }`), `basecoat.min.js`, `htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`, `alpine.min.js`, and `sw-register.js` with `ETag` and `Cache-Control: public, max-age=86400`.
 //!   - `GET /assets/{hash}/{*path}`: serves content-hashed static files from `ctx.assets` with `Cache-Control: public, max-age=31536000, immutable` and a sandbox CSP on SVG/HTML/XHTML assets.
+//!   - Static HTML error pages for browser `Accept: text/html` responses (404, 422, 500, and the other statuses `SlabError` returns). `public/{status}.html` replaces a built-in page; `public/500.html` also covers other 5xx responses. JSON clients and responses that are already `text/html` are unchanged.
 //!
 //! # Agent invariants
 //!
@@ -87,7 +88,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -99,6 +100,8 @@ use tower_http::{
     set_header::SetResponseHeaderLayer,
     trace::TraceLayer,
 };
+
+mod error_pages;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -673,6 +676,8 @@ pub struct AppCtx {
     pub incidents: Incidents,
     http_client: Arc<OnceLock<reqwest::Client>>,
     draining: Arc<AtomicBool>,
+    has_read_only_mode: Arc<AtomicBool>,
+    read_only_mode: Arc<RwLock<Option<ReadOnlyMode>>>,
     metrics: Arc<HttpMetrics>,
 }
 
@@ -749,6 +754,8 @@ impl AppCtx {
             incidents,
             http_client: Arc::new(OnceLock::new()),
             draining: Arc::new(AtomicBool::new(false)),
+            has_read_only_mode: Arc::new(AtomicBool::new(false)),
+            read_only_mode: Arc::new(RwLock::new(None)),
             metrics: Arc::new(HttpMetrics::default()),
         })
     }
@@ -774,6 +781,37 @@ impl AppCtx {
     #[must_use]
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Enable, replace, or clear a [`ReadOnlyMode`] policy enforced inside [`build_router`].
+    ///
+    /// Prefer calling `SlabsApp::with_read_only_mode(mode)` during startup. Rejections run inside
+    /// the static error-page, security-header, tracing, and compression middleware stack.
+    pub fn set_read_only_mode(&self, mode: Option<ReadOnlyMode>) {
+        let enabled = mode.is_some();
+        let mut guard = self
+            .read_only_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = mode;
+        drop(guard);
+        self.has_read_only_mode.store(enabled, Ordering::Release);
+    }
+
+    fn check_read_only(&self, method: &Method, path: &str) -> Option<String> {
+        if !self.has_read_only_mode.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self
+            .read_only_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mode = guard.as_ref()?;
+        if mode.allows(method, path) {
+            None
+        } else {
+            Some(mode.rejection_message().to_owned())
+        }
     }
 
     /// Runs one pass of automatic system-table maintenance, sweeping expired sessions,
@@ -1545,6 +1583,8 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         skip_routes: Arc::new(skip_csrf_routes),
     };
 
+    let read_only_ctx = ctx.clone();
+    let error_pages = error_pages::ErrorPages::load(&ctx.config.public_dir, ctx.config.env);
     let mut app = router
         .route_layer(middleware::from_fn_with_state(
             state_ctx,
@@ -1552,6 +1592,14 @@ pub fn build_router(ctx: AppCtx, slabs: Vec<SlabDef>, jobs: &[JobDef]) -> Router
         ))
         .route_layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
         .with_state(ctx)
+        .layer(middleware::from_fn_with_state(
+            read_only_ctx,
+            app_read_only_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            error_pages,
+            error_pages::error_page_middleware,
+        ))
         .layer(CompressionLayer::new())
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -2821,6 +2869,20 @@ fn normalize_read_only_path(path: &str) -> &str {
     }
 }
 
+async fn app_read_only_middleware(State(ctx): State<AppCtx>, req: Request, next: Next) -> Response {
+    if let Some(message) = ctx.check_read_only(req.method(), req.uri().path()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "read_only",
+                "message": message,
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 /// Axum middleware enforcing a [`ReadOnlyMode`] policy across a router.
 ///
 /// Prefer attaching via `SlabsApp::with_read_only_mode(mode)` or
@@ -2906,6 +2968,299 @@ mod tests {
             let (status, _, _) = send(&dev_router, req).await;
             assert_eq!(status, StatusCode::OK, "{path} must be 200 in test");
         }
+    }
+
+    #[tokio::test]
+    async fn browser_errors_use_static_pages_and_json_clients_keep_json() {
+        async fn boom() -> &'static str {
+            panic!("boom in room handler")
+        }
+
+        async fn html_validation() -> Response {
+            let mut response = (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "<p id=\"field-error\">Name is required</p>",
+            )
+                .into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            response
+        }
+
+        async fn limited() -> SlabResult<&'static str> {
+            Err(SlabError::too_many_requests(12, "slow down"))
+        }
+
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_error_pages"));
+        let ctx = test_ctx(cfg).await;
+        let router = build_router(
+            ctx,
+            vec![
+                SlabDef::get("/rooms/{room_id}", boom).name("rooms::boom"),
+                SlabDef::post("/rooms", html_validation).name("rooms::validate"),
+                SlabDef::get("/limited", limited).name("rooms::limited"),
+            ],
+            &[],
+        );
+
+        let (status, headers, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/missing")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(body.contains("Page not found"));
+        assert!(body.contains("<p class=\"code\">404</p>"));
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/missing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("Page not found"));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/missing")
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("<html"));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/rooms/room_1")
+                .header(
+                    header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("Something went wrong on our side"));
+        assert!(!body.contains("boom in room handler"));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/rooms/room_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let panic_body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(panic_body["error"], "internal_error");
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .method("POST")
+                .uri("/rooms")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("Name is required"));
+        assert!(!body.contains("This couldn't be processed"));
+
+        let (status, headers, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/limited")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("12")
+        );
+        assert!(body.contains("Too many requests"));
+        assert!(!body.contains("slow down"));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .method("POST")
+                .uri("/rooms/room_1")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body.contains("That action isn't available"));
+
+        let (status, headers, body) = send(
+            &router,
+            http::Request::builder()
+                .method("HEAD")
+                .uri("/missing")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(body, "");
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/limited")
+                .header(header::ACCEPT, "text/html")
+                .header("hx-request", "true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(!body.contains("<!DOCTYPE html>"));
+        assert!(body.contains("slow down"));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/limited")
+                .header(header::ACCEPT, "text/html")
+                .header("hx-request", "true")
+                .header("hx-boosted", "true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(body.contains("Too many requests"));
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_serves_html_error_page_for_browsers_and_json_for_apis() {
+        async fn create() -> SlabResult<&'static str> {
+            Ok("created")
+        }
+
+        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_ro_error_pages"));
+        let ctx = test_ctx(cfg).await;
+        let router = build_router(
+            ctx.clone(),
+            vec![SlabDef::post("/items", create).name("items::create")],
+            &[],
+        );
+        ctx.set_read_only_mode(Some(ReadOnlyMode::new().message("Demo mode is read-only")));
+
+        let (status, headers, body) = send(
+            &router,
+            http::Request::builder()
+                .method("POST")
+                .uri("/items")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(body.contains("You don't have access"));
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .method("POST")
+                .uri("/items")
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["error"], "read_only");
+    }
+
+    #[tokio::test]
+    async fn public_dir_replaces_a_single_static_error_page() {
+        let dir =
+            std::env::temp_dir().join(format!("slabs-http-public-{}", slabs_core::id::new("pub")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("404.html"), "<p>Custom missing page</p>").unwrap();
+
+        let mut cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/slabs_http_public_pages"));
+        cfg.public_dir = dir.clone();
+        let ctx = test_ctx(cfg).await;
+        let router = build_router(ctx, vec![], &[]);
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/missing")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "<p>Custom missing page</p>");
+
+        let (status, _, body) = send(
+            &router,
+            http::Request::builder()
+                .uri("/missing")
+                .header(header::ACCEPT, "application/json, text/html;q=0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("Custom missing page"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

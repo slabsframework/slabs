@@ -4,11 +4,17 @@ All notable changes to Slabs are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.15.3] - 2026-12-06
 
 ### Added
 
+- **Static browser error pages (`slabs-http`, `slabs-framework`, `slabs-cli`):** Browser requests that prefer `text/html` now receive a self-contained HTML page for 4xx and 5xx responses, including unmatched routes, `ReadOnlyMode` rejections, and panics (`HEAD` returns headers with an empty body). JSON clients, non-boosted HTMX fragment requests, and slabs that already return `text/html` keep their original body. Replace any page by adding `public/{status}.html` (`SLABS_PUBLIC_DIR`); `public/500.html` also covers other 5xx responses, and edits reload live on error in `development`. `slabs new app` writes `public/404.html`, `public/422.html`, and `public/500.html` and copies `/app/public` read-only into the generated `Dockerfile`.
+- **Browser-aware UI guidance and behavioral evaluations (`slabs-cli`, `skills/`, `evals/ui/`):** Added the eighth framework-owned skill (`skills/build-ui/SKILL.md` with offline `references/` recipes for browser support, dialogs, forms, live updates, navigation, and tables), upgraded `verify-ui` and the starter Bombadil spec (`crates/slabs-cli/templates/bombadil-app.ts`) with observable dialog naming, error-reference, and built-in 500 checks, and added a zero-Node UI evaluation harness under `evals/ui/`.
 - **`slabs check` rejects `ADD COLUMN` foreign keys with a non-NULL default (`slabs-cli`):** SQLite 3.46 aborts `ALTER TABLE ... ADD COLUMN ... REFERENCES ... DEFAULT` when the table already has rows and foreign keys are on. An empty test database accepts it, so the failure shows up as a deploy crash loop. The `sqlite-add-column-fk` error tells you to add the column with `NOT NULL DEFAULT` and no `REFERENCES`, or to add a nullable column and backfill it.
+
+### Changed
+
+- **GitHub organization transfer (`slabsframework`):** Updated repository, documentation, and homepage links to `slabsframework/slabs` and `slabsframework/reference-apps`.
 
 ### Fixed
 

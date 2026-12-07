@@ -40,6 +40,7 @@
 //! - `SLABS_PREVIOUS_SECRET_KEYS`: optional comma-separated previous signing keys accepted during verification for zero-downtime key rotation (each >= 32 bytes in staging/production).
 //! - `SLABS_STORAGE_DIR`: local blob directory. Defaults to `"./storage/{app_name}"`.
 //! - `SLABS_ASSETS_DIR`: static assets directory. Defaults to `"./assets"` when present, otherwise `"./examples/{app_name}/assets"`.
+//! - `SLABS_PUBLIC_DIR`: directory of replacement static error pages (`404.html`, `422.html`, `500.html`, or any other `{status}.html`). Defaults to `"./public"`. Missing files use the built-in pages.
 //! - `SLABS_JOB_POLL_MS`: background worker poll interval in milliseconds. Defaults to `500`.
 //! - `SLABS_JOB_CONCURRENCY`: maximum concurrent background jobs. Defaults to `4`.
 //! - `SLABS_JOB_RETENTION_DAYS`: number of days completed background jobs are kept before automatic housekeeping purges them (`0` disables pruning). Defaults to `7`.
@@ -781,6 +782,11 @@ pub struct AppConfig {
     pub storage_dir: PathBuf,
     /// Directory containing static assets such as CSS and JS files (`SLABS_ASSETS_DIR`).
     pub assets_dir: PathBuf,
+    /// Directory of replacement static HTML error pages (`SLABS_PUBLIC_DIR`, default `./public`).
+    ///
+    /// A file named `{status}.html`, such as `404.html` or `500.html`, replaces the built-in page
+    /// for that status. `500.html` also covers other 5xx responses that do not have their own file.
+    pub public_dir: PathBuf,
     /// Polling interval in milliseconds for the background job worker (`SLABS_JOB_POLL_MS`, default `500`).
     pub job_poll_interval_ms: u64,
     /// Maximum number of background jobs executed concurrently (`SLABS_JOB_CONCURRENCY`, default `4`).
@@ -854,6 +860,7 @@ impl fmt::Debug for AppConfig {
             .field("previous_secret_keys", &redacted_previous_keys)
             .field("storage_dir", &self.storage_dir)
             .field("assets_dir", &self.assets_dir)
+            .field("public_dir", &self.public_dir)
             .field("job_poll_interval_ms", &self.job_poll_interval_ms)
             .field("job_concurrency", &self.job_concurrency)
             .field("job_retention_days", &self.job_retention_days)
@@ -909,6 +916,7 @@ impl AppConfig {
         "SLABS_MAX_BODY_BYTES",
         "SLABS_METRICS_TOKEN",
         "SLABS_PREVIOUS_SECRET_KEYS",
+        "SLABS_PUBLIC_DIR",
         "SLABS_RESEND_API_KEY",
         "SLABS_RESEND_URL",
         "SLABS_RUN_JOB",
@@ -1075,6 +1083,8 @@ impl AppConfig {
                 },
                 PathBuf::from,
             ),
+            public_dir: std::env::var("SLABS_PUBLIC_DIR")
+                .map_or_else(|_| PathBuf::from("./public"), PathBuf::from),
             job_poll_interval_ms: std::env::var("SLABS_JOB_POLL_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1148,6 +1158,7 @@ impl AppConfig {
             database_url: "sqlite::memory:".into(),
             secret_key: "test-only-slabs-secret-key-at-least-32-bytes-long!".into(),
             previous_secret_keys: Vec::new(),
+            public_dir: storage_dir.join("public"),
             storage_dir,
             assets_dir,
             job_poll_interval_ms: 50,
@@ -1291,6 +1302,13 @@ impl AppConfig {
     #[must_use]
     pub fn with_webhooks_allow_local(mut self, webhooks_allow_local: bool) -> Self {
         self.webhooks_allow_local = webhooks_allow_local;
+        self
+    }
+
+    /// Override the directory of replacement static error pages (`public/{status}.html`).
+    #[must_use]
+    pub fn with_public_dir(mut self, public_dir: impl Into<PathBuf>) -> Self {
+        self.public_dir = public_dir.into();
         self
     }
 
