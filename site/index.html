@@ -79,7 +79,7 @@
         "applicationCategory": "DeveloperApplication",
         "applicationSubCategory": "Web Framework",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.19.0",
+        "softwareVersion": "0.20.0",
         "url": "https://slabsframework.github.io/slabs/",
         "downloadUrl": "https://crates.io/crates/slabs-framework",
         "installUrl": "https://crates.io/crates/slabs-cli",
@@ -110,7 +110,7 @@
         "programmingLanguage": "Rust",
         "runtimePlatform": "Rust 1.94+",
         "license": "https://opensource.org/licenses/MIT",
-        "version": "0.19.0",
+        "version": "0.20.0",
         "author": {
           "@id": "https://slabsframework.github.io/slabs/#author"
         }
@@ -371,7 +371,7 @@
               <li>Static browser error pages you replace by editing <code>public/404.html</code>, <code>public/422.html</code>, and <code>public/500.html</code>.</li>
               <li>Compile-time <code>maud!</code> templates, <code>html::Page</code> automatic system light/dark themes, zero-vendor <code>Page::bare</code> with granular toggles, and safe <code>html::render_markdown</code>.</li>
               <li>Vendored Basecoat UI, HTMX 2, Idiomorph, Alpine.js 3, and standalone Tailwind CSS v4 (or <code>--css plain</code>).</li>
-              <li>Canonical, robots, and icon tags on <code>html::Page</code>, <code>json_ld</code> structured data, and <code>Sitemap</code> and <code>RobotsTxt</code> builders that <code>slabs verify ui</code> checks for conflicting crawler signals.</li>
+              <li>Canonical, robots (with automatic noindex/canonical conflict prevention), and icon tags on <code>html::Page</code>, <code>slabs::json_ld</code> structured data, and <code>slabs::Sitemap</code>.</li>
             </ul>
             <div class="cap-crates">
               <span class="crate-tag">slabs-http</span>
@@ -398,8 +398,8 @@
             <p class="cap-kicker">Security and auth</p>
             <h3>Fail-closed defaults and explicit guards</h3>
             <ul class="cap-list">
-              <li>Async Argon2id hashing, <code>__Host-slabs_session</code> cookies, 6-character magic links, and Bearer tokens.</li>
-              <li>Signed URLs and cookies, AES-256-GCM encryption, fail-closed Fetch Metadata CSRF with per-action tokens, opt-in CORS, and per-key rate limiting.</li>
+              <li>Async Argon2id hashing, <code>__Host-slabs_session</code> cookies, 6-character magic links, and scoped transactional Bearer tokens.</li>
+              <li>Signed URLs and cookies, AES-256-GCM encryption, fail-closed Fetch Metadata CSRF with form &amp; HTMX header action tokens, opt-in CORS, and namespaced rate limiting.</li>
               <li><code>unsafe_code = "forbid"</code>, SSRF-hardened <code>ctx.http_client()</code>, and static <code>possible-idor</code> route scans in <code>slabs check</code>.</li>
             </ul>
             <div class="cap-crates">
@@ -429,7 +429,7 @@
             <p class="cap-kicker">Operations and incidents</p>
             <h3>Built-in observability and deploy templates</h3>
             <ul class="cap-list">
-              <li><code>slabs_incidents</code> active failures inbox with <code>repro_test</code> skeletons, webhook &amp; email alerts, automatic secret redaction, and <code>slabs incidents</code> CLI.</li>
+              <li><code>slabs_incidents</code> active failures inbox with <code>repro_test</code> skeletons, signed webhook alerts, automatic secret redaction, and <code>slabs incidents</code> CLI.</li>
               <li><code>GET /_slabs/metrics</code> per-route latency histograms (<code>p50</code>, <code>p95</code>, <code>p99</code>, <code>max</code>) and <code>GET /health/ready</code>.</li>
               <li>Hourly automatic housekeeping plus <code>cargo-chef</code>, Litestream, Kamal, Fly.io, and VPS templates, with a GitHub Actions workflow that builds Fly.io images in CI.</li>
             </ul>
@@ -443,9 +443,9 @@
             <p class="cap-kicker cap-kicker-blue">AI agent workflows</p>
             <h3>First-class tooling for coding agents</h3>
             <ul class="cap-list">
-              <li>Bundled <code>AGENTS.md</code> and eight skills in <code>.agents/skills/</code> with a <code>.claude/skills</code> symlink and <code>slabs skills sync</code>.</li>
+              <li>Bundled <code>AGENTS.md</code> and seven skills in <code>.agents/skills/</code> with a <code>.claude/skills</code> symlink and <code>slabs skills sync</code>.</li>
               <li>Offline UI recipes for accessible forms, dialogs, navigation, tables, and live updates, with explicit browser fallbacks and no npm installer.</li>
-              <li>Strict <code>clippy.toml</code> guardrails, <code>slabs check --changed</code>, <code>slabs manifest --diff</code>, <code>slabs verify ui</code> (Bombadil), <code>slabs verify model</code> (Stateright), and offline <code>slabs docs read</code>.</li>
+              <li>Strict <code>clippy.toml</code> guardrails, <code>slabs check --changed</code>, <code>slabs manifest --diff</code>, <code>slabs verify ui</code> (Bombadil), and offline <code>slabs docs read</code>.</li>
             </ul>
             <div class="cap-crates">
               <span class="crate-tag">slabs-cli</span>
@@ -585,11 +585,11 @@
         app.<span class="hl-func">post_json_with_cookie</span>(
             &amp;<span class="hl-keyword">crate</span>::routes::cards::<span class="hl-func">create_card</span>(<span class="hl-string">"brd_1"</span>),
             &amp;cookie,
-            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.19.0"</span> }),
+            &amp;serde_json::<span class="hl-func">json!</span>({ <span class="hl-string">"title"</span>: <span class="hl-string">"Ship v0.20.0"</span> }),
         )
         .<span class="hl-keyword">await</span>
         .<span class="hl-func">assert_created</span>()
-        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.19.0"</span>);
+        .<span class="hl-func">assert_contains</span>(<span class="hl-string">"Ship v0.20.0"</span>);
 
         <span class="hl-comment">// Catch accidental full table scans inside co-located tests</span>
         <span class="hl-keyword">let</span> plan = app.ctx.db
@@ -985,7 +985,7 @@
               </tr>
               <tr>
                 <th scope="row">Parallel AI agents</th>
-                <td>Conflict-free parallel slabs, co-located tests, 8 bundled skills, offline <code>slabs docs read</code></td>
+                <td>Conflict-free parallel slabs, co-located tests, 7 bundled skills, offline <code>slabs docs read</code></td>
                 <td>No built-in agent guardrails or conventions</td>
                 <td>Frequent merge conflicts in shared models and routes</td>
                 <td>High context overhead across client/server layers</td>
@@ -1045,7 +1045,7 @@
           <article class="faq-item">
             <h3>How does Slabs support AI coding agents like Claude Code, Codex, and Cursor?</h3>
             <p>
-              Every project generated by <code>slabs new app</code> ships root <code>AGENTS.md</code> rules, eight Agent Skills in <code>.agents/skills/</code> (symlinked to <code>.claude/skills</code>), strict Clippy and security guardrails in <code>slabs check</code>, offline version-matched docs via <code>slabs docs read</code>, and isolated parallel slab tests.
+              Every project generated by <code>slabs new app</code> ships root <code>AGENTS.md</code> rules, seven Agent Skills in <code>.agents/skills/</code> (symlinked to <code>.claude/skills</code>), strict Clippy and security guardrails in <code>slabs check</code>, offline version-matched docs via <code>slabs docs read</code>, and isolated parallel slab tests.
             </p>
           </article>
 
@@ -1066,7 +1066,7 @@
         <img class="footer-mark" src="assets/slabs-mark.svg" alt="Slabs mark" width="30" height="30">
         <div>
           <p class="footer-brand-title">Slabs</p>
-          <p class="footer-brand-meta">Full-stack Rust web framework (v0.19.0). Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
+          <p class="footer-brand-meta">Full-stack Rust web framework (v0.20.0). Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
         </div>
       </div>
 

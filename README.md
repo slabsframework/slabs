@@ -49,13 +49,13 @@ slabs dev
 | **Auth & Security** | [Argon2id hashing, `__Host-slabs_session` cookies, magic links, Bearer tokens, Fetch Metadata CSRF, and rate limits](https://slabsframework.github.io/slabs/docs/security/authentication.html) on `AppCtx`, with `unsafe_code = "forbid"` |
 | **Jobs & Real-time** | [Stateright-verified SQLite background jobs](https://slabsframework.github.io/slabs/docs/digging-deeper/transactions-and-jobs.html) with `enqueue_in_tx`, auto-discovered schedules, streaming blob storage, HMAC webhooks, [SSE, and WebSockets with presence](https://slabsframework.github.io/slabs/docs/basics/realtime.html) |
 | **Operations** | [Active incident tracking (`slabs_incidents`) and per-route latency histograms](https://slabsframework.github.io/slabs/docs/digging-deeper/incidents-and-performance.html), hourly housekeeping, graceful `SIGTERM` WAL checkpoints, and Kamal 2 / Fly.io / VPS templates |
-| **AI Agent Tooling** | Bundled `AGENTS.md`, **eight** [Agent Skills](https://slabsframework.github.io/slabs/docs/getting-started/agent-skills.html) in `.agents/skills/` (`.claude/skills` symlink), offline version-matched `slabs docs read`, Bombadil UI verification (`slabs verify ui`), and Stateright model checking (`slabs verify model`) |
+| **AI Agent Tooling** | Bundled `AGENTS.md`, **seven** [Agent Skills](https://slabsframework.github.io/slabs/docs/getting-started/agent-skills.html) in `.agents/skills/` (`.claude/skills` symlink), offline version-matched `slabs docs read`, and Bombadil UI verification (`slabs verify ui`) |
 
 ## Agentic development
 
 Slabs isolates every endpoint into one file with co-located `#[cfg(test)]` tests so coding agents such as Claude Code, Codex, Antigravity, Cursor, and GitHub Copilot can work in parallel without merge conflicts.
 
-Every generated application writes canonical copies of all **eight** skills (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `build-ui`, `verify-ui`, `verify-model`) to `.agents/skills/`, links `.claude/skills`, and bundles version-matched offline documentation inside `slabs-framework`. Agents can read guides matching `Cargo.lock` directly with `slabs docs read <topic>` and verify changes with `slabs check --changed --strict-explain`.
+Every generated application writes canonical copies of all **seven** skills (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `build-ui`, `verify-ui`) to `.agents/skills/`, links `.claude/skills`, and bundles version-matched offline documentation inside `slabs-framework`. Agents can read guides matching `Cargo.lock` directly with `slabs docs read <topic>` and verify changes with `slabs check --changed --strict-explain`.
 
 For web-connected agents and LLMs, plain-text documentation exports are published at:
 - Root index: [slabsframework.github.io/slabs/llms.txt](https://slabsframework.github.io/slabs/llms.txt)

@@ -10,9 +10,9 @@
 //!   `http`, `jobs`, `mail`, `realtime`, `storage`, `test`, and `webhooks`.
 //! - Top-level re-exports: `id`, `format_rfc3339`, `AppConfig`, `AppEnv`, `AppManifest`, `Clock`,
 //!   `JobMeta`, `RouteMeta`, `SlabError`, `SlabResult`, `build_router`, `client_ip`, `AppCtx`, `ClientIp`, `JobDef`,
-//!   `JobRegistry`, `RateLimiter`, `ScheduleDef`, `SlabDef`, `PresenceEntry`, `PresenceGuard`,
+//!   `JobRegistry`, `RateLimiter`, `ReadOnlyMode`, `ScheduleDef`, `SlabDef`, `PresenceEntry`, `PresenceGuard`,
 //!   `validate_ws_origin`, `json_ld`, `json_script`, `redirect_external`, `Flash`, `FlashKind`,
-//!   `RobotsTxt`, `RobotsGroup`, `Sitemap`, and `SitemapUrl`.
+//!   `Sitemap`, and `SitemapUrl`.
 //! - [`time`]: the `time` crate that [`Clock`] returns `OffsetDateTime` values from, for date
 //!   arithmetic without a separate dependency.
 //! - [`prelude`]: single import (`use slabs::prelude::*;`) for slab and job files.
@@ -66,6 +66,7 @@ pub use slabs_storage as storage;
 pub use slabs_test as test;
 pub use slabs_webhooks as webhooks;
 
+pub use slabs_auth::{AccessTokenIssued, AccessTokenRecord, IssueAccessTokenOptions, ScopedAuth};
 pub use slabs_core::{
     fingerprint, format_rfc3339, id, position, redact, slug, AppConfig, AppEnv, AppManifest, Clock,
     JobMeta, RouteMeta, SlabError, SlabResult, Validate,
@@ -75,15 +76,13 @@ pub use slabs_db::{
     Pagination, WalCheckpointStats,
 };
 pub use slabs_html::{
-    email_cta, email_layout, email_link, error_summary, field_error, json_ld, json_script,
-    read_theme_cookie, redirect_external, resolve_email_url, safe_email_url, safe_return_path,
-    set_theme_cookie, Flash, FlashKind, Page, Robots, Theme, THEME_COOKIE_NAME,
+    email_layout, error_summary, field_error, json_ld, json_script, redirect_external,
+    safe_return_path, Flash, FlashKind, Page, Robots, Theme, ACTION_TOKEN_HEADER,
 };
 pub use slabs_http::{
     build_router, client_ip, client_ip_with_header, read_only_middleware, wants_json, AppCtx,
     ClientIp, HousekeepingReport, HtmlOrJson, JobDef, JobRegistry, RateLimiter, ReadOnlyMode,
-    RobotsGroup, RobotsTxt, ScheduleDef, ScopedCtx, Sitemap, SitemapUrl, SlabDef, SlabForm,
-    SlabJson, SlabQuery,
+    ScheduleDef, ScopedCtx, Sitemap, SitemapUrl, SlabDef, SlabForm, SlabJson, SlabQuery,
 };
 pub use slabs_realtime::{
     format_ws_envelope, validate_ws_origin, ConnectionGuard, PresenceEntry, PresenceGuard, WsPeer,
@@ -105,7 +104,10 @@ pub use slabs_core::time;
 /// Note: `PreEscaped` is intentionally omitted from the prelude to discourage accidental raw HTML
 /// injection; import `slabs::html::PreEscaped` explicitly when needed.
 pub mod prelude {
-    pub use slabs_auth::{Principal, Session, SESSION_COOKIE_NAME};
+    pub use slabs_auth::{
+        AccessTokenIssued, AccessTokenRecord, IssueAccessTokenOptions, Principal, Session,
+        SESSION_COOKIE_NAME,
+    };
     pub use slabs_core::{
         fingerprint, format_rfc3339, id, position, redact, slug, AppConfig, AppEnv, Clock,
         SlabError, SlabResult, Validate,
@@ -115,15 +117,13 @@ pub mod prelude {
         Incidents, Pagination, QueryBuilder,
     };
     pub use slabs_html::{
-        self as html, email_cta, email_layout, email_link, error_summary, field_error,
-        html as maud, htmx, json_ld, json_script, read_theme_cookie, redirect_external,
-        resolve_email_url, safe_email_url, safe_return_path, set_theme_cookie, Flash, FlashKind,
-        Markup, Page, Robots, Theme, THEME_COOKIE_NAME,
+        self as html, email_layout, error_summary, field_error, html as maud, htmx, json_script,
+        redirect_external, safe_return_path, Flash, FlashKind, Markup, Page, Robots, Theme,
+        ACTION_TOKEN_HEADER,
     };
     pub use slabs_http::{
-        client_ip, client_ip_with_header, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef,
-        ReadOnlyMode, RobotsGroup, RobotsTxt, ScheduleDef, ScopedCtx, Sitemap, SitemapUrl, SlabDef,
-        SlabForm, SlabJson, SlabQuery,
+        client_ip, wants_json, AppCtx, ClientIp, HtmlOrJson, JobDef, ScheduleDef, ScopedCtx,
+        SlabDef, SlabForm, SlabJson, SlabQuery,
     };
     pub use slabs_mail::Email;
     pub use slabs_realtime::{

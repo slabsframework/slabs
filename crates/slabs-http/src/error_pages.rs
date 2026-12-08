@@ -295,7 +295,7 @@ fn render(status: StatusCode) -> String {
          <head>\n\
          <meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"robots\" content=\"noindex\">\n\
+         <meta name=\"robots\" content=\"noindex, nofollow\">\n\
          <title>{title}</title>\n\
          <style>\n\
          {css}\n\
@@ -349,6 +349,10 @@ pub(crate) async fn error_page_middleware(
     parts
         .headers
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    parts.headers.insert(
+        "x-robots-tag",
+        HeaderValue::from_static("noindex, nofollow"),
+    );
     insert_vary_accept(&mut parts.headers);
     let body = if is_head {
         Body::empty()
@@ -567,7 +571,7 @@ mod tests {
         let failure = render(StatusCode::INTERNAL_SERVER_ERROR);
         assert!(failure.contains("<p class=\"code\">500</p>"));
         assert!(!failure.contains("database"));
-        assert!(failure.contains("noindex"));
+        assert!(failure.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
 
         let bad_gateway = render(StatusCode::BAD_GATEWAY);
         assert!(bad_gateway.contains("<p class=\"code\">502</p>"));

@@ -51,11 +51,7 @@
 use serde::{de::DeserializeOwned, Serialize};
 use slabs_core::{format_rfc3339, Clock, SlabError, SlabResult};
 use slabs_db::Db;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use time::{Duration, OffsetDateTime};
-
-const DEFAULT_MAX_MEMORY_ENTRIES: usize = 256;
 
 fn compute_expiry_dt(now: OffsetDateTime, ttl_seconds: i64) -> SlabResult<OffsetDateTime> {
     if ttl_seconds <= 0 {
@@ -71,21 +67,13 @@ fn compute_expiry(now: OffsetDateTime, ttl_seconds: i64) -> SlabResult<String> {
     Ok(format_rfc3339(compute_expiry_dt(now, ttl_seconds)?))
 }
 
-#[derive(Debug, Default)]
-struct MemoryCacheState {
-    entries: HashMap<String, (String, OffsetDateTime)>,
-}
-
-/// `SQLite`-backed TTL key-value cache reading and writing the `slabs_cache` table, paired with
-/// an optional bounded in-memory L1 tier for hot public pages.
+/// `SQLite`-backed TTL key-value cache reading and writing the `slabs_cache` table.
 ///
 /// Requires [`slabs_db::Db::init_system_tables`] (or [`slabs_db::Db::migrate`]) before use.
 #[derive(Debug, Clone)]
 pub struct Cache {
     db: Db,
     clock: Clock,
-    memory: Arc<Mutex<MemoryCacheState>>,
-    max_memory_entries: usize,
 }
 
 impl Cache {
@@ -95,8 +83,6 @@ impl Cache {
         Self {
             db,
             clock: Clock::system(),
-            memory: Arc::new(Mutex::new(MemoryCacheState::default())),
-            max_memory_entries: DEFAULT_MAX_MEMORY_ENTRIES,
         }
     }
 
@@ -104,14 +90,6 @@ impl Cache {
     #[must_use]
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
-        self
-    }
-
-    /// Override the maximum number of entries held in the bounded in-memory L1 cache tier
-    /// (default `256`, clamped to `>= 1`).
-    #[must_use]
-    pub fn with_max_memory_entries(mut self, max_entries: usize) -> Self {
-        self.max_memory_entries = max_entries.max(1);
         self
     }
 
@@ -196,9 +174,8 @@ impl Cache {
         Ok(Some(parsed))
     }
 
-    /// Deletes the `slabs_cache` row and any in-memory L1 entry for `key`.
+    /// Deletes the `slabs_cache` row for `key`.
     pub async fn delete(&self, key: &str) -> SlabResult<()> {
-        self.delete_memory(key);
         sqlx::query("DELETE FROM slabs_cache WHERE cache_key = ?")
             .bind(key)
             .execute(self.db.pool())
@@ -206,103 +183,9 @@ impl Cache {
         Ok(())
     }
 
-    /// Store `value` under `key` in the bounded in-memory L1 cache tier for `ttl_seconds`.
-    ///
-    /// Ideal for hot public pages or read-heavy endpoints where avoiding repeated `SQLite`
-    /// queries protects against scraping and traffic bursts. Evicts expired entries first, then
-    /// the earliest-expiring entry when full.
-    pub fn set_memory(
-        &self,
-        key: &str,
-        value: impl Into<String>,
-        ttl_seconds: i64,
-    ) -> SlabResult<()> {
-        let now = self.clock.now();
-        let expires_at = compute_expiry_dt(now, ttl_seconds)?;
-        let mut guard = self
-            .memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.entries.contains_key(key) && guard.entries.len() >= self.max_memory_entries {
-            guard.entries.retain(|_, (_, exp)| *exp > now);
-            if guard.entries.len() >= self.max_memory_entries {
-                if let Some(evict_key) = guard
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, exp))| *exp)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.entries.remove(&evict_key);
-                }
-            }
-        }
-        guard
-            .entries
-            .insert(key.to_owned(), (value.into(), expires_at));
-        Ok(())
-    }
-
-    /// Fetch a non-expired string value for `key` from the bounded in-memory L1 cache tier.
-    #[must_use]
-    pub fn get_memory(&self, key: &str) -> Option<String> {
-        let now = self.clock.now();
-        let mut guard = self
-            .memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((value, expires_at)) = guard.entries.get(key) {
-            if *expires_at > now {
-                return Some(value.clone());
-            }
-            guard.entries.remove(key);
-        }
-        None
-    }
-
-    /// Serialize `value` as JSON and store it in the bounded in-memory L1 cache tier for
-    /// `ttl_seconds`.
-    pub fn set_memory_json<T: Serialize>(
-        &self,
-        key: &str,
-        value: &T,
-        ttl_seconds: i64,
-    ) -> SlabResult<()> {
-        let json = serde_json::to_string(value)
-            .map_err(|e| SlabError::internal(format!("memory cache serialize failed: {e}")))?;
-        self.set_memory(key, json, ttl_seconds)
-    }
-
-    /// Fetch and deserialize a non-expired JSON value from the bounded in-memory L1 cache tier.
-    pub fn get_memory_json<T: DeserializeOwned>(&self, key: &str) -> SlabResult<Option<T>> {
-        let Some(raw) = self.get_memory(key) else {
-            return Ok(None);
-        };
-        let parsed = serde_json::from_str(&raw)
-            .map_err(|e| SlabError::internal(format!("memory cache deserialize failed: {e}")))?;
-        Ok(Some(parsed))
-    }
-
-    /// Remove `key` from the in-memory L1 cache tier without touching `SQLite`.
-    pub fn delete_memory(&self, key: &str) {
-        let mut guard = self
-            .memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.remove(key);
-    }
-
-    /// Deletes all `slabs_cache` rows where `expires_at <= now` (and sweeps expired in-memory L1
-    /// entries), returning the deleted `SQLite` row count.
+    /// Deletes all `slabs_cache` rows where `expires_at <= now`, returning the deleted row count.
     pub async fn purge_expired(&self) -> SlabResult<u64> {
-        let now = self.clock.now();
-        {
-            let mut guard = self
-                .memory
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.entries.retain(|_, (_, exp)| *exp > now);
-        }
-        let now_str = format_rfc3339(now);
+        let now_str = self.clock.now_rfc3339();
         let res = sqlx::query("DELETE FROM slabs_cache WHERE expires_at <= ?")
             .bind(&now_str)
             .execute(self.db.pool())
@@ -367,65 +250,16 @@ impl ScopedCache {
         self.cache.get_json(&full_key).await
     }
 
-    /// Delete the scoped `key` from `slabs_cache` and the in-memory L1 tier if present.
+    /// Delete the scoped `key` from `slabs_cache`.
     pub async fn delete(&self, key: &str) -> SlabResult<()> {
         let full_key = self.key(key);
         self.cache.delete(&full_key).await
     }
 
-    /// Store `value` under the scoped `key` in the bounded in-memory L1 tier for `ttl_seconds`.
-    pub fn set_memory(
-        &self,
-        key: &str,
-        value: impl Into<String>,
-        ttl_seconds: i64,
-    ) -> SlabResult<()> {
-        let full_key = self.key(key);
-        self.cache.set_memory(&full_key, value, ttl_seconds)
-    }
-
-    /// Fetch a non-expired string value for the scoped `key` from the bounded in-memory L1 tier.
-    #[must_use]
-    pub fn get_memory(&self, key: &str) -> Option<String> {
-        let full_key = self.key(key);
-        self.cache.get_memory(&full_key)
-    }
-
-    /// Serialize `value` as JSON and store it under the scoped `key` in the bounded in-memory L1 tier.
-    pub fn set_memory_json<T: Serialize>(
-        &self,
-        key: &str,
-        value: &T,
-        ttl_seconds: i64,
-    ) -> SlabResult<()> {
-        let full_key = self.key(key);
-        self.cache.set_memory_json(&full_key, value, ttl_seconds)
-    }
-
-    /// Fetch and deserialize a non-expired JSON value for the scoped `key` from the in-memory L1 tier.
-    pub fn get_memory_json<T: DeserializeOwned>(&self, key: &str) -> SlabResult<Option<T>> {
-        let full_key = self.key(key);
-        self.cache.get_memory_json(&full_key)
-    }
-
-    /// Remove the scoped `key` from the in-memory L1 tier without touching `SQLite`.
-    pub fn delete_memory(&self, key: &str) {
-        let full_key = self.key(key);
-        self.cache.delete_memory(&full_key);
-    }
-
-    /// Delete every `slabs_cache` row and in-memory L1 entry belonging to this scope using a
-    /// primary-key range scan, returning the number of deleted `SQLite` rows.
+    /// Delete every `slabs_cache` row belonging to this scope using a primary-key range scan,
+    /// returning the number of deleted rows.
     pub async fn clear_scope(&self) -> SlabResult<u64> {
         let prefix = format!("s{}:{}:", self.scope.len(), self.scope);
-        {
-            let mut guard = self
-                .cache
-                .memory
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.entries.retain(|k, _| !k.starts_with(&prefix));
-        }
         let upper = format!("s{}:{};", self.scope.len(), self.scope);
         let res = sqlx::query("DELETE FROM slabs_cache WHERE cache_key >= ? AND cache_key < ?")
             .bind(&prefix)
@@ -535,48 +369,5 @@ mod tests {
             cache.get("summary").await.unwrap().as_deref(),
             Some("global")
         );
-    }
-
-    #[tokio::test]
-    async fn memory_tier_respects_ttl_capacity_eviction_and_delete_invalidation() {
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        db.init_system_tables().await.unwrap();
-        let clock = Clock::fixed(OffsetDateTime::now_utc());
-        let cache = Cache::new(db)
-            .with_clock(clock.clone())
-            .with_max_memory_entries(2);
-
-        cache.set_memory("k1", "v1", 10).unwrap();
-        cache.set_memory("k2", "v2", 60).unwrap();
-        assert_eq!(cache.get_memory("k1").as_deref(), Some("v1"));
-
-        // Inserting a 3rd key evicts the earliest-expiring entry (k1).
-        cache.set_memory("k3", "v3", 120).unwrap();
-        assert_eq!(cache.get_memory("k1"), None);
-        assert_eq!(cache.get_memory("k2").as_deref(), Some("v2"));
-        assert_eq!(cache.get_memory("k3").as_deref(), Some("v3"));
-
-        // delete() invalidates both SQLite and in-memory L1 tier.
-        cache.set("k2", "sqlite-v2", 60).await.unwrap();
-        cache.delete("k2").await.unwrap();
-        assert_eq!(cache.get_memory("k2"), None);
-        assert_eq!(cache.get("k2").await.unwrap(), None);
-
-        // JSON round-trip and clock expiration.
-        cache
-            .set_memory_json("status", &serde_json::json!({ "ok": true }), 15)
-            .unwrap();
-        let parsed: serde_json::Value = cache.get_memory_json("status").unwrap().unwrap();
-        assert_eq!(parsed["ok"], true);
-
-        clock.advance(std::time::Duration::from_secs(16));
-        assert_eq!(cache.get_memory("status"), None);
-
-        // Scoped clear_scope() also clears matching in-memory entries.
-        let scoped = cache.scoped("tenant_1");
-        scoped.set_memory("page", "html", 60).unwrap();
-        assert_eq!(scoped.get_memory("page").as_deref(), Some("html"));
-        scoped.clear_scope().await.unwrap();
-        assert_eq!(scoped.get_memory("page"), None);
     }
 }

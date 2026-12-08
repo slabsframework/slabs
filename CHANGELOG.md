@@ -6,6 +6,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-08
+
+This release sharpens Slabs around its core principles: upstreaming high-value multi-tenant, security, and operational invariants discovered in production reference apps while removing redundant twin APIs, hidden callbacks, and app-specific convenience helpers.
+
+### Added
+
+- **Scoped & transactional personal access tokens (`slabs-db`, `slabs-auth`, `slabs-http`, `slabs-framework`):**
+  - `slabs_access_tokens` gains a nullable `scope TEXT` column (`idx_slabs_access_tokens_scope`), upgraded idempotently in `Db::init_system_tables`.
+  - `Principal` and `AccessTokenIssued` now carry `scope: Option<String>` (always `None` for cookie sessions and unscoped tokens).
+  - Added `AccessTokenRecord`, `IssueAccessTokenOptions` (`scope`, `ttl_days`, `max_active_for_user`), `Auth::issue_access_token_in_tx` (with atomic per-user active token cap returning `409 Conflict`), `Auth::list_access_tokens`, `Auth::get_access_token`, `Auth::rename_access_token_in_tx`, `Auth::revoke_access_token_in_tx`, `Auth::revoke_access_tokens_for_scope_in_tx`, and `Auth::revoke_user_access_tokens_for_scope_in_tx`.
+  - Added `Auth::scoped(scope) -> ScopedAuth` and wired `pub auth: ScopedAuth` onto `ScopedCtx` (`ctx.scoped("org:123").auth`), matching `cache`, `realtime`, `webhooks`, and `storage`.
+- **HTMX header-based action tokens (`slabs-html`, `slabs-framework`, `slabs-cli`):** Added `ACTION_TOKEN_HEADER` (`"x-csrf-token"`), `htmx::action_token_headers(&ctx.auth, &session.id, &Method::POST, "/path")` (returns JSON for `hx-headers`), and `html::verify_action_token_header(&ctx.auth, &session.id, &Method::POST, uri.path(), &headers)`. `slabs manifest` recognizes `verify_action_token_header(` alongside `verify_action_token(`.
+- **OOM-safe production defaults in generated `Dockerfile` and `fly.toml` (`slabs-cli`):**
+  - `slabs new app` now sets `ENV MALLOC_ARENA_MAX=2` and `ENV MALLOC_MMAP_THRESHOLD_=1048576` in the runtime image so glibc returns Argon2id 19 MiB scratch arenas to the OS immediately instead of bloating RSS under concurrency.
+  - `slabs deploy init --target fly` now emits `[[vm]] size = "shared-cpu-1x" memory = "512mb"` in `fly.toml` (256 MB VMs OOM under concurrent Argon2id hashes).
+- **Anti-rollback guard in generated Fly.io deploy workflow (`slabs-cli`):** `slabs deploy init --target fly` checks out with `fetch-depth: 0` and inspects the currently deployed image SHA (`flyctl image show`) before building; if production already runs the target commit or a descendant (`git merge-base --is-ancestor`), queued runs skip cleanly instead of rolling back.
+- **Noindex & canonical hygiene (`slabs-html`, `slabs-http`, `slabs-cli`):**
+  - `Page::render` automatically suppresses `<link rel="canonical">` when `robots` is `Robots::NoIndex` or `Robots::NoIndexNoFollow`, preventing contradictory crawler directives by construction.
+  - Built-in HTML error pages (`slabs-http`) and starter `public/{404,422,500}.html` templates now emit `<meta name="robots" content="noindex, nofollow">`, and error-page responses and `redirect_external` emit `X-Robots-Tag: noindex, nofollow`.
+- **Single-line incident message sanitization (`slabs-db`):** `Incidents::record_with_outcome` strips control characters, collapses newlines and tabs into single spaces, and trims `error_message` before fingerprinting and persistence so multi-line upstream errors never fracture log lines or deduplication fingerprints.
+- **Hardened `slabs new bug-report` scaffold (`slabs-cli`):** Generated bug-report slabs now use namespaced `check_in` limits, enforce a 250 MiB total `bug_report` storage budget via `ctx.storage.scope_usage_bytes("bug_report")`, clean up uploaded blobs if a later attachment or `incidents.record` fails, and reject protocol-relative (`//`) or backslash referer paths.
+- **Expanded `build-ui` and `review-slab` skill recipes (`skills/`):** Added native `<dialog>` pitfalls (`:not(dialog)` card-trim rules, `overscroll-behavior: contain`, `prefers-reduced-motion: no-preference`, mobile bottom-sheet `<= 640px`) in `build-ui/references/dialogs.md`, an HTMX/Alpine flash toast recipe in `build-ui/references/live-updates.md`, and `check_in` + `verify_action_token_header` guidance in `review-slab/SKILL.md`.
+
+### Changed
+
+- **Breaking: Consolidated `htmx::flash_redirect` (`slabs-html`):** Removed `htmx::flash_redirect_for` and updated `htmx::flash_redirect` to take `&HeaderMap` (`htmx::flash_redirect(&ctx.auth, &headers, jar, location, &flash)`). It now always adapts to the request: `200 OK` + `HX-Redirect` for HTMX requests, `303 See Other` + `Location` for plain requests.
+  - *Migration:* Rename `htmx::flash_redirect_for(...)` calls to `htmx::flash_redirect(...)`, and pass `&headers` to existing `htmx::flash_redirect(...)` calls.
+- **Breaking: Trimmed `slabs::prelude::*` (`slabs-framework`):** Removed niche items `ReadOnlyMode`, `Sitemap`, `SitemapUrl`, `json_ld`, and `client_ip_with_header` from `slabs::prelude::*`. They remain available at top-level `slabs::*` (`slabs::Sitemap`, `slabs::SitemapUrl`, `slabs::ReadOnlyMode`, `slabs::json_ld`, `slabs::http::client_ip_with_header`).
+- **Upstreaming scope gate (`AGENTS.md`):** Documented the three-part scope gate (*Invariant vs. convenience*, *One canonical API*, and *Config/prelude/CLI budget*) for evaluating future upstreamings.
+
+### Removed
+
+- **Breaking: Removed redundant twin APIs, hidden callbacks, and low-value convenience helpers:**
+  - `slabs-cache`: Removed the single-process in-memory L1 cache tier (`set_memory`, `get_memory`, `set_memory_json`, `get_memory_json`, `delete_memory`, `with_max_memory_entries`, `DEFAULT_MAX_MEMORY_ENTRIES`). Use the SQLite WAL `Cache` / `ScopedCache` methods (`set`, `get`, `set_json`, `get_json`, `delete`) directly.
+  - `slabs-html`: Removed `csrf_token` and `verify_csrf` (use `action_token` + `verify_action_token` or `htmx::action_token_headers` + `verify_action_token_header`). Removed `THEME_COOKIE_NAME`, `read_theme_cookie`, and `set_theme_cookie` (use `ctx.auth.sign_cookie` / `verify_cookie` directly in apps that want a theme switcher). Removed `email_cta`, `email_link`, `safe_email_url`, and `resolve_email_url` (`email_layout` and `safe_return_path` remain).
+  - `slabs-http`: Removed `RobotsTxt` and `RobotsGroup` (render plain `text/plain` `robots.txt` directly in a slab; `Sitemap` and `SitemapUrl` remain). Removed `RateLimiter::check_pair` (call two explicit `check_in` lines).
+  - `slabs-core` / `slabs-auth`: Removed `SLABS_MAX_PASSWORD_CHARS`, `DEFAULT_MAX_PASSWORD_CHARS`, `AppConfig::max_password_chars`, `AppConfig::with_max_password_chars`, and `Auth::max_password_chars` (`MAX_PASSWORD_BYTES = 1024` remains enforced on hashing and verification, and apps validate their own desired character cap with `Validate::password_len`).
+  - `slabs-core` / `slabs-db` / `slabs-http`: Removed `SLABS_INCIDENT_NOTIFY_EMAIL`, `AppConfig::incident_notify_emails` / `with_incident_notify_email*`, and the hidden `Incidents::with_on_transition` callback. Incident webhooks (`SLABS_INCIDENT_WEBHOOK_URL`) remain built in and explicit; apps that want operator emails on user bug reports can enqueue a normal `jobs/` email job inside the bug-report slab.
+  - `slabs-cli` / `skills/`: Removed the 760-line SEO crawler (`--skip-seo-check`) from `slabs verify ui` (`Page` now prevents `noindex` + `canonical` conflicts by construction). Removed `slabs verify model` and the `verify-model` skill (standard `cargo nextest run --test formal_*` or `slabs check` runs Stateright tests directly; Slabs now bundles 7 skills).
+
 ## [0.19.0] - 2026-12-07
 
 ### Added

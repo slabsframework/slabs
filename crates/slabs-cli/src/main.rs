@@ -67,8 +67,6 @@
 //! - `slabs verify ui [--spec <path>] [--time-limit <dur>] [--url <origin>] [--trace <path>] [--package <name>] [--env KEY=VALUE]... [--no-seed] [--headed]`:
 //!   boot an isolated ephemeral instance of the app (unless `--url` is passed) and run autonomous
 //!   browser UI property-based testing with the standalone `bombadil` binary (zero Node.js).
-//! - `slabs verify model [--model <name>] [--package <name>]`:
-//!   discover and run Stateright formal state-machine model integration tests (`tests/formal_*.rs`).
 //! - `slabs skills sync [--check]`: refresh framework-owned agent skills under `.agents/skills/`
 //!   (and `.claude/skills`) without touching app-owned specs or custom skills.
 //!
@@ -84,7 +82,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use slabs_db::{Db, DbEngine};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -266,18 +264,6 @@ enum VerifyAction {
         /// Show the browser window instead of running headless
         #[arg(long)]
         headed: bool,
-        /// Skip the crawl that checks canonical links, noindex directives, robots.txt, and sitemap.xml for conflicts
-        #[arg(long)]
-        skip_seo_check: bool,
-    },
-    /// Run Stateright formal state-machine model tests (`tests/formal_*.rs`)
-    Model {
-        /// Optional formal model test target name (for example `formal_incident_lifecycle`)
-        #[arg(long)]
-        model: Option<String>,
-        /// Cargo package name (inferred from `<app_dir>/Cargo.toml` if omitted)
-        #[arg(long, short)]
-        package: Option<String>,
     },
 }
 
@@ -906,7 +892,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 env,
                 no_seed,
                 headed,
-                skip_seo_check,
             } => {
                 run_verify_ui(
                     &cli.app_dir,
@@ -919,13 +904,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         extra_env: &env,
                         seed: !no_seed,
                         headed,
-                        seo_check: !skip_seo_check,
                     },
                 )
                 .await?;
-            }
-            VerifyAction::Model { model, package } => {
-                run_verify_model(&cli.app_dir, model.as_deref(), package).await?;
             }
         },
         Commands::Skills { action } => match action {
@@ -1349,7 +1330,8 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_ATTACHMENTS: usize = 3;
 const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-const RATE_LIMIT_MAX_REPORTS: u32 = 5;
+const MAX_BUG_STORAGE_BYTES: i64 = 250 * 1024 * 1024;
+const RATE_LIMIT_MAX_REPORTS: u64 = 5;
 const RATE_LIMIT_WINDOW_SECS: u64 = 900;
 
 pub fn slab() -> SlabDef {{
@@ -1497,11 +1479,11 @@ fn sanitize_referer_path(headers: &HeaderMap) -> Option<String> {{
         return None;
     }}
     let path_only = if raw.starts_with("http://") || raw.starts_with("https://") {{
-        raw.parse::<Uri>()
-            .ok()
-            .map_or_else(|| "/".to_string(), |uri| uri.path().to_string())
+        raw.parse::<Uri>().ok()?.path().to_string()
+    }} else if raw.starts_with('/') {{
+        raw.split(['?', '#']).next().unwrap_or("").to_string()
     }} else {{
-        raw.split(['?', '#']).next().unwrap_or("/").to_string()
+        return None;
     }};
     let clean: String = path_only
         .trim()
@@ -1509,7 +1491,11 @@ fn sanitize_referer_path(headers: &HeaderMap) -> Option<String> {{
         .filter(|&c| !c.is_control())
         .take(256)
         .collect();
-    if clean.is_empty() {{
+    if clean.is_empty()
+        || !clean.starts_with('/')
+        || clean.starts_with("//")
+        || clean.contains('\\')
+    {{
         None
     }} else {{
         Some(clean)
@@ -1542,10 +1528,15 @@ async fn handle(
     mut multipart: Multipart,
 ) -> SlabResult<Response> {{
     let session = ctx.auth.require_session(&jar).await?;
-    ctx.rate_limit.check_pair(
-        &format!("bug_report:ip:{{ip}}"),
+    ctx.rate_limit.check_in(
+        "bug_report_ip",
+        &ip,
         RATE_LIMIT_MAX_REPORTS,
-        &format!("bug_report:user:{{}}", session.user_id),
+        RATE_LIMIT_WINDOW_SECS,
+    )?;
+    ctx.rate_limit.check_in(
+        "bug_report_user",
+        &session.user_id,
         RATE_LIMIT_MAX_REPORTS,
         RATE_LIMIT_WINDOW_SECS,
     )?;
@@ -1639,9 +1630,20 @@ async fn handle(
     }}
     v.finish()?;
 
+    if !pending_attachments.is_empty() {{
+        let used_bytes = ctx.storage.scope_usage_bytes("bug_report").await?;
+        let pending_i64 = i64::try_from(total_attachment_bytes).unwrap_or(i64::MAX);
+        if used_bytes.saturating_add(pending_i64) > MAX_BUG_STORAGE_BYTES {{
+            return Err(SlabError::too_many_requests(
+                3_600,
+                "bug report attachment storage is full; submit without attachments or try later",
+            ));
+        }}
+    }}
+
     let mut stored_attachments = Vec::with_capacity(pending_attachments.len());
     for att in pending_attachments {{
-        let meta = ctx
+        let meta = match ctx
             .storage
             .put_scoped(
                 "bug_report",
@@ -1649,7 +1651,16 @@ async fn handle(
                 Some(att.content_type),
                 &att.bytes,
             )
-            .await?;
+            .await
+        {{
+            Ok(meta) => meta,
+            Err(err) => {{
+                for saved in &stored_attachments {{
+                    let _ = ctx.storage.delete(&saved.blob_id).await;
+                }}
+                return Err(err);
+            }}
+        }};
         stored_attachments.push(StoredAttachment {{
             blob_id: meta.id,
             filename: meta.filename,
@@ -1676,7 +1687,7 @@ async fn handle(
         .clone()
         .unwrap_or_else(|| description.chars().take(120).collect());
 
-    let (record, _) = ctx
+    let (record, _) = match ctx
         .incidents
         .record(IncidentInput {{
             kind: "user_bug_report".to_string(),
@@ -1698,7 +1709,16 @@ async fn handle(
             git_sha: ctx.config.git_sha.clone(),
             custom_fingerprint: None,
         }})
-        .await?;
+        .await
+    {{
+        Ok(recorded) => recorded,
+        Err(err) => {{
+            for saved in &stored_attachments {{
+                let _ = ctx.storage.delete(&saved.blob_id).await;
+            }}
+            return Err(err);
+        }}
+    }};
 
     tracing::info!(
         incident_id = %record.id,
@@ -2246,7 +2266,6 @@ fn scaffold_app_with_css(
     fs::create_dir_all(dir.join(".agents/skills/deploy-app"))?;
     fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
     fs::create_dir_all(dir.join(".agents/skills/verify-ui"))?;
-    fs::create_dir_all(dir.join(".agents/skills/verify-model"))?;
     fs::create_dir_all(dir.join(".claude"))?;
     fs::create_dir_all(dir.join("tests/bombadil"))?;
 
@@ -2799,6 +2818,12 @@ ENV SLABS_ASSETS_DIR=/app/assets
 ENV SLABS_PUBLIC_DIR=/app/public
 ENV SLABS_LOG_FORMAT=json
 ENV SLABS_GIT_SHA=${{SLABS_GIT_SHA}}
+# Each Argon2id password check allocates a 19 MiB buffer. By default glibc retains freed
+# buffers that size in per-thread arenas (up to 8 on a 1 vCPU VM), which can hold 150+ MiB
+# RSS after sequential logins. Capping arenas and fixing the mmap threshold at 1 MiB returns
+# large freed buffers to the OS immediately.
+ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_MMAP_THRESHOLD_=1048576
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD curl -fsS "http://127.0.0.1:${{PORT:-3000}}/health/ready" || exit 1
@@ -2982,9 +3007,9 @@ jobs:
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
 - Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
-- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `verify-model`, `build-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `build-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
 - Browser support: essential interactions use Baseline Widely Available features. Newer capabilities require feature detection and a usable fallback; honor an explicit application browser policy. Read `.agents/skills/build-ui/SKILL.md` for UI recipes and verify keyboard, focus, form errors, and reduced motion.
-- Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, `slabs verify model` (when formal models exist), and `slabs verify ui` (after UI changes) before finishing changes.
+- Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, and `slabs verify ui` (after UI changes) before finishing changes.
 - Browser error pages are the static files `public/404.html`, `public/422.html`, and `public/500.html`. Edit a file to customize that page. Add `public/403.html` (or any other status) to override that code. `public/500.html` also covers other 5xx responses that have no file of their own. Delete a file to restore the built-in page.
 "
     );
@@ -3046,7 +3071,6 @@ const BUNDLED_SKILLS: &[(&str, &str)] = &[
     ("deploy-app", SKILL_DEPLOY_APP),
     ("fix-incident", SKILL_FIX_INCIDENT),
     ("verify-ui", SKILL_VERIFY_UI),
-    ("verify-model", SKILL_VERIFY_MODEL),
     ("build-ui", include_str!("../skills/build-ui/SKILL.md")),
 ];
 
@@ -3523,6 +3547,10 @@ kill_timeout = "20s"
     method = "GET"
     timeout = "3s"
     path = "/health/ready"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
 "#
     )
 }
@@ -6042,26 +6070,6 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 "PASS",
                 "bombadil UI spec",
                 &format!("found {}", bombadil_specs.join(", ")),
-            );
-        }
-
-        // 5f2. Stateright formal model presence
-        let formal_models = list_formal_models(app_dir);
-        if formal_models.is_empty() {
-            record(
-                "WARN",
-                "formal models",
-                "no tests/formal_*.rs found (optional; see .agents/skills/verify-model/SKILL.md and run `slabs verify model`)",
-            );
-        } else {
-            let paths: Vec<String> = formal_models
-                .iter()
-                .map(|m| format!("tests/{m}.rs"))
-                .collect();
-            record(
-                "PASS",
-                "formal models",
-                &format!("found {}", paths.join(", ")),
             );
         }
     }
@@ -9243,7 +9251,6 @@ struct VerifyUiOptions<'a> {
     extra_env: &'a [String],
     seed: bool,
     headed: bool,
-    seo_check: bool,
 }
 
 async fn run_verify_ui(
@@ -9311,50 +9318,6 @@ async fn run_verify_ui(
         app_child = Some(child);
         origin
     };
-
-    if opts.seo_check {
-        let failure = match run_seo_consistency_check(&origin).await {
-            Ok(report) => {
-                let mut summary = format!(
-                    "[slabs verify ui] SEO check: {} page(s) crawled",
-                    report.pages_checked
-                );
-                if report.sitemap_urls_total > 0 {
-                    let _ = write!(
-                        summary,
-                        ", {} of {} sitemap URL(s) checked",
-                        report.sitemap_urls_checked, report.sitemap_urls_total
-                    );
-                }
-                if let Some(reason) = &report.stopped_early {
-                    let _ = write!(summary, " ({reason})");
-                }
-                println!("{summary}");
-                (!report.problems.is_empty()).then(|| {
-                    let mut message = format!(
-                        "SEO check found {} conflicting crawler signal(s):",
-                        report.problems.len()
-                    );
-                    for problem in &report.problems {
-                        let _ = write!(message, "\n  - {problem}");
-                    }
-                    message.push_str("\nFix them, or pass --skip-seo-check to skip this check.");
-                    message
-                })
-            }
-            Err(err) => Some(format!(
-                "SEO check could not crawl {origin}: {err}\nPass --skip-seo-check to skip this check."
-            )),
-        };
-        if let Some(message) = failure {
-            if let Some(mut child) = app_child.take() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            drop(sandbox_guard);
-            return Err(message.into());
-        }
-    }
 
     let (trace_path, user_requested_trace) = match opts.trace {
         Some(path) => (path.to_path_buf(), true),
@@ -9427,654 +9390,6 @@ async fn run_verify_ui(
         let _ = fs::remove_file(&trace_path);
     }
     println!("[slabs verify ui] PASS — zero property violations.");
-    Ok(())
-}
-
-const SEO_MAX_PAGES: usize = 200;
-const SEO_MAX_SITEMAP_URLS: usize = 100;
-const SEO_MAX_SITEMAP_FILES: usize = 10;
-const SEO_MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
-
-#[derive(Debug, Default)]
-struct SeoCheckReport {
-    pages_checked: usize,
-    sitemap_urls_total: usize,
-    sitemap_urls_checked: usize,
-    stopped_early: Option<String>,
-    problems: Vec<String>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct HtmlSeoSignals {
-    noindex: bool,
-    canonicals: Vec<String>,
-    links: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RobotsTxtGroup {
-    user_agents: Vec<String>,
-    rules: Vec<(bool, String)>,
-}
-
-#[derive(Debug, Default)]
-struct SeoPage {
-    status: u16,
-    location: Option<String>,
-    noindex: bool,
-    canonicals: Vec<String>,
-}
-
-type HtmlTag = (String, Vec<(String, String)>);
-
-/// Crawl the public pages of a running app and report conflicting crawler signals: canonical
-/// links on `noindex` pages, `robots.txt` rules that hide a `noindex` directive, and sitemap
-/// entries that redirect, fail, carry `noindex`, are blocked, or name another canonical URL.
-async fn run_seo_consistency_check(
-    origin: &str,
-) -> Result<SeoCheckReport, Box<dyn std::error::Error>> {
-    let base = reqwest::Url::parse(&format!("{}/", origin.trim_end_matches('/')))?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .user_agent("slabs-verify-ui")
-        .build()?;
-    let mut report = SeoCheckReport::default();
-
-    let robots_url = base.join("/robots.txt")?;
-    let (robots_groups, robots_sitemaps) = match seo_fetch(&client, &robots_url).await? {
-        (200, _, body) => parse_robots_txt(&String::from_utf8_lossy(&body)),
-        _ => (Vec::new(), Vec::new()),
-    };
-
-    let listed_sitemaps = !robots_sitemaps.is_empty();
-    let mut sitemap_queue: VecDeque<String> = if listed_sitemaps {
-        robots_sitemaps
-            .iter()
-            .filter_map(|raw| seo_rebase(&base, raw))
-            .collect()
-    } else {
-        VecDeque::from(["/sitemap.xml".to_string()])
-    };
-    let mut sitemap_files_seen = HashSet::new();
-    let mut sitemap_pages: Vec<String> = Vec::new();
-    while let Some(sitemap_key) = sitemap_queue.pop_front() {
-        if sitemap_files_seen.len() >= SEO_MAX_SITEMAP_FILES
-            || !sitemap_files_seen.insert(sitemap_key.clone())
-        {
-            continue;
-        }
-        let (status, _, body) = seo_fetch(&client, &base.join(&sitemap_key)?).await?;
-        if status != 200 {
-            if listed_sitemaps {
-                report.problems.push(format!(
-                    "robots.txt lists the sitemap {sitemap_key}, which returns HTTP {status}."
-                ));
-            }
-            continue;
-        }
-        let xml = String::from_utf8_lossy(&body);
-        let locs = sitemap_locs(&xml);
-        if xml.contains("<sitemapindex") {
-            sitemap_queue.extend(locs.iter().filter_map(|loc| seo_rebase(&base, loc)));
-        } else {
-            report.sitemap_urls_total += locs.len();
-            sitemap_pages.extend(locs.iter().filter_map(|loc| seo_rebase(&base, loc)));
-        }
-    }
-    let mut unique_sitemap_pages = HashSet::new();
-    sitemap_pages.retain(|key| unique_sitemap_pages.insert(key.clone()));
-    sitemap_pages.truncate(SEO_MAX_SITEMAP_URLS);
-    report.sitemap_urls_checked = sitemap_pages.len();
-
-    let mut queue: VecDeque<String> = sitemap_pages.iter().cloned().collect();
-    queue.push_back("/".to_string());
-    let mut seen: HashSet<String> = queue.iter().cloned().collect();
-    let mut pages: BTreeMap<String, SeoPage> = BTreeMap::new();
-
-    while let Some(key) = queue.pop_front() {
-        if pages.len() >= SEO_MAX_PAGES {
-            report.stopped_early = Some(format!("stopped after {SEO_MAX_PAGES} pages"));
-            break;
-        }
-        let url = base.join(&key)?;
-        let (status, headers, body) = seo_fetch(&client, &url).await?;
-        if status == 429 {
-            report.stopped_early = Some(format!("{key} returned HTTP 429"));
-            break;
-        }
-
-        let mut page = SeoPage {
-            status,
-            noindex: headers
-                .get_all("x-robots-tag")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .any(robots_directives_include_noindex),
-            ..SeoPage::default()
-        };
-        let mut discovered = Vec::new();
-        if (300..400).contains(&status) {
-            if let Some(location) = headers
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            {
-                page.location = Some(location.to_string());
-                discovered.push(location.to_string());
-            }
-        } else if status == 200
-            && headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
-        {
-            let html = String::from_utf8_lossy(&body);
-            let signals = scan_html_seo_signals(&html);
-            page.noindex |= signals.noindex;
-            page.canonicals = signals.canonicals;
-            discovered = signals.links;
-        }
-        for href in discovered {
-            if let Some(next) = url
-                .join(&href)
-                .ok()
-                .and_then(|u| seo_same_origin_key(&base, &u))
-            {
-                if seen.insert(next.clone()) {
-                    queue.push_back(next);
-                }
-            }
-        }
-        pages.insert(key, page);
-    }
-    report.pages_checked = pages.len();
-
-    for (key, page) in &pages {
-        if page.status != 200 || !page.noindex {
-            continue;
-        }
-        if !page.canonicals.is_empty() {
-            report.problems.push(format!(
-                "{key} has a canonical link and a noindex directive. Remove the canonical link: it asks search engines to index the URL that noindex excludes."
-            ));
-        }
-        if let Some(agents) = robots_txt_blocking_agents(&robots_groups, key) {
-            report.problems.push(format!(
-                "robots.txt blocks {key} for {agents}, so crawlers never read its noindex directive and can still list the URL. Remove the Disallow rule and keep the noindex."
-            ));
-        }
-    }
-
-    for key in &sitemap_pages {
-        let Some(page) = pages.get(key) else {
-            continue;
-        };
-        if let Some(location) = &page.location {
-            report.problems.push(format!(
-                "The sitemap lists {key}, which redirects to {location}. List the final URL instead."
-            ));
-        } else if page.status != 200 {
-            report.problems.push(format!(
-                "The sitemap lists {key}, which returns HTTP {}. List only public pages that return 200.",
-                page.status
-            ));
-        } else if page.noindex {
-            report.problems.push(format!(
-                "The sitemap lists {key}, which has a noindex directive. Drop it from the sitemap or make the page indexable."
-            ));
-        } else if let Some(agents) = robots_txt_blocking_agents(&robots_groups, key) {
-            report.problems.push(format!(
-                "The sitemap lists {key}, which robots.txt blocks for {agents}."
-            ));
-        } else if let Some(canonical) = page.canonicals.first() {
-            let page_url = base.join(key)?;
-            let canonical_key = page_url.join(canonical).ok().map(|u| seo_path_key(&u));
-            if canonical_key.as_deref() != Some(key.as_str()) {
-                report.problems.push(format!(
-                    "The sitemap lists {key}, but its canonical link points to {canonical}. List the canonical URL instead."
-                ));
-            }
-        }
-    }
-
-    Ok(report)
-}
-
-async fn seo_fetch(
-    client: &reqwest::Client,
-    url: &reqwest::Url,
-) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), Box<dyn std::error::Error>> {
-    let response = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|err| format!("GET {url} failed: {err}"))?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let mut body = response
-        .bytes()
-        .await
-        .map_err(|err| format!("reading {url} failed: {err}"))?
-        .to_vec();
-    body.truncate(SEO_MAX_BODY_BYTES);
-    Ok((status, headers, body))
-}
-
-/// Path and query of `url`, without the fragment, as the key for one crawled page.
-fn seo_path_key(url: &reqwest::Url) -> String {
-    match url.query() {
-        Some(query) => format!("{}?{query}", url.path()),
-        None => url.path().to_string(),
-    }
-}
-
-fn seo_same_origin_key(base: &reqwest::Url, url: &reqwest::Url) -> Option<String> {
-    (url.origin() == base.origin()).then(|| seo_path_key(url))
-}
-
-/// Map a URL from `robots.txt` or a sitemap onto the origin under test by keeping its path and
-/// query. The app may build these URLs from `SLABS_PUBLIC_URL`, which names the production host.
-fn seo_rebase(base: &reqwest::Url, raw: &str) -> Option<String> {
-    base.join(raw.trim()).ok().map(|url| seo_path_key(&url))
-}
-
-fn robots_directives_include_noindex(value: &str) -> bool {
-    value
-        .split(|c: char| c == ',' || c == ':' || c.is_whitespace())
-        .map(str::trim)
-        .any(|token| token.eq_ignore_ascii_case("noindex") || token.eq_ignore_ascii_case("none"))
-}
-
-fn scan_html_seo_signals(html: &str) -> HtmlSeoSignals {
-    let mut signals = HtmlSeoSignals::default();
-    for (name, attrs) in html_start_tags(html) {
-        let attr = |key: &str| {
-            attrs
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-        };
-        let rel_has = |token: &str| {
-            attr("rel").is_some_and(|rel| {
-                rel.split_ascii_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case(token))
-            })
-        };
-        match name.as_str() {
-            "meta" => {
-                let robots_meta = attr("name").is_some_and(|n| {
-                    n.eq_ignore_ascii_case("robots") || n.eq_ignore_ascii_case("googlebot")
-                });
-                if robots_meta && attr("content").is_some_and(robots_directives_include_noindex) {
-                    signals.noindex = true;
-                }
-            }
-            "link" if rel_has("canonical") => {
-                if let Some(href) = attr("href") {
-                    signals.canonicals.push(href.trim().to_string());
-                }
-            }
-            "a" if !rel_has("nofollow") && attr("download").is_none() => {
-                if let Some(href) = attr("href") {
-                    let href = href.trim();
-                    let lower = href.to_ascii_lowercase();
-                    let skip = href.is_empty()
-                        || href.starts_with('#')
-                        || ["mailto:", "tel:", "javascript:", "data:"]
-                            .iter()
-                            .any(|scheme| lower.starts_with(scheme));
-                    if !skip {
-                        signals.links.push(href.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    signals
-}
-
-/// Start tags with lowercase names and lowercase attribute names, entity-decoded values. Skips
-/// comments, end tags, declarations, and the contents of `<script>` and `<style>`.
-fn html_start_tags(html: &str) -> Vec<HtmlTag> {
-    let bytes = html.as_bytes();
-    let mut tags = Vec::new();
-    let mut i = 0;
-    while let Some(offset) = html[i..].find('<') {
-        let start = i + offset;
-        let rest = &html[start..];
-        if rest.starts_with("<!--") {
-            i = rest.find("-->").map_or(html.len(), |end| start + end + 3);
-            continue;
-        }
-        if rest.starts_with("</") || rest.starts_with("<!") || rest.starts_with("<?") {
-            i = rest.find('>').map_or(html.len(), |end| start + end + 1);
-            continue;
-        }
-
-        let mut j = start + 1;
-        while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
-            j += 1;
-        }
-        if j == start + 1 {
-            i = start + 1;
-            continue;
-        }
-        let name = html[start + 1..j].to_ascii_lowercase();
-        let mut attrs = Vec::new();
-        loop {
-            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
-                j += 1;
-            }
-            if j >= bytes.len() || bytes[j] == b'>' {
-                j += 1;
-                break;
-            }
-            let name_start = j;
-            while j < bytes.len()
-                && !bytes[j].is_ascii_whitespace()
-                && !matches!(bytes[j], b'=' | b'>' | b'/')
-            {
-                j += 1;
-            }
-            let attr_name = html[name_start..j].to_ascii_lowercase();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let mut value = String::new();
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                    let quote = char::from(bytes[j]);
-                    let value_start = j + 1;
-                    let value_end = html[value_start..]
-                        .find(quote)
-                        .map_or(html.len(), |end| value_start + end);
-                    value = decode_html_entities(&html[value_start..value_end]);
-                    j = (value_end + 1).min(html.len());
-                } else {
-                    let value_start = j;
-                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
-                        j += 1;
-                    }
-                    value = decode_html_entities(&html[value_start..j]);
-                }
-            }
-            if !attr_name.is_empty() {
-                attrs.push((attr_name, value));
-            }
-        }
-        i = j.min(html.len());
-
-        if name == "script" || name == "style" {
-            let close = format!("</{name}");
-            i = html[i..]
-                .to_ascii_lowercase()
-                .find(&close)
-                .map_or(html.len(), |end| i + end);
-        }
-        tags.push((name, attrs));
-    }
-    tags
-}
-
-fn decode_html_entities(raw: &str) -> String {
-    if !raw.contains('&') {
-        return raw.to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let entity = &rest[1..end];
-            let ch = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ => entity
-                    .strip_prefix("#x")
-                    .or_else(|| entity.strip_prefix("#X"))
-                    .map_or_else(
-                        || entity.strip_prefix('#').and_then(|n| n.parse().ok()),
-                        |hex| u32::from_str_radix(hex, 16).ok(),
-                    )
-                    .and_then(char::from_u32),
-            }?;
-            Some((ch, end))
-        });
-        if let Some((ch, end)) = decoded {
-            out.push(ch);
-            rest = &rest[end + 1..];
-        } else {
-            out.push('&');
-            rest = &rest[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn sitemap_locs(xml: &str) -> Vec<String> {
-    let mut locs = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<loc>") {
-        rest = &rest[start + 5..];
-        let Some(end) = rest.find("</loc>") else {
-            break;
-        };
-        locs.push(decode_html_entities(rest[..end].trim()));
-        rest = &rest[end + 6..];
-    }
-    locs
-}
-
-/// Parse `robots.txt` groups and `Sitemap:` lines as RFC 9309 describes them.
-fn parse_robots_txt(body: &str) -> (Vec<RobotsTxtGroup>, Vec<String>) {
-    let mut groups: Vec<RobotsTxtGroup> = Vec::new();
-    let mut sitemaps = Vec::new();
-    let mut in_rules = true;
-    for line in body.trim_start_matches('\u{feff}').lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "user-agent" => {
-                if in_rules {
-                    groups.push(RobotsTxtGroup {
-                        user_agents: Vec::new(),
-                        rules: Vec::new(),
-                    });
-                    in_rules = false;
-                }
-                if let Some(group) = groups.last_mut() {
-                    group.user_agents.push(value.to_string());
-                }
-            }
-            field @ ("allow" | "disallow") => {
-                in_rules = true;
-                if let Some(group) = groups.last_mut() {
-                    if !value.is_empty() {
-                        group.rules.push((field == "allow", value.to_string()));
-                    }
-                }
-            }
-            "sitemap" => sitemaps.push(value.to_string()),
-            _ => {}
-        }
-    }
-    (groups, sitemaps)
-}
-
-/// The `User-agent` lines of the groups whose rules disallow `path`, or `None` when every group
-/// allows it. The longest matching rule wins, and `Allow` wins a tie.
-fn robots_txt_blocking_agents(groups: &[RobotsTxtGroup], path: &str) -> Option<String> {
-    let blocking: Vec<&RobotsTxtGroup> = groups
-        .iter()
-        .filter(|group| {
-            group
-                .rules
-                .iter()
-                .filter(|(_, pattern)| robots_pattern_matches(pattern, path))
-                .max_by_key(|(allow, pattern)| (pattern.len(), *allow))
-                .is_some_and(|(allow, _)| !allow)
-        })
-        .collect();
-    let first = blocking.first()?;
-    let agents = first
-        .user_agents
-        .iter()
-        .map(|agent| format!("`User-agent: {agent}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(match blocking.len() {
-        1 => agents,
-        n => format!("{agents} and {} other group(s)", n - 1),
-    })
-}
-
-/// RFC 9309 path matching: `*` matches any run of characters and a trailing `$` anchors the end.
-fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
-    let (pattern, anchored) = pattern
-        .strip_suffix('$')
-        .map_or((pattern, false), |p| (p, true));
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let mut rest = path;
-    for (index, part) in parts.iter().enumerate() {
-        if index == 0 {
-            let Some(after) = rest.strip_prefix(part) else {
-                return false;
-            };
-            rest = after;
-        } else if index == parts.len() - 1 && anchored {
-            return rest.ends_with(part);
-        } else if let Some(found) = rest.find(part) {
-            rest = &rest[found + part.len()..];
-        } else {
-            return false;
-        }
-    }
-    !anchored || rest.is_empty()
-}
-
-fn list_formal_models(app_dir: &Path) -> Vec<String> {
-    let tests_dir = app_dir.join("tests");
-    if !tests_dir.is_dir() {
-        return Vec::new();
-    }
-    let mut stems: Vec<String> = fs::read_dir(&tests_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some("rs")
-                && path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.starts_with("formal_"))
-        })
-        .filter_map(|path| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(ToOwned::to_owned)
-        })
-        .collect();
-    stems.sort();
-    stems
-}
-
-fn normalize_formal_model_name(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches(".rs");
-    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if basename.starts_with("formal_") {
-        basename.to_string()
-    } else {
-        format!("formal_{basename}")
-    }
-}
-
-fn resolve_formal_model_targets(
-    app_dir: &Path,
-    model_filter: Option<&str>,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let discovered = list_formal_models(app_dir);
-    if discovered.is_empty() {
-        return Err(
-            "no Stateright formal model tests found under `tests/formal_*.rs`. Add `stateright = \"0.31\"` under `[dev-dependencies]` and follow `.agents/skills/verify-model/SKILL.md`."
-                .into(),
-        );
-    }
-
-    if let Some(raw) = model_filter {
-        let target = normalize_formal_model_name(raw);
-        if discovered.iter().any(|stem| stem == &target) {
-            return Ok(vec![target]);
-        }
-        return Err(format!(
-            "formal model `{raw}` not found under `{}/tests/` (available: {})",
-            app_dir.display(),
-            discovered.join(", ")
-        )
-        .into());
-    }
-
-    Ok(discovered)
-}
-
-async fn run_verify_model(
-    app_dir: &Path,
-    model_filter: Option<&str>,
-    package: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let targets = resolve_formal_model_targets(app_dir, model_filter)?;
-    let manifest_path = resolve_cargo_manifest_path(app_dir);
-    let use_nextest = command_first_line("cargo", &["nextest", "--version"])
-        .await
-        .is_some();
-
-    println!(
-        "[slabs verify model] running {} formal model target(s): {}",
-        targets.len(),
-        targets.join(", ")
-    );
-
-    let mut cmd = Command::new("cargo");
-    if use_nextest {
-        cmd.arg("nextest").arg("run");
-    } else {
-        cmd.arg("test");
-    }
-    if let Some(manifest) = &manifest_path {
-        cmd.arg("--manifest-path").arg(manifest);
-    }
-    if let Some(pkg) = package {
-        cmd.arg("--package").arg(pkg);
-    }
-    for target in &targets {
-        cmd.arg("--test").arg(target);
-    }
-    cmd.current_dir(app_dir);
-
-    let status = cmd.status().await?;
-    if !status.success() {
-        return Err(format!("Stateright formal model verification failed (exit={status})").into());
-    }
-
-    println!(
-        "[slabs verify model] PASS — verified {} formal model target(s).",
-        targets.len()
-    );
     Ok(())
 }
 
@@ -10731,8 +10046,8 @@ fn parse_slab_contract(rel_file: &str, feature: &str, stem: &str, content: &str)
 
     let auth = detect_auth_guard(&non_test_code).to_string();
     let skip_csrf = non_test_code.contains(".skip_csrf(");
-    let csrf_token =
-        non_test_code.contains("verify_action_token(") || non_test_code.contains("verify_csrf(");
+    let csrf_token = non_test_code.contains("verify_action_token(")
+        || non_test_code.contains("verify_action_token_header(");
 
     let sql_queries = extract_sql_queries_from_source(content, true);
     let (tables_read, tables_written) = extract_tables_from_sql_queries(&sql_queries);
@@ -12279,10 +11594,10 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 ## Security, payloads, and HTML
 
 - Every slab either calls `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle` or explicitly declares `.public()` on `SlabDef` (enforced as a hard `missing-auth-guard` error by `slabs check`). Protected slabs verify resource ownership or tenant scoping against `session.user_id`; review every `possible-idor` warning from `[security]` and add `// slabs:allow-unscoped: <reason>` only for genuinely public or shared resources.
-- Auth, magic-link, and expensive endpoints call `ctx.rate_limit.check(...)`.
+- Auth, magic-link, and expensive endpoints call `ctx.rate_limit.check_in(namespace, key, max, window_secs)?` with isolated namespaces per route family.
 - Upload and webhook slabs set explicit `.max_body_bytes(...)` limits and stream large blobs via `ctx.storage.put_stream(...)` / `get_stream(...)` instead of buffering entire payloads in RAM.
 - State-changing endpoints rely on the Slabs Fetch Metadata and `Origin` CSRF checks. Only endpoints that authenticate a non-browser caller another way, such as signed inbound webhooks, declare `.skip_csrf()`.
-- Slabs that delete data or change permissions verify an action token. Examples are account or organization deletion, member removal, role changes, and ownership transfer. The confirming form renders `html::action_token(&ctx.auth, &session.id, &Method::POST, path)` in a hidden `csrf_token` field. The handler calls `html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?` right after the session guard. In `slabs manifest`, each of these slabs shows `(csrf_token)` next to its auth guard.
+- Slabs that delete data or change permissions verify an action token. Examples are account or organization deletion, member removal, role changes, and ownership transfer. Confirming POST forms render `html::action_token(&ctx.auth, &session.id, &Method::POST, path)` in a hidden `csrf_token` field and verify with `html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?`; `hx-delete` / `hx-put` / `hx-patch` buttons pass `htmx::action_token_headers(&ctx.auth, &session.id, &Method::DELETE, path)` in `hx-headers` and verify with `html::verify_action_token_header(&ctx.auth, &session.id, &Method::DELETE, uri.path(), &headers)?`. In `slabs manifest`, each of these slabs shows `(csrf_token)` next to its auth guard.
 - User-authored Markdown is rendered with `html::render_markdown(&text)` rather than `PreEscaped(`. Any legitimate `PreEscaped(` outside `#[cfg(test)]` has a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
 - Blob download slabs set safe `Content-Disposition` headers for untrusted uploads and do not serve user HTML or SVG inline under the app origin.
 - No hardcoded secrets (Stripe live keys, Resend API keys, PEM private keys, or production placeholder secrets) exist anywhere in source or config files.
@@ -12520,65 +11835,6 @@ const STARTER_BOMBADIL_SPEC: &str = include_str!("../templates/bombadil-app.ts")
 const UI_CHECKS: &str = include_str!("../templates/ui-checks.js");
 
 const SKILL_VERIFY_UI: &str = include_str!("../skills/verify-ui/SKILL.md");
-
-const SKILL_VERIFY_MODEL: &str = r#"---
-name: verify-model
-description: Exhaustive backend state-machine and concurrency model checking with Stateright (`tests/formal_*.rs`). Use when adding or auditing multi-step write state machines, optimistic locking, background job races, transactional idempotency, or fractional list ordering.
----
-
-# Verify Backend State Machines with Stateright
-
-Use [Stateright](https://docs.rs/stateright) to exhaustively check domain state machines and concurrency interleavings in pure Rust (`tests/formal_*.rs`). Models run inside normal `slabs check` / `cargo nextest run` and via `slabs verify model` with zero external runtimes.
-
-## 1. When to write a formal model
-
-Add a `tests/formal_<domain>.rs` model whenever a feature coordinates state across concurrent requests, background jobs, or external retries:
-
-- **Optimistic offline locking**: `WHERE id = ? AND version = ?` or `expected_fingerprint` conflict checks on shared records.
-- **`BEGIN IMMEDIATE` TOCTOU boundaries**: any flow that performs work outside a transaction (HTTP probe, Argon2id hash, pre-check query) before mutating inside `ctx.db.begin().await?`.
-- **Idempotent transitions & webhooks**: `INSERT OR IGNORE` + `rows_affected() > 0` guards, `claim_idempotency_in_tx`, replay windows, and duplicate-event suppression.
-- **Fractional list positioning**: `slabs::prelude::position::between` neighbor validation and concurrent drag-and-drop reorders.
-- **Job leasing & SLA timers**: delayed escalations, entropy sweeps, retries, and crash recovery.
-
-## 2. Set up the model test
-
-1. Add Stateright under `[dev-dependencies]` in `Cargo.toml`:
-
-```toml
-[dev-dependencies]
-stateright = "0.31"
-```
-
-2. Create `tests/formal_<domain>.rs` mirroring your real SQL transaction boundaries:
-   - Keep every pre-transaction read or I/O step as a **separate action** from the `BEGIN IMMEDIATE` commit action so Stateright explores every interleaving in between.
-   - Invoke pure production helpers directly inside the model (for example `slabs::prelude::position::between`) so the proof covers real math and edge cases.
-   - Bound the state space cleanly (`max_steps` / finite entities) so exhaustive BFS finishes in milliseconds while exploring hundreds to thousands of unique states.
-
-3. Follow the **dual-test pattern** in every `tests/formal_<domain>.rs`:
-   - **Positive exhaustive proof**: run `model.checker().spawn_bfs().join()`, call `checker.assert_properties()` with `Property::always` safety invariants and `Property::sometimes` reachability witnesses, and assert `checker.unique_state_count() >= N` so the model never silently collapses to a trivial graph.
-   - **Negative counterexample test**: toggle off the critical guard (for example, check before `BEGIN IMMEDIATE`, omit `rows_affected() > 0`, or skip adjacency validation) and assert `checker.discovery("<invariant_name>").is_some()` to prove your model actually catches the bug.
-
-4. Keep strict Slabs Clippy lints happy in `tests/formal_*.rs`:
-   - `Property::always` / `Property::sometimes` expect function pointers (`|model, state| ...`); never capture `self` in the closure.
-   - Avoid `.unwrap()`, `.expect()`, and `slice[idx]` inside `impl Model` and helper functions (only `#[test]` functions are exempted by `clippy.toml`).
-
-## 3. Run and triage
-
-```bash
-# Run all discovered tests/formal_*.rs models
-slabs verify model
-
-# Run a single formal model target
-slabs verify model --model formal_incident_lifecycle
-```
-
-When Stateright finds a counterexample:
-
-1. Read the minimal action trace returned by `checker.discovery(...)` to see the exact interleaving that broke the invariant.
-2. Reproduce the failure in a co-located SQLite test inside the owning `slabs/<feature>/<action>.rs` or `jobs/<name>.rs`.
-3. Fix the root cause (typically moving a check inside `BEGIN IMMEDIATE`, adding a `version`/`fingerprint` or `rows_affected() > 0` guard, or validating neighbor adjacency).
-4. Re-run `slabs verify model` and `slabs check --no-docs`. Never weaken an invariant to silence a real concurrency bug.
-"#;
 
 #[cfg(test)]
 mod tests {
@@ -13284,6 +12540,8 @@ ENV SLABS_ENV=development
         ));
         assert!(workflow.contains("labels: GH_SHA=${{ env.SHA }}"));
         assert!(workflow.contains("build-args: SLABS_GIT_SHA=${{ env.SHA }}"));
+        assert!(workflow.contains("fetch-depth: 0"));
+        assert!(workflow.contains("git merge-base --is-ancestor \"$SHA\" \"$live\""));
         assert!(workflow.contains("timeout-minutes: 30\n        uses: docker/build-push-action@"));
         assert!(workflow.contains(
             "timeout-minutes: 10\n        env:\n          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}\n        run: flyctl deploy --app \"$FLY_APP\" --image \"$IMAGE\" --strategy immediate"
@@ -13295,12 +12553,12 @@ ENV SLABS_ENV=development
         assert!(!workflow.contains("{CI_USES_"));
         assert!(!workflow.contains('\t'));
 
-        // The deploy token belongs to the three flyctl steps, never to the job.
+        // The deploy token belongs to the four flyctl steps, never to the job.
         let token_lines: Vec<&str> = workflow
             .lines()
             .filter(|line| line.contains("FLY_API_TOKEN: "))
             .collect();
-        assert_eq!(token_lines.len(), 3);
+        assert_eq!(token_lines.len(), 4);
         assert!(token_lines
             .iter()
             .all(|line| *line == "          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}"));
@@ -13424,8 +12682,9 @@ ENV SLABS_ENV=development
         assert!(bug_slab.contains(".max_body_bytes(11 * 1024 * 1024)"));
         assert!(bug_slab.contains("const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;"));
         assert!(bug_slab.contains("const MAX_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;"));
-        assert!(bug_slab.contains("const RATE_LIMIT_MAX_REPORTS: u32 = 5;"));
+        assert!(bug_slab.contains("const RATE_LIMIT_MAX_REPORTS: u64 = 5;"));
         assert!(bug_slab.contains("const RATE_LIMIT_WINDOW_SECS: u64 = 900;"));
+        assert!(bug_slab.contains("const MAX_BUG_STORAGE_BYTES: i64 = 250 * 1024 * 1024;"));
         assert!(bug_slab.contains("fn verify_attachment_magic_bytes("));
         assert!(bug_slab.contains("bytes.get(8..12) == Some(b\"WEBP\")"));
         let bug_slab_prod = bug_slab.split("#[cfg(test)]").next().unwrap_or("");
@@ -13435,7 +12694,8 @@ ENV SLABS_ENV=development
             .contains("accept=\"image/png,image/jpeg,image/webp,image/gif,text/plain,.txt,.log\""));
         assert!(bug_slab.contains("max 5 MiB each, 10 MiB total"));
         assert!(bug_slab.contains("ctx.auth.require_session(&jar).await?"));
-        assert!(bug_slab.contains("ctx.rate_limit.check_pair("));
+        assert!(bug_slab.contains("ctx.rate_limit.check_in("));
+        assert!(bug_slab.contains("scope_usage_bytes(\"bug_report\")"));
         assert!(bug_slab.contains(".storage"));
         assert!(bug_slab.contains("\"bug_report\""));
         assert!(bug_slab.contains(".put_scoped("));
@@ -13494,6 +12754,8 @@ ENV SLABS_ENV=development
         assert!(dockerfile.contains("ENV SLABS_PUBLIC_DIR=/app/public"));
         assert!(dockerfile.contains("ENV SLABS_COOKIE_SECURE=true"));
         assert!(dockerfile.contains("ENV SLABS_TRUST_PROXY=true"));
+        assert!(dockerfile.contains("ENV MALLOC_ARENA_MAX=2"));
+        assert!(dockerfile.contains("ENV MALLOC_MMAP_THRESHOLD_=1048576"));
         assert!(dockerfile.contains("/health/ready"));
 
         let entrypoint = fs::read_to_string(app_dir.join("docker-entrypoint.sh")).unwrap();
@@ -13559,7 +12821,6 @@ ENV SLABS_ENV=development
             "deploy-app",
             "fix-incident",
             "verify-ui",
-            "verify-model",
         ];
         for skill in skill_names {
             let agents_path = app_dir.join(".agents/skills").join(skill).join("SKILL.md");
@@ -13885,40 +13146,6 @@ ENV SLABS_ENV=development
             example, ci,
             "update the workflow in docs/src/getting-started/development.md"
         );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn discovers_and_filters_formal_model_targets() {
-        let tmp = temp_test_dir("formal_models");
-        assert_eq!(list_formal_models(&tmp), Vec::<String>::new());
-        assert!(resolve_formal_model_targets(&tmp, None).is_err());
-
-        fs::create_dir_all(tmp.join("tests")).unwrap();
-        fs::write(tmp.join("tests/end_to_end.rs"), "").unwrap();
-        fs::write(tmp.join("tests/formal_incident_lifecycle.rs"), "").unwrap();
-        fs::write(tmp.join("tests/formal_card_lifecycle.rs"), "").unwrap();
-
-        let all = resolve_formal_model_targets(&tmp, None).unwrap();
-        assert_eq!(
-            all,
-            vec!["formal_card_lifecycle", "formal_incident_lifecycle"]
-        );
-
-        assert_eq!(
-            resolve_formal_model_targets(&tmp, Some("formal_incident_lifecycle")).unwrap(),
-            vec!["formal_incident_lifecycle"]
-        );
-        assert_eq!(
-            resolve_formal_model_targets(&tmp, Some("card_lifecycle")).unwrap(),
-            vec!["formal_card_lifecycle"]
-        );
-        assert_eq!(
-            resolve_formal_model_targets(&tmp, Some("tests/formal_card_lifecycle.rs")).unwrap(),
-            vec!["formal_card_lifecycle"]
-        );
-        assert!(resolve_formal_model_targets(&tmp, Some("missing")).is_err());
-
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -14903,13 +14130,13 @@ async fn handle(ctx: AppCtx, jar: CookieJar, uri: Uri, SlabForm(input): SlabForm
 #[cfg(test)]
 mod tests {}
 "#;
-        let legacy_check = r#"
+        let header_check = r#"
 pub fn slab() -> SlabDef {
-    SlabDef::post("/settings/sessions/revoke", handle).name("settings.revoke_sessions")
+    SlabDef::delete("/monitors/{id}", handle).name("monitors.delete")
 }
-async fn handle(ctx: AppCtx, jar: CookieJar, SlabForm(input): SlabForm<Form>) {
+async fn handle(ctx: AppCtx, jar: CookieJar, headers: HeaderMap, uri: Uri) {
     let session = ctx.auth.require_session(&jar).await?;
-    html::verify_csrf(&ctx.auth, &session.id, &input.csrf_token)?;
+    html::verify_action_token_header(&ctx.auth, &session.id, &Method::DELETE, uri.path(), &headers)?;
 }
 #[cfg(test)]
 mod tests {}
@@ -14928,7 +14155,7 @@ mod tests {
 }
 "#;
         fs::write(tmp.join("slabs/settings/delete_account.rs"), with_check).unwrap();
-        fs::write(tmp.join("slabs/settings/revoke_sessions.rs"), legacy_check).unwrap();
+        fs::write(tmp.join("slabs/settings/delete_monitor.rs"), header_check).unwrap();
         fs::write(
             tmp.join("slabs/settings/update_profile.rs"),
             test_only_check,
@@ -14945,7 +14172,7 @@ mod tests {
                 .csrf_token
         };
         assert!(token_check(&baseline, "slabs/settings/delete_account.rs"));
-        assert!(token_check(&baseline, "slabs/settings/revoke_sessions.rs"));
+        assert!(token_check(&baseline, "slabs/settings/delete_monitor.rs"));
         assert!(!token_check(&baseline, "slabs/settings/update_profile.rs"));
         assert_eq!(
             StaticManifest::from_json(&baseline.to_json()).unwrap(),
@@ -15045,6 +14272,7 @@ async fn run(_ctx: AppCtx) {}
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "baseline"]);
 
@@ -17034,181 +16262,5 @@ unsafe_code = "forbid"
         }
 
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn seo_scan_reads_robots_meta_canonical_and_followable_links() {
-        let html = r##"<!DOCTYPE html><html><head>
-            <meta name="robots" content="noindex, follow">
-            <link rel="canonical" href="https://example.com/login">
-            <!-- <a href="/commented-out">x</a> -->
-            <script>const t = '<a href="/inside-script">';</script>
-            </head><body>
-            <a href="/search?q=a&amp;page=2">Search</a>
-            <a href='/single'>Single</a>
-            <a href=/unquoted>Unquoted</a>
-            <a rel="nofollow noopener" href="/go/mon_1">Visit</a>
-            <a href="mailto:hi@example.com">Mail</a>
-            <a href="#main">Skip</a>
-            <a href="/report.csv" download>Download</a>
-            <A HREF="/upper">Upper</A>
-            </body></html>"##;
-        let signals = scan_html_seo_signals(html);
-        assert!(signals.noindex);
-        assert_eq!(signals.canonicals, vec!["https://example.com/login"]);
-        assert_eq!(
-            signals.links,
-            vec!["/search?q=a&page=2", "/single", "/unquoted", "/upper"]
-        );
-
-        let indexable = scan_html_seo_signals(
-            r#"<meta name="robots" content="index, follow, max-image-preview:large">"#,
-        );
-        assert!(!indexable.noindex);
-        assert!(robots_directives_include_noindex("googlebot: noindex"));
-        assert!(robots_directives_include_noindex("none"));
-        assert!(!robots_directives_include_noindex("noarchive, nosnippet"));
-    }
-
-    #[test]
-    fn seo_robots_txt_matching_follows_rfc_9309_precedence() {
-        let (groups, sitemaps) = parse_robots_txt(
-            "\u{feff}# policy\nUser-agent: *\nAllow: /\nDisallow: /monitors\nDisallow: /go/\nAllow: /go/public\nDisallow: /*.json$\n\nUser-agent: GPTBot\nUser-agent: CCBot\nDisallow: /\n\nSitemap: https://example.com/sitemap.xml\n",
-        );
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[1].user_agents, vec!["GPTBot", "CCBot"]);
-        assert_eq!(sitemaps, vec!["https://example.com/sitemap.xml"]);
-
-        let star_only = &groups[..1];
-        assert_eq!(robots_txt_blocking_agents(star_only, "/login"), None);
-        assert_eq!(
-            robots_txt_blocking_agents(star_only, "/monitors/mon_1").as_deref(),
-            Some("`User-agent: *`")
-        );
-        assert_eq!(robots_txt_blocking_agents(star_only, "/go/public"), None);
-        assert!(robots_txt_blocking_agents(star_only, "/go/mon_1").is_some());
-        assert!(robots_txt_blocking_agents(star_only, "/status.json").is_some());
-        assert_eq!(
-            robots_txt_blocking_agents(star_only, "/status.json?x=1"),
-            None
-        );
-        assert_eq!(
-            robots_txt_blocking_agents(&groups, "/login").as_deref(),
-            Some("`User-agent: GPTBot`, `User-agent: CCBot`")
-        );
-        assert_eq!(
-            robots_txt_blocking_agents(&groups, "/monitors").as_deref(),
-            Some("`User-agent: *` and 1 other group(s)")
-        );
-
-        assert!(robots_pattern_matches("/", "/anything"));
-        assert!(robots_pattern_matches("/a*c$", "/abc"));
-        assert!(!robots_pattern_matches("/a*c$", "/abcd"));
-        assert!(robots_pattern_matches("*", "/x"));
-        assert!(!robots_pattern_matches("/admin", "/adm"));
-    }
-
-    #[test]
-    fn seo_sitemap_locs_decode_entities() {
-        let xml = "<urlset><url><loc> https://example.com/a?x=1&amp;y=2 </loc></url><url><loc>https://example.com/b</loc></url></urlset>";
-        assert_eq!(
-            sitemap_locs(xml),
-            vec!["https://example.com/a?x=1&y=2", "https://example.com/b"]
-        );
-        assert_eq!(
-            decode_html_entities("a&#39;b&#x27;c&unknown;d&"),
-            "a'b'c&unknown;d&"
-        );
-    }
-
-    #[tokio::test]
-    async fn seo_check_reports_conflicting_crawler_signals() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        fn page(head: &str, body: &str) -> String {
-            format!("<!DOCTYPE html><html><head><title>t</title>{head}</head><body>{body}</body></html>")
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = vec![0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let noindex = r#"<meta name="robots" content="noindex, nofollow">"#;
-                let (status, extra, content_type, body) = match path.as_str() {
-                    "/" => ("200 OK", "", "text/html", page(
-                        r#"<link rel="canonical" href="https://example.com/">"#,
-                        r#"<a href="/login">Log in</a><a href="/about">About</a><a href="/private">Private</a><a rel="nofollow" href="/go/x">Go</a>"#,
-                    )),
-                    // `/dupe` serves the same page as `/about`, so its canonical link names `/about`.
-                    "/about" | "/dupe" => ("200 OK", "", "text/html", page(
-                        r#"<link rel="canonical" href="https://example.com/about">"#,
-                        "",
-                    )),
-                    "/login" => ("200 OK", "", "text/html", page(
-                        &format!(r#"{noindex}<link rel="canonical" href="https://example.com/login">"#),
-                        "",
-                    )),
-                    "/private" => ("200 OK", "X-Robots-Tag: noindex\r\n", "text/html", page("", "")),
-                    "/moved" => ("308 Permanent Redirect", "Location: /about\r\n", "text/plain", String::new()),
-                    "/robots.txt" => ("200 OK", "", "text/plain",
-                        "User-agent: *\nAllow: /\nDisallow: /private\n\nSitemap: https://example.com/sitemap.xml\n".to_string()),
-                    "/sitemap.xml" => ("200 OK", "", "application/xml", [
-                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset>",
-                        "<url><loc>https://example.com/</loc></url>",
-                        "<url><loc>https://example.com/about</loc></url>",
-                        "<url><loc>https://example.com/login</loc></url>",
-                        "<url><loc>https://example.com/moved</loc></url>",
-                        "<url><loc>https://example.com/dupe</loc></url>",
-                        "<url><loc>https://example.com/missing</loc></url>",
-                        "</urlset>",
-                    ].concat()),
-                    _ => ("404 Not Found", "", "text/html", page(noindex, "Not found")),
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-        });
-
-        let report = run_seo_consistency_check(&origin).await.unwrap();
-        assert_eq!(report.sitemap_urls_total, 6);
-        assert_eq!(report.sitemap_urls_checked, 6);
-        assert!(report.stopped_early.is_none());
-        assert!(
-            !report.problems.iter().any(|p| p.contains("/go/x")),
-            "nofollow links are not crawled: {:#?}",
-            report.problems
-        );
-        let expected = [
-            "/login has a canonical link and a noindex directive",
-            "robots.txt blocks /private for `User-agent: *`",
-            "The sitemap lists /login, which has a noindex directive",
-            "The sitemap lists /moved, which redirects to /about",
-            "The sitemap lists /dupe, but its canonical link points to https://example.com/about",
-            "The sitemap lists /missing, which returns HTTP 404",
-        ];
-        for needle in expected {
-            assert!(
-                report.problems.iter().any(|p| p.contains(needle)),
-                "missing {needle:?} in {:#?}",
-                report.problems
-            );
-        }
-        assert_eq!(
-            report.problems.len(),
-            expected.len(),
-            "{:#?}",
-            report.problems
-        );
     }
 }

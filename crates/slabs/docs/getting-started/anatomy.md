@@ -176,7 +176,7 @@ A typical production slab holds five parts in that same file:
 
 1. A `pub fn slab() -> SlabDef` declaration naming the HTTP method, path, route name, summary, optional body limit (`.max_body_bytes(...)`), and `.public()` if the route does not require sign-in.
 2. Local input and query structs (`serde::Deserialize` for forms or JSON, `sqlx::FromRow` for SQL rows).
-3. Explicit guards on the first lines of `handle`, such as `ctx.auth.require_session(&jar).await?`, `ctx.auth.require_admin(&jar).await?`, and rate limits via `ctx.rate_limit.check(...)` or `ctx.rate_limit.check_pair(...)`. `slabs check` rejects any non-public slab that omits an auth guard.
+3. Explicit guards on the first lines of `handle`, such as `ctx.auth.require_session(&jar).await?`, `ctx.auth.require_admin(&jar).await?`, and rate limits via `ctx.rate_limit.check(...)` or `ctx.rate_limit.check_in(...)`. `slabs check` rejects any non-public slab that omits an auth guard.
 4. Raw parameterized SQL via `ctx.db.reader()` for reads or `let mut tx = ctx.db.begin().await?;` for `BEGIN IMMEDIATE` writes, followed by a Maud HTML, JSON, or Markdown response.
 5. A co-located `#[cfg(test)] mod tests` module using `crate::test_app().await`, which boots an isolated in-memory SQLite database and temporary storage directory per test.
 

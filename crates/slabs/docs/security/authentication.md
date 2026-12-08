@@ -38,7 +38,7 @@ To prevent pull requests from weakening existing route protection, add a manifes
 slabs manifest --diff origin/main --fail-on-auth-downgrade
 ```
 
-This command exits non-zero whenever a changed slab weakens its auth guard (for example `require_admin -> require_session` or `require_session -> public`), newly enables `.skip_csrf()`, or stops calling `html::verify_action_token` or `html::verify_csrf`.
+This command exits non-zero whenever a changed slab weakens its auth guard (for example `require_admin -> require_session` or `require_session -> public`), newly enables `.skip_csrf()`, or stops calling `html::verify_action_token` or `html::verify_action_token_header`.
 
 ## Hash and verify passwords asynchronously with Argon2id
 
@@ -70,7 +70,7 @@ async fn handle(
 
     let mut v = Validate::new();
     v.email("email", &email)
-        .password_len("password", &input.password, 8, ctx.auth.max_password_chars());
+        .password_len("password", &input.password, 8, 128);
     v.finish()?;
 
     let user_id = id::new("usr");
@@ -99,9 +99,9 @@ async fn handle(
 }
 ```
 
-`ctx.auth.hash_password` enforces a framework-level character cap (`SLABS_MAX_PASSWORD_CHARS`, default `128`, range `1..=1024`, overridable with `AppConfig::with_max_password_chars`) alongside the fixed `MAX_PASSWORD_BYTES` (1024-byte) Argon2id ceiling. Pass `ctx.auth.max_password_chars()` to `Validate::password_len` and HTML `maxlength` attributes so form validation and hashing always agree.
+`ctx.auth.hash_password` enforces the fixed `MAX_PASSWORD_BYTES` (1024-byte) Argon2id ceiling; use `Validate::password_len` with your application's preferred minimum and maximum character lengths (for example `8..=128`).
 
-During sign-in, prefer `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?`. When `stored_hash` is `None`, it still runs an Argon2id check against a dummy hash so callers cannot measure response timing to enumerate registered emails. To verify against a known hash directly, call `ctx.auth.verify_password(&input.password, &stored_hash).await?`. Both verification methods check only the fixed `MAX_PASSWORD_BYTES` (1024-byte) ceiling—not `SLABS_MAX_PASSWORD_CHARS`—so lowering the cap later never locks out existing accounts. To sign out, call `let clear = ctx.auth.destroy_session(&jar).await?;` and return `jar.add(clear)`.
+During sign-in, prefer `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?`. When `stored_hash` is `None`, it still runs an Argon2id check against a dummy hash so callers cannot measure response timing to enumerate registered emails. To verify against a known hash directly, call `ctx.auth.verify_password(&input.password, &stored_hash).await?`. To sign out, call `let clear = ctx.auth.destroy_session(&jar).await?;` and return `jar.add(clear)`.
 
 ## Sign in with single-use 6-character magic links
 
@@ -139,9 +139,9 @@ let (_session, cookie) = ctx.auth.create_session(&user_id, &role, 30).await?;
 Ok((StatusCode::OK, jar.add(cookie)))
 ```
 
-## Issue and verify personal Bearer access tokens
+## Issue, scope, and verify personal Bearer access tokens
 
-Personal access tokens let CLIs, scripts, and AI agents call your endpoints without browser cookies. Tokens start with `slb_` and are stored only as SHA-256 digests in `slabs_access_tokens`.
+Personal access tokens let CLIs, scripts, and AI agents call your endpoints without browser cookies. Tokens start with `slb_` and are stored only as SHA-256 digests in `slabs_access_tokens` (with an optional `scope` column for tenant or organization isolation).
 
 ```rust
 // Require a browser session to mint a new token
@@ -153,7 +153,32 @@ let issued = ctx
 // Return `issued.token` once; plaintext tokens cannot be recovered later.
 ```
 
-Protect API slabs with `require_auth` (read or write) or `require_write_auth` (requires `permission == "write"`):
+For multi-tenant apps or transactional issuance with per-user caps, use `ctx.auth.issue_access_token_in_tx` (with `IssueAccessTokenOptions`) or the scoped view `ctx.scoped(format!("org:{org_id}")).auth`:
+
+```rust
+let scoped = ctx.scoped(format!("org:{org_id}"));
+let mut tx = ctx.db.begin().await?;
+let issued = scoped
+    .auth
+    .issue_access_token_in_tx(
+        &mut tx,
+        &session.user_id,
+        &session.role,
+        "CI deploy script",
+        "write",
+        Some(90),  // ttl_days
+        Some(20),  // max_active_for_user -> 409 Conflict if exceeded
+    )
+    .await?;
+ctx.audit
+    .record_in_tx(&mut tx, Some(&session.user_id), "token.created", "access_token", &issued.id, &serde_json::json!({"org_id": org_id}))
+    .await?;
+tx.commit().await?;
+```
+
+Manage tokens without writing raw SQL against `slabs_access_tokens` using `list_access_tokens`, `get_access_token`, `rename_access_token_in_tx`, `revoke_access_token_in_tx`, `revoke_access_tokens_for_scope_in_tx`, and `revoke_user_access_tokens_for_scope_in_tx` (and their scoped counterparts on `ScopedAuth`).
+
+Protect API slabs with `require_auth` (read or write) or `require_write_auth` (requires `permission == "write"`). When authenticating with a scoped Bearer token, `principal.scope` carries the token's scope (`None` for cookie sessions and unscoped tokens):
 
 ```rust
 async fn handle(
@@ -166,6 +191,7 @@ async fn handle(
         "user_id": principal.user_id,
         "auth_kind": principal.auth_kind,
         "permission": principal.permission,
+        "scope": principal.scope,
     })))
 }
 ```
@@ -248,9 +274,9 @@ Slabs ships defense-in-depth protections enabled by default in `slabs-http`, `sl
 
 - Fetch Metadata and Origin CSRF middleware runs on every cookie-authenticated `POST`, `PUT`, `PATCH`, and `DELETE` request (controlled by `SLABS_CSRF_ENFORCE`, default `true`). It rejects requests with `Sec-Fetch-Site: cross-site` and checks `Origin` against the request `Host` or `SLABS_CORS_ORIGINS`. It also rejects requests that carry neither `Sec-Fetch-Site` nor `Origin`. Every browser in the Baseline Widely Available set sends one of them, so such a request comes from an older browser or a non-browser client. Requests without a `Cookie` header, requests with `Authorization: Bearer`, and routes explicitly marked with `SlabDef::skip_csrf()` bypass this check.
 - Cross-origin CORS stays disabled unless you set a comma-separated allowlist in `SLABS_CORS_ORIGINS`.
-- For actions that delete data or change permissions, also require an action token, as described in the next section. For a token bound to another scope, call `html::csrf_token(&ctx.auth, scope)` when rendering and `html::verify_csrf(&ctx.auth, scope, &form.csrf_token)?` on submission.
-- `htmx::redirect(path)`, `htmx::flash_redirect(...)`, and `htmx::flash_redirect_for(...)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
-- `json_script("boot-data", &payload)?` renders `<script type="application/json">` and `json_ld(&value)?` renders `<script type="application/ld+json">`. Both escape `<`, `>`, `&`, U+2028, and U+2029 so user data cannot break out of the script tag.
+- For actions that delete data or change permissions, also require an action token, as described in the next section (in a hidden form input via `html::action_token` + `html::verify_action_token`, or in an HTMX `X-CSRF-Token` header via `htmx::action_token_headers` + `html::verify_action_token_header`).
+- `htmx::redirect(path)` and `htmx::flash_redirect(&ctx.auth, &headers, jar, path, &flash)` validate that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Use `safe_return_path(raw, fallback)` to sanitize user-supplied `next` / `return_to` paths before redirecting, and call `redirect_external(url)` explicitly for deliberate external URLs.
+- `json_script("boot-data", &payload)?` renders `<script type="application/json">` and `slabs::json_ld(&value)?` renders `<script type="application/ld+json">`. Both escape `<`, `>`, `&`, U+2028, and U+2029 so user data cannot break out of the script tag.
 - `BlobMeta::into_safe_response(bytes, allow_inline_passive)` and `BlobMeta::into_safe_stream_response(body, allow_inline_passive)` set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Length` (on streamed responses), and force `Content-Disposition: attachment` for active file types such as `image/svg+xml` and `text/html`.
 
 ## Require an action token for destructive actions
@@ -318,7 +344,21 @@ async fn handle(
 }
 ```
 
-`slabs manifest` marks these slabs with `(csrf_token)` next to the auth guard, and `slabs manifest --diff <ref> --fail-on-auth-downgrade` fails when a slab stops verifying its token.
+For HTMX buttons that send `hx-post`, `hx-delete`, or `hx-patch` without a `<form>` body, emit the `X-CSRF-Token` header with `htmx::action_token_headers` and verify it with `html::verify_action_token_header`:
+
+```rust
+// Render:
+let action = format!("/members/{member_id}");
+let headers_json = htmx::action_token_headers(&ctx.auth, &session.id, &Method::DELETE, &action);
+let button = maud! {
+    button type="button" hx-delete=(action) hx-headers=(headers_json) { "Remove member" }
+};
+
+// Verify in handler:
+html::verify_action_token_header(&ctx.auth, &session.id, &Method::DELETE, uri.path(), &headers)?;
+```
+
+`slabs manifest` marks both `verify_action_token` and `verify_action_token_header` slabs with `(csrf_token)` next to the auth guard, and `slabs manifest --diff <ref> --fail-on-auth-downgrade` fails when a slab stops verifying its token.
 
 ## Mint and verify purpose-bound signed tokens
 
@@ -395,11 +435,11 @@ In `staging` and `production`, `AppConfig::validate()` rejects any `SLABS_PREVIO
 
 ## Show one-shot flash banners across redirects
 
-Use `Flash`, `htmx::flash_redirect_for`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in SQLite.
+Use `Flash`, `htmx::flash_redirect`, `htmx::take_flash`, and `html::flash_banner` to carry feedback messages across POST-redirect-GET flows without storing UI state in SQLite.
 
 `Flash` has four constructors (`Flash::success`, `Flash::info`, `Flash::warning`, `Flash::error`). Slabs serializes the message into an HMAC-signed `slabs_flash` cookie (`HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=60`, and `Secure` when `cookie_secure` is `true`).
 
-In your mutation slab, return `htmx::flash_redirect_for`. It sets the signed cookie and picks the redirect from the request headers. An HTMX request gets HTTP `200 OK` with `HX-Redirect` and no `Location`, so HTMX loads the destination as a full page. A plain form post gets HTTP `303 See Other` with `Location`, so the form still works without JavaScript:
+In your mutation slab, return `htmx::flash_redirect`. It sets the signed cookie and picks the redirect from the request headers. An HTMX request gets HTTP `200 OK` with `HX-Redirect` and no `Location`, so HTMX loads the destination as a full page. A plain form post gets HTTP `303 See Other` with `Location`, so the form still works without JavaScript:
 
 ```rust
 // slabs/settings/update_profile.rs
@@ -412,7 +452,7 @@ async fn handle(
     let session = ctx.auth.require_session(&jar).await?;
     // ... update profile in SQLite ...
 
-    Ok(htmx::flash_redirect_for(
+    Ok(htmx::flash_redirect(
         &ctx.auth,
         &headers,
         jar,
@@ -422,7 +462,7 @@ async fn handle(
 }
 ```
 
-`htmx::flash_redirect(&ctx.auth, jar, path, &flash)` always returns the `303 See Other`. Use it only for forms that never submit through HTMX. Inside an HTMX request, the browser follows the `303` before HTMX reads `HX-Redirect`, and HTMX swaps the whole destination page into the form's target. `htmx::redirect(path)` returns `200 OK` with `HX-Redirect` and no body, so return it only to HTMX requests.
+`htmx::redirect(path)` returns `200 OK` with `HX-Redirect` and no body, so return it only to HTMX requests.
 
 In the destination `GET` slab, call `htmx::take_flash(&ctx.auth, jar)` to verify and clear the cookie in one step, render `html::flash_banner(flash.as_ref())`, and return the updated `jar` alongside your page:
 
@@ -456,9 +496,9 @@ async fn handle(
 
 ## Enforce rate limits with proxy-aware client IPs
 
-Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler, or use `check_in(namespace, key, max_requests, window_secs)?` and `check_cost_in(namespace, key, cost, max_requests, window_secs)?` to isolate namespaces and charge weighted costs per operation. Call `ctx.rate_limit.check_pair(ip_key, ip_limit, account_key, account_limit, window_secs)?` to enforce both per-IP and per-account budgets in one step. When a key exceeds its limit within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
+Call `ctx.rate_limit.check(key, max_requests, window_secs)?` at the top of any sensitive handler, or use `check_in(namespace, key, max_requests, window_secs)?` and `check_cost_in(namespace, key, cost, max_requests, window_secs)?` to isolate namespaces and charge weighted costs per operation. When a key exceeds its limit within `window_secs`, Slabs returns HTTP `429 Too Many Requests` with a `Retry-After` header and JSON error body.
 
-For unauthenticated endpoints such as login or password reset, extract the caller IP with the `ClientIp` extractor (which delegates to `client_ip_with_header(&headers, peer, ctx.config.trust_proxy, ctx.config.trusted_proxy_header.as_deref())`):
+For unauthenticated endpoints such as login or password reset, extract the caller IP with the `ClientIp` extractor (which delegates to `slabs::http::client_ip_with_header(&headers, peer, ctx.config.trust_proxy, ctx.config.trusted_proxy_header.as_deref())`) and enforce both IP and account namespaces explicitly:
 
 ```rust
 async fn handle(
@@ -467,13 +507,8 @@ async fn handle(
     SlabJson(input): SlabJson<SignInInput>,
 ) -> SlabResult<StatusCode> {
     let email = input.email.trim().to_lowercase();
-    ctx.rate_limit.check_pair(
-        &format!("auth:signin:ip:{ip}"),
-        20,
-        &format!("auth:signin:email:{email}"),
-        5,
-        300,
-    )?;
+    ctx.rate_limit.check_in("auth_signin_ip", &ip, 20, 300)?;
+    ctx.rate_limit.check_in("auth_signin_email", &email, 5, 300)?;
     // Verify credentials and create a session...
     Ok(StatusCode::OK)
 }

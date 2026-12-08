@@ -19,9 +19,10 @@
 //! The [`htmx`] module emits standard `HX-*` headers and `hx-swap-oob` fragments:
 //!
 //! - [`htmx::redirect`] triggers a full same-origin navigation via `HX-Redirect` (sanitized against open redirects).
-//! - [`htmx::flash_redirect_for`] sets a signed flash cookie and redirects with `HX-Redirect` for HTMX requests and `303 See Other` for plain form posts.
-//! - [`redirect_external`] emits an explicit `303 See Other` redirect to an `http://` or `https://` URL.
+//! - [`htmx::flash_redirect`] sets a signed flash cookie and redirects with `HX-Redirect` for HTMX requests and `303 See Other` for plain form posts.
+//! - [`redirect_external`] emits an explicit `303 See Other` redirect (with `X-Robots-Tag: noindex, nofollow`) to an `http://` or `https://` URL.
 //! - [`htmx::with_trigger`] attaches an `HX-Trigger` client event header to a fragment.
+//! - [`htmx::action_token_headers`] formats an `hx-headers` JSON object carrying [`ACTION_TOKEN_HEADER`] (`"x-csrf-token"`) for `hx-delete` / `hx-put` / `hx-patch` requests.
 //! - [`htmx::oob`], [`htmx::oob_replace`], and [`htmx::oob_delete`] wrap sanitized out-of-band DOM swaps.
 //! - [`htmx::is_htmx`] and [`htmx::wants_json`] inspect `HX-Request` and `Accept` headers.
 //!
@@ -30,8 +31,8 @@
 //! `slabs-http` already blocks cross-site, cookie-authenticated mutations with Fetch Metadata and
 //! `Origin` checks. For actions that delete data or change permissions, also require a token:
 //! [`action_token`] mints an expiring HMAC-signed token bound to the session, HTTP method, and
-//! action path, and [`verify_action_token`] checks it in the handling slab. [`csrf_token`] and
-//! [`verify_csrf`] mint and verify tokens bound to an arbitrary scope, such as a session id.
+//! action path, and [`verify_action_token`] (or [`verify_action_token_header`] for `X-CSRF-Token`
+//! requests) checks it in the handling slab.
 //!
 //! # Usage
 //!
@@ -69,28 +70,11 @@ pub use slabs_core::Theme;
 /// Cookie name used to store one-shot signed flash messages.
 pub const FLASH_COOKIE_NAME: &str = "slabs_flash";
 
-/// Cookie name used by [`read_theme_cookie`] and [`set_theme_cookie`] to persist an opt-in
-/// signed user [`Theme`] preference (`system`, `light`, or `dark`).
-pub const THEME_COOKIE_NAME: &str = "slabs_theme";
-
-/// Read and verify the signed [`THEME_COOKIE_NAME`] preference cookie from `jar`, falling back
-/// to `default` (typically `ctx.config.default_theme`) when absent, malformed, or tampered.
-#[must_use]
-pub fn read_theme_cookie(auth: &Auth, jar: &CookieJar, default: Theme) -> Theme {
-    auth.verify_cookie(jar, THEME_COOKIE_NAME)
-        .map_or(default, |raw| Theme::parse_theme(&raw))
-}
-
-/// Sign and store a user's [`Theme`] preference in the [`THEME_COOKIE_NAME`] cookie (1-year TTL,
-/// `HttpOnly`, `SameSite=Lax`, `Path=/`).
-pub fn set_theme_cookie(auth: &Auth, jar: CookieJar, theme: Theme) -> SlabResult<CookieJar> {
-    let cookie = auth.sign_cookie(
-        THEME_COOKIE_NAME,
-        theme.as_str(),
-        std::time::Duration::from_hours(365 * 24),
-    )?;
-    Ok(jar.add(cookie))
-}
+/// Request header carrying a per-action CSRF token on `hx-delete`, `hx-put`, and `hx-patch`
+/// requests (where query parameters would leak tokens into access logs).
+///
+/// The framework's CORS middleware allowlists this header automatically.
+pub const ACTION_TOKEN_HEADER: &str = "x-csrf-token";
 
 /// External service-worker registration script served at `/_slabs/vendor/sw-register.js`.
 ///
@@ -186,6 +170,7 @@ pub fn safe_return_path<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
 
 /// Emit an explicit `303 See Other` redirect to an external `http://` or `https://` URL.
 ///
+/// Sets `X-Robots-Tag: noindex, nofollow` so search engines do not index redirect bounce routes.
 /// Rejects non-HTTP(S) schemes (such as `javascript:`, `data:`, or relative paths) and any URL
 /// containing ASCII control characters (`< 0x20` or `0x7F`).
 pub fn redirect_external(url: &str) -> SlabResult<Response> {
@@ -207,6 +192,10 @@ pub fn redirect_external(url: &str) -> SlabResult<Response> {
     let mut headers = HeaderMap::new();
     headers.insert(header::LOCATION, target.clone());
     headers.insert("hx-redirect", target);
+    headers.insert(
+        "x-robots-tag",
+        HeaderValue::from_static("noindex, nofollow"),
+    );
     Ok((StatusCode::SEE_OTHER, headers).into_response())
 }
 
@@ -389,15 +378,25 @@ pub mod htmx {
         (jar, flash)
     }
 
-    /// Set a signed [`Flash`] cookie and return `303 See Other` with both `Location` and `HX-Redirect`.
+    /// Set a signed [`Flash`] cookie and redirect to `location` in the form the request expects.
     ///
-    /// Use this for forms that submit without HTMX. For a slab that HTMX forms submit to, use
-    /// [`flash_redirect_for`]: the browser follows a `303` inside HTMX's request before HTMX reads
-    /// `HX-Redirect`, so HTMX swaps the whole destination page into the form's target. Falls back
-    /// to `"/"` if `location` is not a safe relative path (blocking open redirects such as
+    /// For an HTMX request (`HX-Request: true`), returns `200 OK` with `HX-Redirect` and no
+    /// `Location`, so HTMX loads the destination as a full page instead of swapping it into the
+    /// form's target. Every other request gets `303 See Other` with `Location`, so the same slab
+    /// still works when JavaScript is off. Both responses carry the flash cookie. Falls back to
+    /// `"/"` if `location` is not a safe relative path (blocking open redirects such as
     /// `//evil.com`).
-    pub fn flash_redirect(auth: &Auth, jar: CookieJar, location: &str, flash: &Flash) -> Response {
+    pub fn flash_redirect(
+        auth: &Auth,
+        headers: &HeaderMap,
+        jar: CookieJar,
+        location: &str,
+        flash: &Flash,
+    ) -> Response {
         let jar = set_flash(auth, jar, flash);
+        if is_htmx(headers) {
+            return (jar, redirect(location)).into_response();
+        }
         let safe_location = if is_safe_relative_path(location) {
             location
         } else {
@@ -405,32 +404,24 @@ pub mod htmx {
         };
         let target =
             HeaderValue::from_str(safe_location).unwrap_or_else(|_| HeaderValue::from_static("/"));
-        let mut headers = HeaderMap::new();
-        headers.insert(header::LOCATION, target.clone());
-        headers.insert("hx-redirect", target);
-        (StatusCode::SEE_OTHER, jar, headers).into_response()
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::LOCATION, target);
+        (StatusCode::SEE_OTHER, jar, resp_headers).into_response()
     }
 
-    /// Set a signed [`Flash`] cookie and redirect to `location` in the form the request expects.
+    /// Format an `hx-headers` JSON attribute value carrying a signed per-action CSRF token in
+    /// `X-CSRF-Token` for `hx-delete`, `hx-put`, or `hx-patch` buttons.
     ///
-    /// For an HTMX request (`HX-Request: true`), returns `200 OK` with `HX-Redirect` and no
-    /// `Location`, so HTMX loads the destination as a full page instead of swapping it into the
-    /// form's target. Every other request gets the `303 See Other` with `Location` that
-    /// [`flash_redirect`] returns, so the same slab still works when JavaScript is off. Both
-    /// responses carry the flash cookie. Falls back to `"/"` if `location` is not a safe relative
-    /// path (blocking open redirects such as `//evil.com`).
-    pub fn flash_redirect_for(
+    /// Verify the header in the handling slab with [`super::verify_action_token_header`].
+    #[must_use]
+    pub fn action_token_headers(
         auth: &Auth,
-        headers: &HeaderMap,
-        jar: CookieJar,
-        location: &str,
-        flash: &Flash,
-    ) -> Response {
-        if is_htmx(headers) {
-            (set_flash(auth, jar, flash), redirect(location)).into_response()
-        } else {
-            flash_redirect(auth, jar, location, flash)
-        }
+        session_id: &str,
+        method: &http::Method,
+        path: &str,
+    ) -> String {
+        let token = super::action_token(auth, session_id, method, path);
+        serde_json::json!({ "X-CSRF-Token": token }).to_string()
     }
 
     fn decode_flash(auth: &Auth, raw: &str) -> Option<Flash> {
@@ -456,7 +447,7 @@ pub mod htmx {
     ///
     /// Return this only to HTMX requests. A form submitted without HTMX receives an empty page,
     /// so a slab that serves both checks [`is_htmx`] and redirects other requests with
-    /// `axum::response::Redirect::to`, or uses [`flash_redirect_for`] when it sets a flash
+    /// `axum::response::Redirect::to`, or uses [`flash_redirect`] when it sets a flash
     /// message. Falls back to `"/"` if `path` is not a safe relative path (blocking open
     /// redirects).
     pub fn redirect(path: &str) -> Response {
@@ -943,9 +934,9 @@ impl<'a> Page<'a> {
     /// Add a `<link rel="canonical" href="...">` tag in `<head>`.
     ///
     /// Pass the absolute URL of the preferred version of this page, for example
-    /// `format!("{}/books/{id}", ctx.public_base_url(None))`. Leave it unset on pages marked
-    /// [`Robots::NoIndex`] or [`Robots::NoIndexNoFollow`]: a canonical link asks search engines to
-    /// index a URL, and the robots tag asks them not to.
+    /// `ctx.public_url(None, &format!("/books/{id}"))`. If [`Page::robots`] is set to
+    /// [`Robots::NoIndex`] or [`Robots::NoIndexNoFollow`], [`Page::render`] omits the canonical
+    /// link automatically so contradictory crawler directives cannot be emitted.
     #[must_use]
     pub fn canonical(mut self, url: impl Into<String>) -> Self {
         self.canonical = Some(url.into());
@@ -1088,6 +1079,9 @@ impl<'a> Page<'a> {
         let body_class_attr = (!self.body_class.is_empty()).then_some(self.body_class.as_str());
         let hx_ext_attr = include_idiomorph.then_some("morph");
 
+        let emit_canonical =
+            !matches!(self.robots, Some(Robots::NoIndex | Robots::NoIndexNoFollow));
+
         html! {
             (DOCTYPE)
             html lang=(self.lang) class=[html_class] data-theme=[data_theme] {
@@ -1133,8 +1127,10 @@ impl<'a> Page<'a> {
                         meta name="apple-mobile-web-app-capable" content="yes";
                     }
                     title { (self.title) }
-                    @if let Some(ref url) = self.canonical {
-                        link rel="canonical" href=(url);
+                    @if emit_canonical {
+                        @if let Some(ref url) = self.canonical {
+                            link rel="canonical" href=(url);
+                        }
                     }
                     @for markup in &self.head {
                         (markup)
@@ -1254,114 +1250,17 @@ pub fn email_layout(title: &str, body: Markup) -> Markup {
     }
 }
 
-/// Validate that `url` is a clickable absolute `http://` or `https://` URL safe for outbound
-/// emails.
-///
-/// Rejects relative paths (`/foo`), protocol-relative URLs (`//evil.example`), non-HTTP schemes
-/// (`javascript:`, `data:`), empty hosts, whitespace, and control characters.
-#[must_use]
-pub fn safe_email_url(url: &str) -> Option<&str> {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    Some(trimmed)
-}
-
-/// Resolve `url` into a full clickable `http://` or `https://` email URL.
-///
-/// Passes through valid absolute URLs unchanged, upgrades single-leading-`/` relative paths
-/// against `base_url`, and returns `None` for unsafe schemes (`javascript:`, `data:`),
-/// protocol-relative URLs (`//...`), or an invalid `base_url`.
-#[must_use]
-pub fn resolve_email_url(base_url: &str, url: &str) -> Option<String> {
-    if let Some(abs) = safe_email_url(url) {
-        return Some(abs.to_owned());
-    }
-    let trimmed = url.trim();
-    if is_safe_relative_path(trimmed) && !trimmed.chars().any(char::is_whitespace) {
-        let base = safe_email_url(base_url.trim().trim_end_matches('/'))?;
-        return Some(format!("{base}{trimmed}"));
-    }
-    None
-}
-
-/// Render an inline-styled primary button and copy-paste fallback URL for HTML emails wrapped in
-/// [`email_layout`].
-///
-/// Returns empty markup when `label` is blank or `url` is not a valid absolute `http://` /
-/// `https://` URL (preventing broken relative links or unsafe schemes in email clients).
-#[must_use]
-pub fn email_cta(label: &str, url: &str) -> Markup {
-    let label = label.trim();
-    let Some(href) = safe_email_url(url).filter(|_| !label.is_empty()) else {
-        return html! {};
-    };
-    html! {
-        p style="margin:20px 0;" {
-            a
-                href=(href)
-                style="display:inline-block;padding:10px 18px;background:#18181b;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;"
-            {
-                (label)
-            }
-        }
-        p style="margin:0 0 12px;font-size:12px;color:#71717a;word-break:break-all;" {
-            "Or copy and paste this link: "
-            a href=(href) style="color:#3f3f46;" { (href) }
-        }
-    }
-}
-
-/// Render a subtle underlined footer or secondary link for HTML emails wrapped in
-/// [`email_layout`].
-///
-/// Returns empty markup when `label` is blank or `url` is not a valid absolute `http://` /
-/// `https://` URL.
-#[must_use]
-pub fn email_link(label: &str, url: &str) -> Markup {
-    let label = label.trim();
-    let Some(href) = safe_email_url(url).filter(|_| !label.is_empty()) else {
-        return html! {};
-    };
-    html! {
-        a href=(href) style="color:#71717a;text-decoration:underline;" { (label) }
-    }
-}
-
-/// Generate a domain-separated, expiring HMAC-signed CSRF token bound to `scope`.
-///
-/// Uses 16 cryptographically random bytes (`OsRng`, 32 lowercase hex chars), embeds a 4-hour
-/// Unix timestamp expiration, and signs `"{scope}\0{exp}\0{nonce}"` under domain `"csrf:v1"`.
-/// Returns `"{exp}.{nonce}.{sig}"`.
-pub fn csrf_token(auth: &Auth, scope: &str) -> String {
-    sign_csrf(auth, CSRF_DOMAIN, scope)
-}
-
-/// Verify a submitted CSRF token against `scope`.
-///
-/// Returns a `403 Forbidden` [`SlabError`] if the token format, nonce, expiration, or
-/// domain-separated HMAC signature is invalid.
-pub fn verify_csrf(auth: &Auth, scope: &str, token: &str) -> SlabResult<()> {
-    verify_signed_csrf(auth, CSRF_DOMAIN, scope, token)
-}
-
 /// Generate an expiring CSRF token that authorizes one action: `method` on `path` for the
 /// session `session_id`.
 ///
 /// Render it as a hidden `csrf_token` field in the form that confirms a destructive or
-/// permission-changing action, and check it with [`verify_action_token`] in the slab that handles
-/// the submission. Pass the concrete action path, such as `/organizations/org_1/delete`, so a
-/// token minted for one action or resource cannot authorize another. A query string or fragment
-/// and a trailing slash are ignored. Tokens expire after four hours, so render them on the page
-/// that confirms the action rather than on long-lived pages.
-///
-/// Action tokens are signed under their own domain (`"csrf-action:v1"`), so a [`csrf_token`]
-/// never verifies as an action token and an action token never verifies as a [`csrf_token`].
+/// permission-changing action (or pass [`htmx::action_token_headers`] into `hx-headers` on
+/// `hx-delete` / `hx-put` / `hx-patch` buttons), and check it with [`verify_action_token`] or
+/// [`verify_action_token_header`] in the slab that handles the submission. Pass the concrete
+/// action path, such as `/organizations/org_1/delete`, so a token minted for one action or
+/// resource cannot authorize another. A query string or fragment and a trailing slash are ignored.
+/// Tokens expire after four hours, so render them on the page that confirms the action rather than
+/// on long-lived pages.
 #[must_use]
 pub fn action_token(auth: &Auth, session_id: &str, method: &http::Method, path: &str) -> String {
     sign_csrf(
@@ -1391,7 +1290,26 @@ pub fn verify_action_token(
     )
 }
 
-const CSRF_DOMAIN: &str = "csrf:v1";
+/// Verify an [`action_token`] sent in the [`ACTION_TOKEN_HEADER`] (`X-CSRF-Token`) request header
+/// for `method` on `path` in the session `session_id`.
+///
+/// Pair with [`htmx::action_token_headers`] on `hx-delete`, `hx-put`, and `hx-patch` buttons so
+/// tokens never travel in query strings or access logs. `slabs manifest` detects calls to this
+/// helper alongside [`verify_action_token`].
+pub fn verify_action_token_header(
+    auth: &Auth,
+    session_id: &str,
+    method: &http::Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> SlabResult<()> {
+    let token = headers
+        .get(ACTION_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    verify_action_token(auth, session_id, method, path, token)
+}
+
 const ACTION_CSRF_DOMAIN: &str = "csrf-action:v1";
 
 fn action_scope(session_id: &str, method: &http::Method, path: &str) -> String {
@@ -1575,8 +1493,13 @@ mod tests {
                 "redirect should reject {unsafe_target:?}"
             );
 
-            let r2 =
-                htmx::flash_redirect(&auth, CookieJar::new(), unsafe_target, &Flash::info("hi"));
+            let r2 = htmx::flash_redirect(
+                &auth,
+                &HeaderMap::new(),
+                CookieJar::new(),
+                unsafe_target,
+                &Flash::info("hi"),
+            );
             assert_eq!(
                 r2.headers()
                     .get(header::LOCATION)
@@ -1605,6 +1528,12 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("https://example.com/callback?ok=1")
         );
+        assert_eq!(
+            ok.headers()
+                .get("x-robots-tag")
+                .and_then(|v| v.to_str().ok()),
+            Some("noindex, nofollow")
+        );
 
         assert!(redirect_external("javascript:alert(1)").is_err());
         assert!(redirect_external("/relative").is_err());
@@ -1613,27 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn csrf_token_roundtrip_and_expiration_and_tamper_rejection() {
-        let auth = Auth::for_signing("test-csrf-secret-key", false);
-        let token = csrf_token(&auth, "ses_123");
-        let parts: Vec<&str> = token.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[1].len(), 32);
-
-        verify_csrf(&auth, "ses_123", &token).expect("valid csrf token");
-        assert!(verify_csrf(&auth, "ses_other", &token).is_err());
-        assert!(verify_csrf(&auth, "ses_123", "not-a-valid-token").is_err());
-
-        // Expired token signed with valid domain key must be rejected
-        let expired_exp = OffsetDateTime::now_utc().unix_timestamp() - 10;
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let sig = auth.sign_with_domain("csrf:v1", &format!("ses_123\0{expired_exp}\0{nonce}"));
-        let expired = format!("{expired_exp}.{nonce}.{sig}");
-        assert!(verify_csrf(&auth, "ses_123", &expired).is_err());
-    }
-
-    #[test]
-    fn action_token_binds_session_method_and_path_and_stays_apart_from_csrf_token() {
+    fn action_token_binds_session_method_path_and_header_helper() {
         use http::Method;
 
         let auth = Auth::for_signing("test-csrf-secret-key", false);
@@ -1672,12 +1581,45 @@ mod tests {
         )
         .is_err());
 
-        // Session-scoped CSRF tokens and action tokens never verify as each other.
-        let session_token = csrf_token(&auth, "ses_123");
-        assert!(
-            verify_action_token(&auth, "ses_123", &Method::POST, path, &session_token).is_err()
+        // Expired token signed with valid domain key must be rejected.
+        let expired_exp = OffsetDateTime::now_utc().unix_timestamp() - 10;
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let scope = action_scope("ses_123", &Method::POST, path);
+        let sig = auth.sign_with_domain(
+            ACTION_CSRF_DOMAIN,
+            &format!("{scope}\0{expired_exp}\0{nonce}"),
         );
-        assert!(verify_csrf(&auth, "ses_123", &token).is_err());
+        let expired = format!("{expired_exp}.{nonce}.{sig}");
+        assert!(verify_action_token(&auth, "ses_123", &Method::POST, path, &expired).is_err());
+
+        // Header helper roundtrip for hx-delete / X-CSRF-Token.
+        let hdr_json =
+            htmx::action_token_headers(&auth, "ses_123", &Method::DELETE, "/monitors/m1");
+        let parsed: serde_json::Value = serde_json::from_str(&hdr_json).unwrap();
+        let hdr_token = parsed["X-CSRF-Token"].as_str().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACTION_TOKEN_HEADER,
+            HeaderValue::from_str(hdr_token).unwrap(),
+        );
+        verify_action_token_header(&auth, "ses_123", &Method::DELETE, "/monitors/m1", &headers)
+            .expect("valid header action token");
+        assert!(verify_action_token_header(
+            &auth,
+            "ses_123",
+            &Method::DELETE,
+            "/monitors/m2",
+            &headers
+        )
+        .is_err());
+        assert!(verify_action_token_header(
+            &auth,
+            "ses_123",
+            &Method::DELETE,
+            "/monitors/m1",
+            &HeaderMap::new()
+        )
+        .is_err());
 
         // A key rotated into SLABS_PREVIOUS_SECRET_KEYS still verifies outstanding tokens.
         let rotated = Auth::for_signing("rotated-csrf-secret-key", false)
@@ -1750,41 +1692,6 @@ mod tests {
         assert!(cleared_jar.get(FLASH_COOKIE_NAME).is_none());
     }
 
-    #[test]
-    fn flash_redirect_sets_see_other_location_hx_redirect_and_cookie() {
-        let auth = Auth::for_signing("test-flash-secret-key", false);
-        let resp = htmx::flash_redirect(
-            &auth,
-            CookieJar::new(),
-            "/rooms",
-            &Flash::warning("Room archived"),
-        );
-
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            resp.headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("/rooms")
-        );
-        assert_eq!(
-            resp.headers()
-                .get("hx-redirect")
-                .and_then(|v| v.to_str().ok()),
-            Some("/rooms")
-        );
-        let set_cookie = resp
-            .headers()
-            .get(header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie header present");
-        assert!(set_cookie.contains("slabs_flash="));
-        assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("SameSite=Lax"));
-        assert!(set_cookie.contains("Path=/"));
-        assert!(set_cookie.contains("Max-Age=60"));
-    }
-
     fn flash_from_response(auth: &Auth, resp: &Response) -> Option<Flash> {
         let set_cookie = resp.headers().get(header::SET_COOKIE)?.to_str().ok()?;
         let pair = set_cookie.split(';').next()?;
@@ -1794,12 +1701,12 @@ mod tests {
     }
 
     #[test]
-    fn flash_redirect_for_htmx_request_returns_ok_with_hx_redirect_and_no_location() {
+    fn flash_redirect_htmx_request_returns_ok_with_hx_redirect_and_no_location() {
         let auth = Auth::for_signing("test-flash-for-secret-key", false);
         let mut request_headers = HeaderMap::new();
         request_headers.insert("hx-request", HeaderValue::from_static("true"));
 
-        let resp = htmx::flash_redirect_for(
+        let resp = htmx::flash_redirect(
             &auth,
             &request_headers,
             CookieJar::new(),
@@ -1822,13 +1729,13 @@ mod tests {
     }
 
     #[test]
-    fn flash_redirect_for_plain_request_returns_see_other_with_location() {
+    fn flash_redirect_plain_request_returns_see_other_with_location() {
         let auth = Auth::for_signing("test-flash-for-secret-key", false);
         let mut not_htmx = HeaderMap::new();
         not_htmx.insert("hx-request", HeaderValue::from_static("false"));
 
         for request_headers in [HeaderMap::new(), not_htmx] {
-            let resp = htmx::flash_redirect_for(
+            let resp = htmx::flash_redirect(
                 &auth,
                 &request_headers,
                 CookieJar::new(),
@@ -1843,6 +1750,17 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 Some("/rooms")
             );
+            assert!(resp.headers().get("hx-redirect").is_none());
+            let set_cookie = resp
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .expect("Set-Cookie header present");
+            assert!(set_cookie.contains("slabs_flash="));
+            assert!(set_cookie.contains("HttpOnly"));
+            assert!(set_cookie.contains("SameSite=Lax"));
+            assert!(set_cookie.contains("Path=/"));
+            assert!(set_cookie.contains("Max-Age=60"));
             assert_eq!(
                 flash_from_response(&auth, &resp),
                 Some(Flash::success("Room created"))
@@ -1851,12 +1769,12 @@ mod tests {
     }
 
     #[test]
-    fn flash_redirect_for_rejects_open_redirects_for_both_request_kinds() {
+    fn flash_redirect_rejects_open_redirects_for_both_request_kinds() {
         let auth = Auth::for_signing("test-flash-for-secret-key", false);
         let mut htmx_headers = HeaderMap::new();
         htmx_headers.insert("hx-request", HeaderValue::from_static("true"));
 
-        let htmx_resp = htmx::flash_redirect_for(
+        let htmx_resp = htmx::flash_redirect(
             &auth,
             &htmx_headers,
             CookieJar::new(),
@@ -1871,7 +1789,7 @@ mod tests {
             Some("/")
         );
 
-        let plain_resp = htmx::flash_redirect_for(
+        let plain_resp = htmx::flash_redirect(
             &auth,
             &HeaderMap::new(),
             CookieJar::new(),
@@ -2287,33 +2205,23 @@ mod tests {
     }
 
     #[test]
-    fn signed_theme_cookie_roundtrips_and_rejects_tampering() {
-        let auth = Auth::for_signing("a-very-strong-test-secret-key-at-least-32-bytes", false);
+    fn page_suppresses_canonical_when_robots_is_noindex() {
+        for robots in [Robots::NoIndex, Robots::NoIndexNoFollow] {
+            let rendered = Page::new("Private", html! { main { "Private" } })
+                .canonical("https://example.com/private")
+                .robots(robots)
+                .render()
+                .into_string();
+            assert!(rendered.contains(robots.as_str()));
+            assert!(!rendered.contains(r#"rel="canonical""#));
+        }
 
-        let empty = CookieJar::new();
-        assert_eq!(
-            read_theme_cookie(&auth, &empty, Theme::System),
-            Theme::System
-        );
-        assert_eq!(read_theme_cookie(&auth, &empty, Theme::Light), Theme::Light);
-
-        let dark_jar = set_theme_cookie(&auth, CookieJar::new(), Theme::Dark).unwrap();
-        assert_eq!(
-            read_theme_cookie(&auth, &dark_jar, Theme::Light),
-            Theme::Dark
-        );
-
-        let light_jar = set_theme_cookie(&auth, dark_jar, Theme::Light).unwrap();
-        assert_eq!(
-            read_theme_cookie(&auth, &light_jar, Theme::Dark),
-            Theme::Light
-        );
-
-        let tampered = CookieJar::new().add(Cookie::new(THEME_COOKIE_NAME, "dark.bad-sig"));
-        assert_eq!(
-            read_theme_cookie(&auth, &tampered, Theme::System),
-            Theme::System
-        );
+        let indexable = Page::new("Public", html! { main { "Public" } })
+            .canonical("https://example.com/public")
+            .robots(Robots::Index)
+            .render()
+            .into_string();
+        assert!(indexable.contains(r#"<link rel="canonical" href="https://example.com/public">"#));
     }
 
     #[test]
@@ -2329,44 +2237,5 @@ mod tests {
         assert_eq!(safe_return_path("/foo\r\nSet-Cookie: a=b", "/"), "/");
         assert_eq!(safe_return_path("/foo bar", "/"), "/");
         assert_eq!(safe_return_path("", "/dashboard"), "/dashboard");
-    }
-
-    #[test]
-    fn email_url_helpers_require_absolute_http_urls_and_upgrade_relative_paths() {
-        assert_eq!(
-            safe_email_url("https://beaconprobes.com/confirm?id=1"),
-            Some("https://beaconprobes.com/confirm?id=1")
-        );
-        assert_eq!(safe_email_url("/confirm?id=1"), None);
-        assert_eq!(safe_email_url("//evil.example/confirm"), None);
-        assert_eq!(safe_email_url("javascript:alert(1)"), None);
-        assert_eq!(safe_email_url("https://"), None);
-
-        assert_eq!(
-            resolve_email_url("https://beaconprobes.com/", "/incidents/inc_1").as_deref(),
-            Some("https://beaconprobes.com/incidents/inc_1")
-        );
-        assert_eq!(
-            resolve_email_url("https://beaconprobes.com", "https://other.example/x").as_deref(),
-            Some("https://other.example/x")
-        );
-        assert_eq!(
-            resolve_email_url("https://beaconprobes.com", "//evil.example"),
-            None
-        );
-        assert_eq!(
-            resolve_email_url("https://beaconprobes.com", "javascript:alert(1)"),
-            None
-        );
-
-        let cta =
-            email_cta("View incident", "https://beaconprobes.com/incidents/inc_1").into_string();
-        assert!(cta.contains("href=\"https://beaconprobes.com/incidents/inc_1\""));
-        assert!(cta.contains("View incident"));
-        assert_eq!(email_cta("Relative", "/incidents/inc_1").into_string(), "");
-
-        let link = email_link("Unsubscribe", "https://beaconprobes.com/unsub?id=1").into_string();
-        assert!(link.contains("href=\"https://beaconprobes.com/unsub?id=1\""));
-        assert_eq!(email_link("Bad", "javascript:alert(1)").into_string(), "");
     }
 }

@@ -8,7 +8,7 @@
 //! - [`id::new`]: generates lowercase, time-sortable prefixed ULIDs such as `msg_01j...`.
 //! - [`SlabError`] and [`SlabResult`]: explicit error enum returned by every transaction script and background job.
 //! - [`Validate`]: multi-field procedural validation builder returning [`SlabError::ValidationErrors`].
-//! - [`DEFAULT_MAX_PASSWORD_CHARS`] and [`MAX_PASSWORD_BYTES`]: the default 128-character hashing cap (`SLABS_MAX_PASSWORD_CHARS`) and hard 1024-byte ceiling that `slabs-auth` enforces and [`Validate::password_len`] shares.
+//! - [`MAX_PASSWORD_BYTES`]: the fixed 1024-byte ceiling that `slabs-auth` enforces and [`Validate::password_len`] shares.
 //! - [`Clock`] and [`format_rfc3339`]: an injectable UTC clock returning [`time::OffsetDateTime`] values, and the fixed-width RFC 3339 microsecond format Slabs stores timestamps in.
 //! - [`AppEnv`] and [`AppConfig`]: deployment environment and runtime configuration loaded from `DATABASE_URL` and `SLABS_*` environment variables, plus [`AppConfig::for_test`] for isolated tests and [`AppConfig::validate`] for fail-closed staging/production startup checks.
 //! - [`AppManifest`], [`RouteMeta`], and [`JobMeta`]: JSON metadata returned by `/_slabs/manifest` and `slabs manifest`, plus `OpenAPI` 3.1.0 export via [`AppManifest::to_openapi_3_1`].
@@ -63,14 +63,12 @@
 //! - `SLABS_METRICS_TOKEN`: optional bearer token guarding `/_slabs/metrics` and `/_slabs/incidents*`.
 //! - `SLABS_MAX_BODY_BYTES`: maximum HTTP request body size in bytes. Defaults to `4 MiB`.
 //! - `SLABS_MAX_BLOB_BYTES`: maximum blob upload size in bytes. Defaults to `10 MiB`.
-//! - `SLABS_MAX_PASSWORD_CHARS`: maximum password length in Unicode scalar characters accepted by `Auth::hash_password` (`1..=1024`). Defaults to `128`. Verification keeps the fixed `1024`-byte ceiling so lowering this setting never locks out existing accounts.
 //! - `SLABS_CSRF_ENFORCE`: enforces CSRF origin checks on cookie-authenticated mutations. Defaults to `true`.
 //! - `SLABS_SLOW_REQUEST_MS`: HTTP latency threshold in milliseconds for recording `slow_request` incidents. Defaults to `500`.
 //! - `SLABS_SLOW_JOB_MS`: background job latency threshold in milliseconds for recording `slow_job` incidents. Defaults to `5000`.
 //! - `SLABS_GIT_SHA`: optional deployment commit SHA attached to recorded runtime incidents.
 //! - `SLABS_INCIDENT_WEBHOOK_URL`: optional outbound webhook URL notified when a new or re-opened runtime incident is recorded or resolved.
 //! - `SLABS_INCIDENT_WEBHOOK_SECRET`: optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`X-Slabs-Signature: sha256=<hex>`).
-//! - `SLABS_INCIDENT_NOTIFY_EMAIL`: optional email address or comma/semicolon-separated list of addresses notified via `ctx.mail` on `incident.opened` and `incident.reopened`.
 //! - `SLABS_INCIDENT_STALE_DAYS`: number of days after which inactive `"open"` or `"reopened"` runtime incidents are auto-resolved and stale resolved `bug_report` blobs are cleaned up (`0` disables both). Defaults to `30`.
 //!
 //! # Invariants
@@ -510,25 +508,11 @@ impl IntoResponse for SlabError {
 /// Result alias using [`SlabError`] as the error type.
 pub type SlabResult<T> = Result<T, SlabError>;
 
-/// Default maximum password length, in Unicode scalar characters, accepted when hashing a new
-/// password (`SLABS_MAX_PASSWORD_CHARS`, default `128`).
-///
-/// Apps can override this with [`AppConfig::with_max_password_chars`] or the
-/// `SLABS_MAX_PASSWORD_CHARS` environment variable (within `1..=MAX_PASSWORD_BYTES`). Pass
-/// `ctx.auth.max_password_chars()` to [`Validate::password_len`] so form validation stays in sync
-/// with `Auth::hash_password`. Verification (`Auth::verify_password` and
-/// `Auth::verify_password_constant_time`) stays on the fixed [`MAX_PASSWORD_BYTES`] ceiling so
-/// lowering this cap never locks out existing accounts.
-pub const DEFAULT_MAX_PASSWORD_CHARS: usize = 128;
-
 /// Longest password, in UTF-8 bytes, that `slabs-auth` will hash or verify.
 ///
-/// `Auth::hash_password` enforces both the configurable character cap (`SLABS_MAX_PASSWORD_CHARS`,
-/// default [`DEFAULT_MAX_PASSWORD_CHARS`] = 128) and this byte ceiling. `Auth::verify_password`
-/// and `Auth::verify_password_constant_time` enforce only this byte ceiling so lowering the
-/// character cap does not lock out existing users. [`Validate::password_len`] rejects input over
-/// this cap with HTTP 422, so a password that passes validation can always be hashed. The cap
-/// bounds the work one request can ask Argon2id to do.
+/// [`Validate::password_len`] rejects input over this cap with HTTP 422, so a password that
+/// passes validation can always be hashed. The cap bounds the work one request can ask Argon2id
+/// to do.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 
 /// Multi-field procedural validation builder for transaction scripts.
@@ -578,9 +562,7 @@ impl Validate {
     ///
     /// Use this for passwords instead of [`Validate::min_len`] and [`Validate::max_len`], which
     /// trim first. Leading and trailing spaces belong to a password, so `"       a"` counts as 8
-    /// characters here and as 1 there. Pass `ctx.auth.max_password_chars()` (default
-    /// [`DEFAULT_MAX_PASSWORD_CHARS`] = `128`, configurable via `SLABS_MAX_PASSWORD_CHARS`) as
-    /// `max` so validation matches `Auth::hash_password`. Records `"must be at least {min} characters"`,
+    /// characters here and as 1 there. Records `"must be at least {min} characters"`,
     /// `"must be at most {max} characters"`, or, when a multibyte value fits `max` but not the
     /// byte cap that `slabs-auth` enforces when hashing, `"must be at most 1024 bytes"`.
     ///
@@ -911,10 +893,6 @@ const fn default_webhook_disable_after_failures() -> u32 {
     50
 }
 
-const fn default_max_password_chars() -> usize {
-    DEFAULT_MAX_PASSWORD_CHARS
-}
-
 /// Parse `SLABS_JOB_QUEUE_WORKERS`-style `queue=count` pairs, skipping blank names, zero counts,
 /// and malformed entries. A queue listed twice keeps its last count.
 #[must_use]
@@ -1029,14 +1007,6 @@ pub struct AppConfig {
     pub max_body_bytes: usize,
     /// Maximum blob upload size in bytes (`SLABS_MAX_BLOB_BYTES`, default `10 MiB`).
     pub max_blob_bytes: usize,
-    /// Maximum password length in Unicode scalar characters accepted when hashing a new password
-    /// (`SLABS_MAX_PASSWORD_CHARS`, default `128`; valid range `1..=MAX_PASSWORD_BYTES`).
-    ///
-    /// Enforced by `Auth::hash_password` and exposed as `ctx.auth.max_password_chars()`.
-    /// Verification stays on [`MAX_PASSWORD_BYTES`] so lowering this cap does not lock out
-    /// existing accounts.
-    #[serde(default = "default_max_password_chars")]
-    pub max_password_chars: usize,
     /// Enforces CSRF checks on cookie-authenticated mutations (`SLABS_CSRF_ENFORCE`, default `true`).
     pub csrf_enforce: bool,
     /// HTTP request latency threshold in milliseconds for slow-request incident capture (`SLABS_SLOW_REQUEST_MS`, default `500`).
@@ -1051,9 +1021,6 @@ pub struct AppConfig {
     /// Optional HMAC-SHA256 signing secret for Incident Protocol v1 webhooks (`SLABS_INCIDENT_WEBHOOK_SECRET`).
     #[serde(default, skip_serializing)]
     pub incident_webhook_secret: Option<String>,
-    /// Optional recipient email addresses notified on `incident.opened` and `incident.reopened` (`SLABS_INCIDENT_NOTIFY_EMAIL`).
-    #[serde(default, skip_serializing)]
-    pub incident_notify_emails: Vec<String>,
     /// Days of inactivity before active runtime incidents are auto-resolved and stale resolved `bug_report` blobs are cleaned up (`SLABS_INCIDENT_STALE_DAYS`, default `30`; `0` disables both).
     pub incident_stale_days: u64,
     /// Graceful shutdown connection drain timeout in seconds before forcing exit (`SLABS_SHUTDOWN_TIMEOUT_SECS`, default `15`).
@@ -1076,11 +1043,6 @@ impl fmt::Debug for AppConfig {
             self.incident_webhook_url.as_ref().map(|_| "[CONFIGURED]");
         let redacted_incident_webhook_secret =
             self.incident_webhook_secret.as_ref().map(|_| "[REDACTED]");
-        let redacted_incident_notify_emails = if self.incident_notify_emails.is_empty() {
-            "[]".to_string()
-        } else {
-            format!("[CONFIGURED ({})]", self.incident_notify_emails.len())
-        };
         let redacted_previous_keys = if self.previous_secret_keys.is_empty() {
             "[]".to_string()
         } else {
@@ -1126,14 +1088,12 @@ impl fmt::Debug for AppConfig {
             .field("metrics_token", &redacted_metrics_token)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_blob_bytes", &self.max_blob_bytes)
-            .field("max_password_chars", &self.max_password_chars)
             .field("csrf_enforce", &self.csrf_enforce)
             .field("slow_request_ms", &self.slow_request_ms)
             .field("slow_job_ms", &self.slow_job_ms)
             .field("git_sha", &self.git_sha)
             .field("incident_webhook_url", &redacted_incident_webhook_url)
             .field("incident_webhook_secret", &redacted_incident_webhook_secret)
-            .field("incident_notify_emails", &redacted_incident_notify_emails)
             .field("incident_stale_days", &self.incident_stale_days)
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
             .field("default_theme", &self.default_theme)
@@ -1161,7 +1121,6 @@ impl AppConfig {
         "SLABS_EPHEMERAL_SEEDED",
         "SLABS_EPHEMERAL_URL",
         "SLABS_GIT_SHA",
-        "SLABS_INCIDENT_NOTIFY_EMAIL",
         "SLABS_INCIDENT_STALE_DAYS",
         "SLABS_INCIDENT_WEBHOOK_SECRET",
         "SLABS_INCIDENT_WEBHOOK_URL",
@@ -1177,7 +1136,6 @@ impl AppConfig {
         "SLABS_MAIL_OUTBOX_RETENTION_DAYS",
         "SLABS_MAX_BLOB_BYTES",
         "SLABS_MAX_BODY_BYTES",
-        "SLABS_MAX_PASSWORD_CHARS",
         "SLABS_METRICS_TOKEN",
         "SLABS_PREVIOUS_SECRET_KEYS",
         "SLABS_PUBLIC_DIR",
@@ -1325,10 +1283,6 @@ impl AppConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let incident_notify_emails = std::env::var("SLABS_INCIDENT_NOTIFY_EMAIL")
-            .ok()
-            .map_or_else(Vec::new, |raw| Self::parse_incident_notify_emails(&raw));
-
         let unknown_env_vars = Self::unknown_slabs_env_vars();
         if !unknown_env_vars.is_empty() {
             tracing::warn!(
@@ -1426,10 +1380,6 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10 * 1024 * 1024),
-            max_password_chars: std::env::var("SLABS_MAX_PASSWORD_CHARS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or_else(default_max_password_chars),
             csrf_enforce: parse_bool_env("SLABS_CSRF_ENFORCE").unwrap_or(true),
             slow_request_ms: std::env::var("SLABS_SLOW_REQUEST_MS")
                 .ok()
@@ -1442,7 +1392,6 @@ impl AppConfig {
             git_sha,
             incident_webhook_url,
             incident_webhook_secret,
-            incident_notify_emails,
             incident_stale_days: std::env::var("SLABS_INCIDENT_STALE_DAYS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1501,14 +1450,12 @@ impl AppConfig {
             metrics_token: None,
             max_body_bytes: 4 * 1024 * 1024,
             max_blob_bytes: 10 * 1024 * 1024,
-            max_password_chars: default_max_password_chars(),
             csrf_enforce: true,
             slow_request_ms: 500,
             slow_job_ms: 5_000,
             git_sha: None,
             incident_webhook_url: None,
             incident_webhook_secret: None,
-            incident_notify_emails: Vec::new(),
             incident_stale_days: 30,
             shutdown_timeout_secs: 15,
             default_theme: Theme::System,
@@ -1616,15 +1563,6 @@ impl AppConfig {
         self
     }
 
-    /// Override the maximum password length in Unicode scalar characters accepted when hashing a
-    /// new password (`SLABS_MAX_PASSWORD_CHARS`, default [`DEFAULT_MAX_PASSWORD_CHARS`] = `128`;
-    /// valid range `1..=MAX_PASSWORD_BYTES`).
-    #[must_use]
-    pub const fn with_max_password_chars(mut self, max_password_chars: usize) -> Self {
-        self.max_password_chars = max_password_chars;
-        self
-    }
-
     /// Override the maximum number of concurrent background job tasks (clamped to `>= 1`).
     #[must_use]
     pub fn with_job_concurrency(mut self, job_concurrency: usize) -> Self {
@@ -1693,63 +1631,6 @@ impl AppConfig {
     #[must_use]
     pub fn with_slow_job_ms(mut self, slow_job_ms: u64) -> Self {
         self.slow_job_ms = slow_job_ms;
-        self
-    }
-
-    /// Parse, validate, lowercase, and deduplicate a comma- or semicolon-separated list of
-    /// incident notification email addresses (`SLABS_INCIDENT_NOTIFY_EMAIL`).
-    ///
-    /// Invalid entries are logged via `tracing::warn!` and skipped.
-    #[must_use]
-    pub fn parse_incident_notify_emails(raw: &str) -> Vec<String> {
-        let mut recipients = Vec::new();
-        for part in raw.split([',', ';']) {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !is_valid_email_address(trimmed) {
-                tracing::warn!(
-                    entry = ?trimmed,
-                    "skipping invalid email address in SLABS_INCIDENT_NOTIFY_EMAIL"
-                );
-                continue;
-            }
-            let normalized = trimmed.to_ascii_lowercase();
-            if !recipients.contains(&normalized) {
-                recipients.push(normalized);
-            }
-        }
-        recipients
-    }
-
-    /// Set incident notification recipient email address(es) from a single address or a comma-/semicolon-separated list.
-    ///
-    /// Addresses are validated, lowercased, and deduplicated; invalid entries are logged and skipped.
-    #[must_use]
-    pub fn with_incident_notify_email(mut self, raw: impl AsRef<str>) -> Self {
-        self.incident_notify_emails = Self::parse_incident_notify_emails(raw.as_ref());
-        self
-    }
-
-    /// Set incident notification recipient email addresses from an iterator.
-    ///
-    /// Each entry is validated, lowercased, and deduplicated; invalid entries are logged and skipped.
-    #[must_use]
-    pub fn with_incident_notify_emails<I, S>(mut self, emails: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut recipients = Vec::new();
-        for entry in emails {
-            for parsed in Self::parse_incident_notify_emails(entry.as_ref()) {
-                if !recipients.contains(&parsed) {
-                    recipients.push(parsed);
-                }
-            }
-        }
-        self.incident_notify_emails = recipients;
         self
     }
 
@@ -1829,19 +1710,6 @@ impl AppConfig {
                     "invalid SLABS_PUBLIC_URL value `{raw_public_url}`: must start with http:// or https:// with a non-empty host"
                 )));
             }
-        }
-        for addr in &self.incident_notify_emails {
-            if !is_valid_email_address(addr) {
-                return Err(SlabError::internal(format!(
-                    "invalid SLABS_INCIDENT_NOTIFY_EMAIL address `{addr}`"
-                )));
-            }
-        }
-        if self.max_password_chars == 0 || self.max_password_chars > MAX_PASSWORD_BYTES {
-            return Err(SlabError::internal(format!(
-                "invalid SLABS_MAX_PASSWORD_CHARS value `{}`: must be between 1 and {MAX_PASSWORD_BYTES}",
-                self.max_password_chars
-            )));
         }
         if self.env.is_prod_like() {
             let trimmed = self.secret_key.trim();
@@ -2494,34 +2362,6 @@ mod tests {
         assert_eq!(config.webhook_disable_after_failures, 50);
         let config = config.with_webhook_disable_after_failures(0);
         assert_eq!(config.webhook_disable_after_failures, 0);
-    }
-
-    #[test]
-    fn max_password_chars_defaults_to_128_and_validates_bounds() {
-        let config = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
-        assert_eq!(config.max_password_chars, DEFAULT_MAX_PASSWORD_CHARS);
-        assert_eq!(config.max_password_chars, 128);
-        assert!(config.validate().is_ok());
-
-        let raised = config.clone().with_max_password_chars(256);
-        assert_eq!(raised.max_password_chars, 256);
-        assert!(raised.validate().is_ok());
-
-        let at_ceiling = config.clone().with_max_password_chars(MAX_PASSWORD_BYTES);
-        assert!(at_ceiling.validate().is_ok());
-
-        let zero = config.clone().with_max_password_chars(0);
-        assert!(zero.validate().is_err());
-
-        let over_ceiling = config
-            .clone()
-            .with_max_password_chars(MAX_PASSWORD_BYTES + 1);
-        assert!(over_ceiling.validate().is_err());
-
-        assert_eq!(
-            AppConfig::unknown_slabs_env_vars_from(["SLABS_MAX_PASSWORD_CHARS"]),
-            Vec::<String>::new()
-        );
     }
 
     #[test]
@@ -3306,55 +3146,5 @@ mod tests {
             .with_public_url("   ");
         assert!(cleared.public_url.is_none());
         cleared.validate().unwrap();
-    }
-
-    #[test]
-    fn incident_notify_email_parsing_builders_validation_and_debug() {
-        assert!(AppConfig::KNOWN_SLABS_ENV_VARS.contains(&"SLABS_INCIDENT_NOTIFY_EMAIL"));
-
-        let parsed = AppConfig::parse_incident_notify_emails(
-            " Ops@Example.com, invalid-addr; oncall@example.com ; OPS@example.com , bad@host, a@b..com, , sec@example.org ",
-        );
-        assert_eq!(
-            parsed,
-            vec![
-                "ops@example.com".to_string(),
-                "oncall@example.com".to_string(),
-                "sec@example.org".to_string(),
-            ]
-        );
-
-        let cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
-            .with_incident_notify_email("Alerts@Example.com; ops@example.com, bad-entry");
-        assert_eq!(
-            cfg.incident_notify_emails,
-            vec!["alerts@example.com", "ops@example.com"]
-        );
-        cfg.validate().unwrap();
-
-        let debug_repr = format!("{cfg:?}");
-        assert!(debug_repr.contains("incident_notify_emails: \"[CONFIGURED (2)]\""));
-        assert!(!debug_repr.contains("alerts@example.com"));
-        assert!(!debug_repr.contains("ops@example.com"));
-
-        let cfg_iter = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"))
-            .with_incident_notify_emails([
-                "A@Example.com",
-                "b@example.com",
-                "a@example.com",
-                "nope",
-            ]);
-        assert_eq!(
-            cfg_iter.incident_notify_emails,
-            vec!["a@example.com", "b@example.com"]
-        );
-        cfg_iter.validate().unwrap();
-
-        let mut invalid_direct = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
-        invalid_direct.incident_notify_emails = vec!["bad\r\nheader@example.com".into()];
-        assert!(invalid_direct.validate().is_err());
-
-        let empty_cfg = AppConfig::for_test("demo", PathBuf::from("/tmp/demo"));
-        assert!(format!("{empty_cfg:?}").contains("incident_notify_emails: \"[]\""));
     }
 }

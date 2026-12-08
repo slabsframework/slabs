@@ -46,7 +46,7 @@ let page = html::Page::new("Store", body)
     .render();
 ```
 
-`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, wrap Maud markup in `email_layout("Order confirmed", body)` and render clickable absolute links with `email_cta("View order", &url)` and `email_link("Unsubscribe", &unsub_url)` (which reject relative paths and non-HTTP schemes; use `resolve_email_url(&ctx.public_base_url(None), path)` to upgrade relative paths first).
+`html::document(title, stylesheets, scripts, body)` remains available as shorthand for `html::Page::new(title, body)` using `Theme::System`. For transactional HTML emails, wrap Maud markup in `email_layout("Order confirmed", body)`.
 
 ### App icons
 
@@ -61,7 +61,7 @@ Without an icon link, browsers request `/favicon.ico`, and a Slabs app answers `
 - `.canonical(url)` renders `<link rel="canonical" href="...">`. Pass the absolute URL of the preferred version of the page.
 - `.robots(Robots::Index)` renders `<meta name="robots" content="...">`. `Robots::Index` emits `index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1`. `Robots::NoIndex` emits `noindex, follow` for sign-in pages and filtered listings. `Robots::NoIndexNoFollow` emits `noindex, nofollow` for private and token-bearing pages.
 
-`.head(markup)` appends any other Maud markup inside `<head>`, such as Open Graph tags, `hreflang` alternates, and structured data. `json_ld(&value)?` renders a `<script type="application/ld+json">` block with the same escaping as `json_script`.
+`.head(markup)` appends any other Maud markup inside `<head>`, such as Open Graph tags, `hreflang` alternates, and structured data. `slabs::json_ld(&value)?` renders a `<script type="application/ld+json">` block with the same escaping as `json_script`.
 
 ```rust
 let canonical = format!("{}/incidents/{}", ctx.public_base_url(None), incident.id);
@@ -81,21 +81,25 @@ let page = html::Page::new(&incident.title, body)
         meta property="og:title" content=(incident.title);
         meta property="og:url" content=(canonical);
     })
-    .head(json_ld(&structured_data)?)
+    .head(slabs::json_ld(&structured_data)?)
     .stylesheets(&ctx.assets.stylesheet_urls())
     .render();
 ```
 
 Each `.head(...)` call appends in order, so a layout can add site-wide tags and a slab can add page tags. Maud escapes attribute values, so a user-supplied title cannot break out of `content="..."`. Browsers never execute JSON-LD blocks, so they need no `script-src` Content Security Policy exception.
 
-Leave `.canonical(...)` unset on pages marked `Robots::NoIndex` or `Robots::NoIndexNoFollow`. A canonical link asks search engines to index a URL, and the robots tag asks them not to. For redirects, files, and other non-HTML responses, send the same directives in an `X-Robots-Tag` header with `HeaderValue::from_static(Robots::NoIndexNoFollow.as_str())`.
+When `robots` is `Robots::NoIndex` or `Robots::NoIndexNoFollow`, `Page::render` automatically suppresses `<link rel="canonical">` so a page never emits contradictory indexing directives. Built-in error pages and `redirect_external` also send `X-Robots-Tag: noindex, nofollow`. For other non-HTML responses, attach `HeaderValue::from_static(Robots::NoIndexNoFollow.as_str())` as `X-Robots-Tag`.
 
 ### Sitemaps and robots.txt
 
-`Sitemap` and `RobotsTxt` build the two files crawlers read first. Pass app paths such as `/incidents`; both resolve them with `ctx.public_url`. `.respond(&ctx, &headers)` returns a `200` response with the right `Content-Type` and a `Cache-Control` header from `ctx.cache_control_for_public_urls`.
+`slabs::Sitemap` and `slabs::SitemapUrl` build `sitemap.xml` from app paths resolved with `ctx.public_url`. `.respond(&ctx, &headers)` returns a `200` `application/xml` response with a `Cache-Control` header from `ctx.cache_control_for_public_urls`. Serve `robots.txt` directly as plain `text/plain` in its own slab.
 
 ```rust
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use slabs::prelude::*;
 use slabs::time::OffsetDateTime;
+use slabs::{Sitemap, SitemapUrl};
 
 // slabs/seo/sitemap_xml.rs
 async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
@@ -115,23 +119,28 @@ async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Res
 }
 
 // slabs/seo/robots_txt.rs
-async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
-    RobotsTxt::new()
-        .group(RobotsGroup::new("*").allow("/").disallow("/admin/"))
-        .sitemap("/sitemap.xml")
-        .respond(&ctx, &headers)
+async fn handle_robots(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
+    let sitemap_url = ctx.public_url(Some(&headers), "/sitemap.xml");
+    let body = format!("User-agent: *\nAllow: /\nDisallow: /admin/\n\nSitemap: {sitemap_url}\n");
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, ctx.cache_control_for_public_urls(3600)),
+        ],
+        body,
+    )
+        .into_response())
 }
 ```
 
-`SitemapUrl::lastmod` takes a `time::OffsetDateTime`, such as one sqlx decodes from a timestamp column or `ctx.clock.now()`, or a `time::UtcDateTime`. `Sitemap` writes `<lastmod>` in UTC as a W3C Datetime with whole seconds and escapes `&`, `<`, `>`, and quotes in URLs. One sitemap file holds at most 50,000 URLs and 50 MiB, so `render` and `respond` return an error past either limit. Split a larger set across several sitemap slabs and add a `.sitemap(...)` line for each. `RobotsTxt` rejects values that contain line breaks, so a stray newline in a path cannot add a rule.
+`SitemapUrl::lastmod` takes a `time::OffsetDateTime`, such as one sqlx decodes from a timestamp column or `ctx.clock.now()`, or a `time::UtcDateTime`. `Sitemap` writes `<lastmod>` in UTC as a W3C Datetime with whole seconds and escapes `&`, `<`, `>`, and quotes in URLs. One sitemap file holds at most 50,000 URLs and 50 MiB, so `render` and `respond` return an error past either limit. Split a larger set across several sitemap slabs and list each in `robots.txt`.
 
 List only canonical pages that return `200` in a sitemap. Leave out redirects, pages behind a login, and noindex pages.
 
 Do not add a `Disallow` rule for a page that relies on a noindex tag, such as a sign-in page. A crawler that obeys robots.txt never fetches a blocked page, so it never reads the tag and can still list the bare URL when other sites link to it.
 
 Set `SLABS_PUBLIC_URL` in staging and production. Without it, `ctx.public_url` takes the host from each request's `Host` header, which any client can forge. `ctx.has_pinned_public_url()` reports which case applies, and `ctx.cache_control_for_public_urls(max_age)` returns `no-store` when the host is not pinned, so a CDN never stores a sitemap that points at another site. Use it on any response that embeds absolute URLs. `slabs doctor` warns, and `SlabsApp::boot` logs a warning, when `SLABS_ENV` is `staging` or `production` and `SLABS_PUBLIC_URL` is unset.
-
-`slabs verify ui` crawls the public pages before its browser run and fails when these signals conflict. See [Autonomous browser UI verification](../getting-started/development.md#autonomous-browser-ui-verification-with-slabs-verify-ui).
 
 ### Opt out of Tailwind, Basecoat, or vendor scripts with `html::Page::bare`
 
@@ -158,12 +167,18 @@ This writes authored CSS directly to `assets/styles/app.css`, uses `html::Page::
 
 ### Opt-in signed theme preference cookies
 
-By default `html::Page` follows `ctx.config.default_theme` (`SLABS_THEME=system`, zero UI toggle required). Apps that opt into a user-controlled Light / Dark / System switcher can persist the choice in a signed `slabs_theme` cookie using `read_theme_cookie` and `set_theme_cookie` from `slabs::prelude::*`:
+By default `html::Page` follows `ctx.config.default_theme` (`SLABS_THEME=system`, zero UI toggle required). Apps that opt into a user-controlled Light / Dark / System switcher can persist `Theme::parse_theme(&input.theme).as_str()` in a signed cookie via `ctx.auth.sign_cookie` and read it back with `ctx.auth.verify_cookie`:
 
 ```rust
-let theme = read_theme_cookie(&ctx.auth, &jar, ctx.config.default_theme);
+let theme = ctx
+    .auth
+    .verify_cookie(&jar, "theme")
+    .map(|value| Theme::parse_theme(&value))
+    .unwrap_or(ctx.config.default_theme);
 // In your theme-preference POST slab:
-let jar = set_theme_cookie(&ctx.auth, jar, Theme::parse_theme(&input.theme))?;
+let chosen = Theme::parse_theme(&input.theme);
+let cookie = ctx.auth.sign_cookie("theme", chosen.as_str(), std::time::Duration::from_secs(86_400 * 365))?;
+let jar = jar.add(cookie);
 ```
 
 ### Multiple explicit layouts with `slabs/_layout.rs`
@@ -232,8 +247,8 @@ Slabs intentionally avoids an implicit default layout that wraps HTML responses 
 Two `slabs-html` helpers prevent common frontend injection and redirect bugs:
 
 - `json_script("boot-data", &payload)?` serializes structured data into `<script type="application/json" id="boot-data">` and escapes `<`, `>`, `&`, U+2028, and U+2029 so user strings cannot break out of the script tag.
-- `json_ld(&value)?` applies the same escaping to `<script type="application/ld+json">` structured data blocks for search and answer engines.
-- `htmx::redirect(path)`, `htmx::flash_redirect(...)`, and `htmx::flash_redirect_for(...)` verify that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Call `safe_return_path(raw, fallback)` to sanitize user-supplied `next` parameters, and `redirect_external(url)` when an endpoint intentionally redirects to another origin.
+- `slabs::json_ld(&value)?` applies the same escaping to `<script type="application/ld+json">` structured data blocks for search and answer engines.
+- `htmx::redirect(path)` and `htmx::flash_redirect(&ctx.auth, &headers, jar, path, &flash)` verify that `path` is a safe relative path and fall back to `"/"` on open-redirect inputs such as `//evil.com`. Call `safe_return_path(raw, fallback)` to sanitize user-supplied `next` parameters, and `redirect_external(url)` when an endpoint intentionally redirects to another origin (automatically sending `X-Robots-Tag: noindex, nofollow`).
 
 ## Progressive rendering with `htmx::is_htmx`
 

@@ -7,12 +7,12 @@ Note on disambiguation: Slabs (`slabs-framework` / `slabsframework/slabs`) is a 
 ## Key Facts
 
 - Package names: `slabs-framework` (imported in Rust as `slabs::prelude::*`), `slabs-build`, `slabs-cli`
-- Current release: v0.19.0 (Rust MSRV 1.94, MIT license, free and open source)
+- Current release: v0.20.0 (Rust MSRV 1.94, MIT license, free and open source)
 - Architecture: One file per HTTP endpoint (`slabs/<feature>/<action>.rs`) and one file per background job (`jobs/<name>.rs`), discovered at compile time via `build.rs` (`slabs_build::discover()`) with zero `routes.rs`, `models/`, `controllers/`, or `services/` layers
 - Database: Raw parameterized SQL via SQLx on SQLite WAL split pools (16-connection reader pool, 1-connection `BEGIN IMMEDIATE` writer pool, background WAL checkpointer) behind a pluggable `#[non_exhaustive]` `DbAdapter` boundary designed for future PostgreSQL and MySQL adapters
 - Frontend: Compile-time Maud HTML templates, standalone Tailwind CSS v4, Basecoat UI, HTMX 2, HTMX SSE, Idiomorph, and Alpine.js 3—zero Node.js or npm
 - Built-in subsystems: Argon2id auth, `__Host-slabs_session` cookies, 6-char magic links, Bearer tokens, Fetch Metadata CSRF, rate limiting, Stateright-verified durable SQLite background jobs, SSE & WebSockets with presence, streaming blob storage, HMAC-SHA256 webhooks, SMTP/Resend mail, active incident tracking (`slabs_incidents`), per-route latency histograms, and deploy templates for Kamal 2, Fly.io, and VPS
-- Agent tooling: Bundled `AGENTS.md`, 8 Agent Skills in `.agents/skills/` (`.claude/skills` symlink), offline version-matched docs (`slabs docs read <topic>`), offline SQL & query-plan checks (`slabs check --strict-explain`), Bombadil UI property testing (`slabs verify ui`), and Stateright formal model checking (`slabs verify model`)
+- Agent tooling: Bundled `AGENTS.md`, 7 Agent Skills in `.agents/skills/` (`.claude/skills` symlink), offline version-matched docs (`slabs docs read <topic>`), offline SQL & query-plan checks (`slabs check --strict-explain`), and Bombadil UI property testing (`slabs verify ui`)
 - Quickstart: `cargo install slabs-cli && slabs new app my_app && cd my_app && slabs doctor && slabs dev`
 
 ## Primary Links
@@ -22,7 +22,7 @@ Note on disambiguation: Slabs (`slabs-framework` / `slabsframework/slabs`) is a 
 - [Documentation Index for LLMs (llms.txt)](https://slabsframework.github.io/slabs/docs/llms.txt): Structured index linking every documentation guide's raw Markdown file.
 - [Full Documentation Handbook (llms-full.txt)](https://slabsframework.github.io/slabs/docs/llms-full.txt): Entire Slabs documentation concatenated into one plain-text Markdown file.
 - [Rustdoc API Reference](https://docs.rs/slabs-framework/latest/slabs/): Complete Rust API documentation on docs.rs.
-- [GitHub Repository](https://github.com/slabsframework/slabs): Framework source code, 16 workspace crates, and 8 bundled agent skills.
+- [GitHub Repository](https://github.com/slabsframework/slabs): Framework source code, 16 workspace crates, and 7 bundled agent skills.
 - [Reference Applications](https://github.com/slabsframework/reference-apps): Four production-grade standalone apps (Beacon Probes, Campfire, Fizzy, Writebook).
 - [Crates.io (slabs-framework)](https://crates.io/crates/slabs-framework): Published Rust library crate.
 - [Crates.io (slabs-cli)](https://crates.io/crates/slabs-cli): Published scaffolding, verification, and ops CLI.

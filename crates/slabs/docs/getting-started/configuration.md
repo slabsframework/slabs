@@ -2,7 +2,7 @@
 
 Slabs splits configuration into two buckets without adding YAML, TOML, or JSON config files:
 
-1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, `SLABS_INCIDENT_NOTIFY_EMAIL`, and `SLABS_INCIDENT_WEBHOOK_*`.
+1. **Secrets and deployment topology stay in environment variables.** Examples include `SLABS_ENV`, `DATABASE_URL`, `SLABS_BIND`, `PORT`, `SLABS_PUBLIC_URL`, `SLABS_SECRET_KEY`, `SLABS_PREVIOUS_SECRET_KEYS`, `SLABS_METRICS_TOKEN`, `SLABS_STORAGE_DIR`, `SLABS_ASSETS_DIR`, `SLABS_PUBLIC_DIR`, `SLABS_S3_*`, `SLABS_RESEND_*`, `SLABS_SMTP_URL`, and `SLABS_INCIDENT_WEBHOOK_*`.
 2. **Application policy lives in typed Rust in `src/main.rs`.** Set defaults with `AppConfig::with_*` builders so code review, autocomplete, and the Rust compiler verify your settings.
 
 ## Configure application policy in `src/main.rs`

@@ -48,16 +48,36 @@ jobs:
       - uses: {CI_USES_CHECKOUT}
         with:
           ref: ${{ env.SHA }}
+          fetch-depth: 0
       - uses: {CI_USES_SETUP_FLYCTL}
+
+      # A queued run may wait behind a newer deploy; skip if production already
+      # runs this commit or a newer one so a late run can never roll back.
+      - id: guard
+        name: Check whether production already runs this or a newer commit
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          live="$(flyctl image show --app "$FLY_APP" --json 2>/dev/null | jq -r '.[].Tag' | sort -u || true)"
+          if [[ "$live" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live^{commit}" 2>/dev/null; then
+            if [ "$live" = "$SHA" ] || git merge-base --is-ancestor "$SHA" "$live"; then
+              echo "$FLY_APP already runs $live; skipping $SHA."
+              echo "skip=true" >>"$GITHUB_OUTPUT"
+            fi
+          fi
 
       # Only the steps that call flyctl get the deploy token.
       - name: Log in to the Fly.io registry
+        if: steps.guard.outputs.skip != 'true'
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: flyctl auth docker
 
       - uses: {CI_USES_SETUP_BUILDX}
+        if: steps.guard.outputs.skip != 'true'
       - name: Build and push the image
+        if: steps.guard.outputs.skip != 'true'
         timeout-minutes: 30
         uses: {CI_USES_BUILD_PUSH}
         with:
@@ -74,12 +94,14 @@ jobs:
       # SQLite allows one writer, so the old machine stops before the new one
       # starts, and the first deploy creates a single machine.
       - name: Release the image
+        if: steps.guard.outputs.skip != 'true'
         timeout-minutes: 10
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: flyctl deploy --app "$FLY_APP" --image "$IMAGE" --strategy immediate --ha=false
 
       - name: Check that production runs the new commit
+        if: steps.guard.outputs.skip != 'true'
         timeout-minutes: 5
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

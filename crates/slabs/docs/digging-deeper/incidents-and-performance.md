@@ -57,10 +57,10 @@ slabs new bug-report
 This command creates `slabs/support/report_bug.rs` without editing any existing file. Because the file lives in your `slabs/` directory, `slabs-build` discovers it at compile time and you control its route, authentication guard, styling, and tests:
 
 - Renders a zero-JS HTML/HTMX multipart form accepting a bug description and up to 3 attachments (`PNG`, `JPEG`, `WebP`, `GIF`, `TXT`, or `LOG`; 5 MiB per file, 10 MiB total, 11 MiB route body cap) with clear inline format and size hints.
-- Verifies uploaded attachment magic bytes server-side (PNG, JPEG, GIF87a/GIF89a, RIFF/WEBP, and valid NUL-free UTF-8 text) before writing to storage, and rate-limits submissions to 5 reports per 15 minutes per IP and per user.
+- Verifies uploaded attachment magic bytes server-side (PNG, JPEG, GIF87a/GIF89a, RIFF/WEBP, and valid NUL-free UTF-8 text) before writing to storage, enforces a 250 MiB total `bug_report` storage budget via `ctx.storage.scope_usage_bytes("bug_report")`, cleans up any partially stored blobs on failure, and rate-limits submissions with separate `bug_report_ip` and `bug_report_user` namespaces (5 reports per 15 minutes).
 - Stores uploaded attachments safely with `ctx.storage.put_scoped("bug_report", ...)` so each blob is scoped to bug reports, served with sandboxed headers, and automatically reclaimed after the incident is resolved past `SLABS_INCIDENT_STALE_DAYS`.
-- Captures the authenticated `user_id` on the server, a sanitized `Referer` path, and the `User-Agent` header without trusting client-supplied identity fields.
-- Records a `user_bug_report` incident directly into `ctx.incidents` (automatically triggering configured incident webhooks and `SLABS_INCIDENT_NOTIFY_EMAIL` alerts) with the stored attachment blob IDs attached to the incident payload.
+- Captures the authenticated `user_id` on the server, a sanitized same-origin `Referer` path, and the `User-Agent` header without trusting client-supplied identity fields.
+- Records a `user_bug_report` incident directly into `ctx.incidents` (automatically triggering configured incident webhooks) with the stored attachment blob IDs attached to the incident payload. If your app also wants operator email alerts for user-submitted bug reports, enqueue a normal `jobs/` email job right from this slab.
 - Includes co-located `#[cfg(test)] mod tests` verifying authentication, magic-byte verification, video rejection, per-file and total size caps, rate limiting, attachment uploads, and incident persistence.
 
 ## Measure per-route performance and catch query scans
@@ -161,20 +161,7 @@ Slabs sends an SSRF-validated `POST` request only on state transitions (`inciden
 
 Downstream receivers can key external issues by the deterministic `fingerprint` field so Linear, Jira, or GitHub Issues update the same ticket when an incident reopens or resolves.
 
-### 3. Built-in email alerts (`SLABS_INCIDENT_NOTIFY_EMAIL`)
-
-Send responsive HTML and plaintext incident alerts through `ctx.mail` (using your configured Resend, SMTP, or local outbox transport) by setting `SLABS_INCIDENT_NOTIFY_EMAIL` to a single address or a comma-/semicolon-separated list:
-
-```bash
-export SLABS_INCIDENT_NOTIFY_EMAIL="ops@example.com,oncall@example.com"
-```
-
-- Addresses are trimmed, lowercased, deduplicated, and validated; invalid entries are logged with a warning and skipped.
-- Alerts dispatch asynchronously without blocking or failing the originating request on `incident.opened` and `incident.reopened` across all incident sources (`http_5xx`, `panic`, `job_dead`, `slow_request`, `slow_job`, and app-recorded `user_bug_report` incidents).
-- Duplicate hits on already-active incidents do not send repeat emails.
-- Each alert includes the incident ID, kind, event/status, source file, route pattern, error message, detail excerpt, git SHA, environment, and a ready-to-run `slabs incidents show <id>` command.
-
-### 4. CLI commands and `skills/fix-incident/SKILL.md`
+### 3. CLI commands and `skills/fix-incident/SKILL.md`
 
 Engineers, CI scripts, and coding agents can inspect and resolve incidents from the terminal using `SLABS_URL` and `SLABS_METRICS_TOKEN` (or `--url` and `--token`):
 

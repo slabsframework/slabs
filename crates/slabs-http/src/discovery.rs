@@ -1,4 +1,4 @@
-//! Builders for the crawler discovery files `sitemap.xml` and `robots.txt`.
+//! Builder for `sitemap.xml` discovery files.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -62,8 +62,7 @@ impl From<String> for SitemapUrl {
 /// Builder for an XML sitemap that follows the [sitemaps.org protocol](https://www.sitemaps.org/protocol.html).
 ///
 /// List only canonical pages that return `200` and that search engines may index. Leave out
-/// redirects, pages behind a login, and pages with a `noindex` robots directive: `slabs verify ui`
-/// reports each of them.
+/// redirects, pages behind a login, and pages with a `noindex` robots directive.
 ///
 /// ```rust,no_run
 /// use axum::{extract::State, http::HeaderMap, response::Response};
@@ -155,7 +154,7 @@ impl Sitemap {
     ///
     /// Returns [`SlabError::Internal`] when the sitemap lists more than [`Sitemap::MAX_URLS`]
     /// entries or renders to more than [`Sitemap::MAX_BYTES`] bytes. Split a larger set across
-    /// several sitemaps and list each one in `robots.txt` with [`RobotsTxt::sitemap`].
+    /// several sitemaps and list each one in `robots.txt`.
     pub fn render(&self, ctx: &AppCtx, headers: Option<&HeaderMap>) -> SlabResult<String> {
         self.render_with(|path_or_url| ctx.public_url(headers, path_or_url))
     }
@@ -218,196 +217,6 @@ impl Sitemap {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RobotsRule {
-    Allow(String),
-    Disallow(String),
-}
-
-/// One group of `robots.txt` rules shared by one or more crawlers.
-///
-/// Do not disallow a page that relies on a `noindex` robots directive to stay out of search
-/// results. A crawler that obeys `robots.txt` never fetches a blocked page, so it never reads the
-/// directive and can still list the bare URL when other pages link to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RobotsGroup {
-    user_agents: Vec<String>,
-    rules: Vec<RobotsRule>,
-}
-
-impl RobotsGroup {
-    /// Starts a group for one crawler product token, such as `*`, `Googlebot`, or `GPTBot`.
-    #[must_use]
-    pub fn new(user_agent: impl Into<String>) -> Self {
-        Self {
-            user_agents: vec![user_agent.into()],
-            rules: Vec::new(),
-        }
-    }
-
-    /// Applies the same rules to another crawler.
-    #[must_use]
-    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
-        self.user_agents.push(user_agent.into());
-        self
-    }
-
-    /// Adds an `Allow:` rule. Paths start with `/` and may use `*` and `$` wildcards.
-    #[must_use]
-    pub fn allow(mut self, path: impl Into<String>) -> Self {
-        self.rules.push(RobotsRule::Allow(path.into()));
-        self
-    }
-
-    /// Adds a `Disallow:` rule. Paths start with `/` and may use `*` and `$` wildcards.
-    #[must_use]
-    pub fn disallow(mut self, path: impl Into<String>) -> Self {
-        self.rules.push(RobotsRule::Disallow(path.into()));
-        self
-    }
-}
-
-/// Builder for a `robots.txt` file that follows [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309).
-///
-/// ```rust,no_run
-/// use axum::{extract::State, http::HeaderMap, response::Response};
-/// use slabs_core::SlabResult;
-/// use slabs_http::{AppCtx, RobotsGroup, RobotsTxt};
-///
-/// async fn handle(State(ctx): State<AppCtx>, headers: HeaderMap) -> SlabResult<Response> {
-///     RobotsTxt::new()
-///         .group(RobotsGroup::new("*").allow("/").disallow("/admin/"))
-///         .sitemap("/sitemap.xml")
-///         .respond(&ctx, &headers)
-/// }
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RobotsTxt {
-    comments: Vec<String>,
-    groups: Vec<RobotsGroup>,
-    sitemaps: Vec<String>,
-    max_age: Duration,
-}
-
-impl Default for RobotsTxt {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RobotsTxt {
-    /// Creates an empty file, which allows every crawler everywhere. [`RobotsTxt::respond`]
-    /// allows shared caches to keep it for one hour when the public URL is pinned; change that
-    /// with [`RobotsTxt::max_age`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            comments: Vec::new(),
-            groups: Vec::new(),
-            sitemaps: Vec::new(),
-            max_age: Duration::from_secs(3600),
-        }
-    }
-
-    /// Adds a `#` comment line to the top of the file.
-    #[must_use]
-    pub fn comment(mut self, text: impl Into<String>) -> Self {
-        self.comments.push(text.into());
-        self
-    }
-
-    /// Adds a group of rules.
-    #[must_use]
-    pub fn group(mut self, group: RobotsGroup) -> Self {
-        self.groups.push(group);
-        self
-    }
-
-    /// Adds a `Sitemap:` line for an app path such as `/sitemap.xml`, or for an absolute URL.
-    ///
-    /// Paths resolve against [`AppCtx::public_url`] when the file renders.
-    #[must_use]
-    pub fn sitemap(mut self, path_or_url: impl Into<String>) -> Self {
-        self.sitemaps.push(path_or_url.into());
-        self
-    }
-
-    /// Sets how long shared caches may keep the response when the public URL is pinned.
-    #[must_use]
-    pub const fn max_age(mut self, max_age: Duration) -> Self {
-        self.max_age = max_age;
-        self
-    }
-
-    /// Renders the file, resolving sitemap paths with [`AppCtx::public_url`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlabError::Internal`] when a value contains a line break or another control
-    /// character, when a user agent is not a product token (`*`, or letters, digits, `-`, and
-    /// `_`), or when a non-empty rule path starts with something other than `/` or `*`.
-    pub fn render(&self, ctx: &AppCtx, headers: Option<&HeaderMap>) -> SlabResult<String> {
-        self.render_with(|path_or_url| ctx.public_url(headers, path_or_url))
-    }
-
-    /// Renders the file as a `200 OK` response with `Content-Type: text/plain` and the
-    /// `Cache-Control` value from [`AppCtx::cache_control_for_public_urls`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`RobotsTxt::render`].
-    pub fn respond(&self, ctx: &AppCtx, headers: &HeaderMap) -> SlabResult<Response> {
-        let body = self.render(ctx, Some(headers))?;
-        Ok(discovery_response(
-            "text/plain; charset=utf-8",
-            ctx.cache_control_for_public_urls(self.max_age),
-            body,
-        ))
-    }
-
-    fn render_with(&self, resolve: impl Fn(&str) -> String) -> SlabResult<String> {
-        let mut out = String::with_capacity(256);
-        for comment in &self.comments {
-            ensure_single_line("comment", comment)?;
-            out.push_str("# ");
-            out.push_str(comment);
-            out.push('\n');
-        }
-
-        for group in &self.groups {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            for user_agent in &group.user_agents {
-                ensure_product_token(user_agent)?;
-                let _ = writeln!(out, "User-agent: {user_agent}");
-            }
-            for rule in &group.rules {
-                let (field, path) = match rule {
-                    RobotsRule::Allow(path) => ("Allow", path),
-                    RobotsRule::Disallow(path) => ("Disallow", path),
-                };
-                ensure_rule_path(field, path)?;
-                if path.is_empty() {
-                    let _ = writeln!(out, "{field}:");
-                } else {
-                    let _ = writeln!(out, "{field}: {path}");
-                }
-            }
-        }
-
-        if !self.sitemaps.is_empty() && !out.is_empty() {
-            out.push('\n');
-        }
-        for sitemap in &self.sitemaps {
-            let url = resolve(sitemap);
-            ensure_single_line("Sitemap URL", &url)?;
-            let _ = writeln!(out, "Sitemap: {url}");
-        }
-        Ok(out)
-    }
-}
-
 fn discovery_response(
     content_type: &'static str,
     cache_control: HeaderValue,
@@ -422,41 +231,6 @@ fn discovery_response(
         body,
     )
         .into_response()
-}
-
-fn ensure_single_line(what: &str, value: &str) -> SlabResult<()> {
-    if value.chars().any(char::is_control) {
-        return Err(SlabError::internal(format!(
-            "robots.txt {what} contains a line break or control character: {value:?}"
-        )));
-    }
-    Ok(())
-}
-
-fn ensure_product_token(user_agent: &str) -> SlabResult<()> {
-    let valid = user_agent == "*"
-        || (!user_agent.is_empty()
-            && user_agent
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')));
-    if valid {
-        Ok(())
-    } else {
-        Err(SlabError::internal(format!(
-            "robots.txt user agent {user_agent:?} must be `*` or a product token of letters, digits, `-`, and `_`"
-        )))
-    }
-}
-
-fn ensure_rule_path(field: &str, path: &str) -> SlabResult<()> {
-    ensure_single_line(field, path)?;
-    let anchored = path.is_empty() || path.starts_with('/') || path.starts_with('*');
-    if anchored && !path.contains(char::is_whitespace) {
-        return Ok(());
-    }
-    Err(SlabError::internal(format!(
-        "robots.txt {field} path {path:?} must start with `/` or `*` and contain no spaces"
-    )))
 }
 
 fn push_xml_escaped(out: &mut String, raw: &str) {
@@ -536,57 +310,5 @@ mod tests {
         assert_eq!(sitemap.len(), Sitemap::MAX_URLS + 1);
         let err = sitemap.render_with(resolve).unwrap_err();
         assert!(err.to_string().contains("50000"), "{err}");
-    }
-
-    #[test]
-    fn robots_txt_renders_comments_groups_and_sitemaps() {
-        let body = RobotsTxt::new()
-            .comment("Crawler policy")
-            .group(RobotsGroup::new("*").allow("/").disallow("/admin/"))
-            .group(RobotsGroup::new("GPTBot").user_agent("CCBot").disallow(""))
-            .sitemap("/sitemap.xml")
-            .sitemap("https://example.com/news.xml")
-            .render_with(resolve)
-            .unwrap();
-
-        assert_eq!(
-            body,
-            "# Crawler policy\n\
-             \n\
-             User-agent: *\n\
-             Allow: /\n\
-             Disallow: /admin/\n\
-             \n\
-             User-agent: GPTBot\n\
-             User-agent: CCBot\n\
-             Disallow:\n\
-             \n\
-             Sitemap: https://example.com/sitemap.xml\n\
-             Sitemap: https://example.com/news.xml\n"
-        );
-        assert_eq!(RobotsTxt::new().render_with(resolve).unwrap(), "");
-    }
-
-    #[test]
-    fn robots_txt_rejects_values_that_would_inject_lines() {
-        let injected_rule = RobotsTxt::new()
-            .group(RobotsGroup::new("*").disallow("/a\nAllow: /admin"))
-            .render_with(resolve);
-        assert!(injected_rule.is_err());
-
-        let injected_agent = RobotsTxt::new()
-            .group(RobotsGroup::new("Bot\nDisallow: /"))
-            .render_with(resolve);
-        assert!(injected_agent.is_err());
-
-        let injected_comment = RobotsTxt::new()
-            .comment("hello\nDisallow: /")
-            .render_with(resolve);
-        assert!(injected_comment.is_err());
-
-        let relative_rule = RobotsTxt::new()
-            .group(RobotsGroup::new("*").disallow("admin"))
-            .render_with(resolve);
-        assert!(relative_rule.is_err());
     }
 }

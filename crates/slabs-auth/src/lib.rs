@@ -2,14 +2,15 @@
 //!
 //! # What this crate owns
 //!
-//! - Types: [`Auth`], [`Session`], [`Principal`], [`MagicLinkIssued`], [`MagicLinkConsumed`],
-//!   [`AccessTokenIssued`], [`SESSION_COOKIE_NAME`] (`"slabs_session"`), and
+//! - Types: [`Auth`], [`ScopedAuth`], [`Session`], [`Principal`], [`MagicLinkIssued`],
+//!   [`MagicLinkConsumed`], [`AccessTokenIssued`], [`AccessTokenRecord`],
+//!   [`IssueAccessTokenOptions`], [`SESSION_COOKIE_NAME`] (`"slabs_session"`), and
 //!   [`HOST_SESSION_COOKIE_NAME`] (`"__Host-slabs_session"`).
 //! - Framework SQLite tables created by `slabs_db::Db::init_system_tables`:
 //!   - `slabs_sessions`: SHA-256 hashed browser session tokens, `user_id`, `role`, and `expires_at`.
 //!   - `slabs_magic_links`: domain-separated HMAC-SHA256 hashed 6-character verification codes bound to
 //!     normalized `email` and `purpose`, plus `expires_at`.
-//!   - `slabs_access_tokens`: SHA-256 hashed `Authorization: Bearer` tokens, `user_id`, `role`, `permission`, `last_used_at`, and `expires_at`.
+//!   - `slabs_access_tokens`: SHA-256 hashed `Authorization: Bearer` tokens, `user_id`, `role`, `permission`, optional `scope`, `last_used_at`, and `expires_at`.
 //! - User accounts live in your application's own `users` table in your SQL migrations. This crate does not own a `users` table.
 //!
 //! # Agent invariants
@@ -19,7 +20,7 @@
 //!   - [`Auth::require_admin`]: requires a valid session with `role == "admin"` (HTTP 401 or 403).
 //!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
-//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore, the configurable character cap from `SLABS_MAX_PASSWORD_CHARS` defaulting to [`DEFAULT_MAX_PASSWORD_CHARS`] = 128, and the 1024-byte [`MAX_PASSWORD_BYTES`] ceiling) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`] (which keep only the 1024-byte ceiling so lowering the cap never locks out existing accounts).
+//! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and the 1024-byte [`MAX_PASSWORD_BYTES`] ceiling) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
 //! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`) and with at least one digit, hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
@@ -58,10 +59,7 @@ use rand_core::{OsRng, RngCore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slabs_core::{
-    format_rfc3339, id, Clock, SlabError, SlabResult, DEFAULT_MAX_PASSWORD_CHARS,
-    MAX_PASSWORD_BYTES,
-};
+use slabs_core::{format_rfc3339, id, Clock, SlabError, SlabResult, MAX_PASSWORD_BYTES};
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
@@ -139,6 +137,10 @@ pub struct Principal {
     pub auth_kind: String,
     /// Granted permission level (`"write"` or `"read"`).
     pub permission: String,
+    /// Optional tenant or resource scope bound to a Bearer access token (`None` for browser sessions
+    /// or unscoped tokens).
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Result returned when a new one-time magic link code is issued.
@@ -192,6 +194,9 @@ pub struct AccessTokenIssued {
     pub description: String,
     /// Permission scope granted to the token (`"write"` or `"read"`).
     pub permission: String,
+    /// Optional tenant or resource scope bound to the token.
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Plaintext bearer token shown once upon issuance (`slb_...`).
     pub token: String,
 }
@@ -203,9 +208,46 @@ impl fmt::Debug for AccessTokenIssued {
             .field("user_id", &self.user_id)
             .field("description", &self.description)
             .field("permission", &self.permission)
+            .field("scope", &self.scope)
             .field("token", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Persisted metadata for an active personal access token (never includes the token hash or secret).
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AccessTokenRecord {
+    /// Prefixed access-token record identifier (`pat_...`).
+    pub id: String,
+    /// Owner user identifier.
+    pub user_id: String,
+    /// Role captured on the token.
+    pub role: String,
+    /// Human-readable label describing the token's purpose.
+    pub description: String,
+    /// Permission level granted to the token (`"write"` or `"read"`).
+    pub permission: String,
+    /// Optional tenant or resource scope bound to the token.
+    pub scope: Option<String>,
+    /// Optional fixed-width UTC RFC 3339 timestamp when the token last authenticated a request.
+    pub last_used_at: Option<String>,
+    /// Optional fixed-width UTC RFC 3339 timestamp when the token expires.
+    pub expires_at: Option<String>,
+    /// Fixed-width UTC RFC 3339 timestamp when the token was created.
+    pub created_at: String,
+}
+
+/// Optional settings when issuing a personal access token inside a transaction via
+/// [`Auth::issue_access_token_in_tx`].
+#[derive(Debug, Clone, Default)]
+pub struct IssueAccessTokenOptions<'a> {
+    /// Optional tenant or resource scope bound to the token (`slabs_access_tokens.scope`).
+    pub scope: Option<&'a str>,
+    /// Optional expiration in days (`1..=3650`).
+    pub ttl_days: Option<i64>,
+    /// Optional cap on active (non-expired) tokens for `user_id` across all scopes, checked
+    /// atomically inside the issuing transaction (`409 Conflict` when reached).
+    pub max_active_for_user: Option<u64>,
 }
 
 /// Explicit authentication and session service backed by `slabs_sessions`, `slabs_magic_links`, and `slabs_access_tokens`.
@@ -220,7 +262,6 @@ pub struct Auth {
     secret_key: String,
     previous_secret_keys: Vec<String>,
     cookie_secure: bool,
-    max_password_chars: usize,
     password_permits: Arc<Semaphore>,
     magic_link_failures: MagicLinkFailureMap,
 }
@@ -235,7 +276,6 @@ impl fmt::Debug for Auth {
                 &self.previous_secret_keys.len(),
             )
             .field("cookie_secure", &self.cookie_secure)
-            .field("max_password_chars", &self.max_password_chars)
             .finish_non_exhaustive()
     }
 }
@@ -272,7 +312,6 @@ impl Auth {
             secret_key: secret_key.into(),
             previous_secret_keys: Vec::new(),
             cookie_secure,
-            max_password_chars: DEFAULT_MAX_PASSWORD_CHARS,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -287,7 +326,6 @@ impl Auth {
             secret_key: secret_key.into(),
             previous_secret_keys: Vec::new(),
             cookie_secure,
-            max_password_chars: DEFAULT_MAX_PASSWORD_CHARS,
             password_permits: Self::default_password_permits(),
             magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -320,26 +358,14 @@ impl Auth {
         self.cookie_secure
     }
 
-    /// Override the maximum password length, in Unicode scalar characters, accepted by
-    /// [`Auth::hash_password`] (default [`DEFAULT_MAX_PASSWORD_CHARS`] = `128`, clamped to
-    /// `1..=MAX_PASSWORD_BYTES`).
-    ///
-    /// [`Auth::verify_password`] and [`Auth::verify_password_constant_time`] continue to enforce
-    /// only [`MAX_PASSWORD_BYTES`] so lowering this cap does not lock out existing accounts.
+    /// Return a scope-bound handle for issuing, listing, and revoking scoped personal access
+    /// tokens under `scope` (for example an organization or workspace ID).
     #[must_use]
-    pub fn with_max_password_chars(mut self, max_password_chars: usize) -> Self {
-        self.max_password_chars = max_password_chars.clamp(1, MAX_PASSWORD_BYTES);
-        self
-    }
-
-    /// Return the configured maximum password length, in Unicode scalar characters, accepted by
-    /// [`Auth::hash_password`] (default `128`).
-    ///
-    /// Pass this to `Validate::password_len` and HTML `maxlength` attributes so form validation
-    /// and [`Auth::hash_password`] stay in sync with `SLABS_MAX_PASSWORD_CHARS`.
-    #[must_use]
-    pub fn max_password_chars(&self) -> usize {
-        self.max_password_chars
+    pub fn scoped(&self, scope: impl Into<String>) -> ScopedAuth {
+        ScopedAuth {
+            auth: self.clone(),
+            scope: scope.into(),
+        }
     }
 
     /// Return the active session cookie name (`"__Host-slabs_session"` when `cookie_secure` is `true`,
@@ -361,17 +387,10 @@ impl Auth {
 
     /// Hash a plaintext password asynchronously with `Argon2id` and a random OS salt, returning a PHC string.
     ///
-    /// Rejects passwords exceeding [`Auth::max_password_chars`] (default `128` Unicode scalar
-    /// characters, configurable via `SLABS_MAX_PASSWORD_CHARS`) or [`MAX_PASSWORD_BYTES`] (1024
-    /// UTF-8 bytes) with HTTP 400, and runs hashing inside `tokio::task::spawn_blocking` guarded
-    /// by a bounded concurrency semaphore so CPU-heavy hashing cannot starve the async runtime.
+    /// Rejects passwords exceeding [`MAX_PASSWORD_BYTES`] (1024 UTF-8 bytes) with HTTP 400, and
+    /// runs hashing inside `tokio::task::spawn_blocking` guarded by a bounded concurrency
+    /// semaphore so CPU-heavy hashing cannot starve the async runtime.
     pub async fn hash_password(&self, password: &str) -> SlabResult<String> {
-        if password.chars().take(self.max_password_chars + 1).count() > self.max_password_chars {
-            return Err(SlabError::bad_request(format!(
-                "password must be at most {} characters",
-                self.max_password_chars
-            )));
-        }
         if password.len() > MAX_PASSWORD_BYTES {
             return Err(SlabError::bad_request(format!(
                 "password must be at most {MAX_PASSWORD_BYTES} bytes"
@@ -414,9 +433,7 @@ impl Auth {
     ///
     /// Rejects passwords longer than [`MAX_PASSWORD_BYTES`] (1024 bytes), requires the parsed PHC hash to use
     /// [`argon2::Algorithm::Argon2id`], and executes verification inside `tokio::task::spawn_blocking`
-    /// guarded by the password semaphore. Verification intentionally enforces only the fixed
-    /// [`MAX_PASSWORD_BYTES`] ceiling—not [`Auth::max_password_chars`]—so lowering
-    /// `SLABS_MAX_PASSWORD_CHARS` never locks out existing accounts.
+    /// guarded by the password semaphore.
     pub async fn verify_password(&self, password: &str, encoded_hash: &str) -> SlabResult<bool> {
         if password.len() > MAX_PASSWORD_BYTES {
             return Err(SlabError::bad_request("password exceeds maximum length"));
@@ -1404,16 +1421,24 @@ impl Auth {
 
     // ---- Personal Access Tokens / Bearer Auth (extracted from Fizzy for CLIs & Agents) ----
 
-    /// Issue a personal access token prefixed with `slb_` and optional expiration in days.
+    /// Issue a personal access token prefixed with `slb_` inside an open `SQLite` transaction.
     ///
-    /// Validates that `permission` is `"read"` or `"write"`, and stores only the SHA-256 hex digest.
-    pub async fn issue_access_token_with_expiry(
+    /// Validates `permission` (`"read"` or `"write"`), optional `ttl_days` (`1..=3650`), and
+    /// optional `scope` (trimmed; non-empty when `Some`), atomically enforces
+    /// [`IssueAccessTokenOptions::max_active_for_user`] inside `tx` (returning `409 Conflict` when
+    /// reached), and stores only the SHA-256 hex digest in `slabs_access_tokens`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors issue_access_token_with_expiry with explicit tx and options struct"
+    )]
+    pub async fn issue_access_token_in_tx(
         &self,
+        tx: &mut Transaction<'_, Sqlite>,
         user_id: &str,
         role: &str,
         description: &str,
         permission: &str,
-        ttl_days: Option<i64>,
+        options: IssueAccessTokenOptions<'_>,
     ) -> SlabResult<AccessTokenIssued> {
         if permission != "read" && permission != "write" {
             return Err(SlabError::validation(
@@ -1422,8 +1447,20 @@ impl Auth {
             ));
         }
 
+        let scope = match options.scope {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(SlabError::bad_request("access token scope cannot be empty"));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
         let now = self.clock.now();
-        let expires_at = match ttl_days {
+        let created_at = format_rfc3339(now);
+        let expires_at = match options.ttl_days {
             Some(days) => {
                 if !(1..=3650).contains(&days) {
                     return Err(SlabError::bad_request(
@@ -1438,24 +1475,41 @@ impl Auth {
             None => None,
         };
 
+        if let Some(max_active) = options.max_active_for_user {
+            let (active_count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM slabs_access_tokens
+                 WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)",
+            )
+            .bind(user_id)
+            .bind(&created_at)
+            .fetch_one(&mut **tx)
+            .await?;
+            if u64::try_from(active_count).unwrap_or(0) >= max_active {
+                return Err(SlabError::conflict(format!(
+                    "maximum active personal access tokens reached ({max_active})"
+                )));
+            }
+        }
+
         let token_id = id::new("pat");
         let raw_token = format!("slb_{}", self.generate_token());
         let token_hash = self.hash_token(&raw_token);
-        let created_at = format_rfc3339(now);
 
         sqlx::query(
-            "INSERT INTO slabs_access_tokens (id, user_id, role, description, permission, token_hash, expires_at, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO slabs_access_tokens
+                (id, user_id, role, description, permission, scope, token_hash, expires_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&token_id)
         .bind(user_id)
         .bind(role)
         .bind(description)
         .bind(permission)
+        .bind(&scope)
         .bind(&token_hash)
         .bind(&expires_at)
         .bind(&created_at)
-        .execute(self.db()?.pool())
+        .execute(&mut **tx)
         .await?;
 
         Ok(AccessTokenIssued {
@@ -1463,8 +1517,39 @@ impl Auth {
             user_id: user_id.to_string(),
             description: description.to_string(),
             permission: permission.to_string(),
+            scope,
             token: raw_token,
         })
+    }
+
+    /// Issue a personal access token prefixed with `slb_` and optional expiration in days.
+    ///
+    /// Validates that `permission` is `"read"` or `"write"`, and stores only the SHA-256 hex digest.
+    pub async fn issue_access_token_with_expiry(
+        &self,
+        user_id: &str,
+        role: &str,
+        description: &str,
+        permission: &str,
+        ttl_days: Option<i64>,
+    ) -> SlabResult<AccessTokenIssued> {
+        let mut tx = self.db()?.begin().await?;
+        let issued = self
+            .issue_access_token_in_tx(
+                &mut tx,
+                user_id,
+                role,
+                description,
+                permission,
+                IssueAccessTokenOptions {
+                    scope: None,
+                    ttl_days,
+                    max_active_for_user: None,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(issued)
     }
 
     /// Issue a non-expiring personal access token prefixed with `slb_` and store its SHA-256 hash in `slabs_access_tokens`.
@@ -1481,6 +1566,82 @@ impl Auth {
             .await
     }
 
+    /// List all active (non-expired) personal access tokens belonging to `user_id`, newest first.
+    pub async fn list_access_tokens(&self, user_id: &str) -> SlabResult<Vec<AccessTokenRecord>> {
+        let now_str = self.clock.now_rfc3339();
+        let rows: Vec<AccessTokenRecord> = sqlx::query_as(
+            "SELECT id, user_id, role, description, permission, scope, last_used_at, expires_at, created_at
+             FROM slabs_access_tokens
+             WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(user_id)
+        .bind(&now_str)
+        .fetch_all(self.db()?.reader())
+        .await?;
+        Ok(rows)
+    }
+
+    /// Fetch one active (non-expired) personal access token owned by `user_id`.
+    pub async fn get_access_token(
+        &self,
+        token_id: &str,
+        user_id: &str,
+    ) -> SlabResult<Option<AccessTokenRecord>> {
+        let now_str = self.clock.now_rfc3339();
+        let row: Option<AccessTokenRecord> = sqlx::query_as(
+            "SELECT id, user_id, role, description, permission, scope, last_used_at, expires_at, created_at
+             FROM slabs_access_tokens
+             WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(token_id)
+        .bind(user_id)
+        .bind(&now_str)
+        .fetch_optional(self.db()?.reader())
+        .await?;
+        Ok(row)
+    }
+
+    /// Rename an active (non-expired) personal access token owned by `user_id` inside an open
+    /// transaction, returning `Ok(true)` if a row was updated.
+    pub async fn rename_access_token_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        token_id: &str,
+        user_id: &str,
+        description: &str,
+    ) -> SlabResult<bool> {
+        let now_str = self.clock.now_rfc3339();
+        let res = sqlx::query(
+            "UPDATE slabs_access_tokens
+             SET description = ?
+             WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(description)
+        .bind(token_id)
+        .bind(user_id)
+        .bind(&now_str)
+        .execute(&mut **tx)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Revoke a personal access token owned by `user_id` inside an open transaction, returning
+    /// `Ok(true)` if a row was deleted.
+    pub async fn revoke_access_token_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        token_id: &str,
+        user_id: &str,
+    ) -> SlabResult<bool> {
+        let res = sqlx::query("DELETE FROM slabs_access_tokens WHERE id = ? AND user_id = ?")
+            .bind(token_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Revoke a personal access token owned by `user_id`, returning `Ok(true)` if a row was deleted.
     pub async fn revoke_access_token(&self, token_id: &str, user_id: &str) -> SlabResult<bool> {
         let res = sqlx::query("DELETE FROM slabs_access_tokens WHERE id = ? AND user_id = ?")
@@ -1489,6 +1650,37 @@ impl Auth {
             .execute(self.db()?.pool())
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete every personal access token bound to `scope` inside an open transaction (for example
+    /// when deleting an organization or workspace) and return the number of rows removed.
+    pub async fn revoke_access_tokens_for_scope_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        scope: &str,
+    ) -> SlabResult<u64> {
+        let res = sqlx::query("DELETE FROM slabs_access_tokens WHERE scope = ?")
+            .bind(scope)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Delete every personal access token owned by `user_id` and bound to `scope` inside an open
+    /// transaction (for example when removing a member from an organization) and return the number
+    /// of rows removed.
+    pub async fn revoke_user_access_tokens_for_scope_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        user_id: &str,
+        scope: &str,
+    ) -> SlabResult<u64> {
+        let res = sqlx::query("DELETE FROM slabs_access_tokens WHERE user_id = ? AND scope = ?")
+            .bind(user_id)
+            .bind(scope)
+            .execute(&mut **tx)
+            .await?;
+        Ok(res.rows_affected())
     }
 
     /// Delete every personal access token (`slabs_access_tokens`) belonging to `user_id` inside
@@ -1551,6 +1743,16 @@ impl Auth {
         jar: &CookieJar,
         headers: &HeaderMap,
     ) -> SlabResult<Option<Principal>> {
+        #[derive(sqlx::FromRow)]
+        struct AccessTokenAuthRow {
+            id: String,
+            user_id: String,
+            role: String,
+            permission: String,
+            scope: Option<String>,
+            last_used_at: Option<String>,
+        }
+
         if let Some(auth_hdr) = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -1575,8 +1777,8 @@ impl Auth {
                 let now_str = format_rfc3339(now);
 
                 let db = self.db()?;
-                let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
-                    "SELECT id, user_id, role, permission, last_used_at
+                let row: Option<AccessTokenAuthRow> = sqlx::query_as(
+                    "SELECT id, user_id, role, permission, scope, last_used_at
                      FROM slabs_access_tokens
                      WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > ?)",
                 )
@@ -1585,8 +1787,8 @@ impl Auth {
                 .fetch_optional(db.reader())
                 .await?;
 
-                if let Some((token_id, user_id, role, permission, last_used_at)) = row {
-                    let should_update_last_used = match last_used_at.as_deref() {
+                if let Some(row) = row {
+                    let should_update_last_used = match row.last_used_at.as_deref() {
                         None => true,
                         Some(ts) => OffsetDateTime::parse(ts, &Rfc3339).map_or(true, |parsed| {
                             (now - parsed).whole_seconds() >= ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS
@@ -1598,16 +1800,17 @@ impl Auth {
                             "UPDATE slabs_access_tokens SET last_used_at = ? WHERE id = ?",
                         )
                         .bind(&now_str)
-                        .bind(&token_id)
+                        .bind(&row.id)
                         .execute(db.pool())
                         .await;
                     }
 
                     return Ok(Some(Principal {
-                        user_id,
-                        role,
+                        user_id: row.user_id,
+                        role: row.role,
                         auth_kind: "bearer".to_string(),
-                        permission,
+                        permission: row.permission,
+                        scope: row.scope,
                     }));
                 }
                 return Err(SlabError::unauthorized("invalid or expired Bearer token"));
@@ -1620,6 +1823,7 @@ impl Auth {
                 role: session.role,
                 auth_kind: "session".to_string(),
                 permission: "write".to_string(),
+                scope: None,
             }));
         }
 
@@ -1650,6 +1854,95 @@ impl Auth {
             ));
         }
         Ok(principal)
+    }
+}
+
+/// Scope-bound view over [`Auth`] created by [`Auth::scoped`].
+///
+/// Binds newly issued personal access tokens to `scope` and scopes listing and revocation helpers
+/// without requiring a side table or raw SQL against `slabs_access_tokens`.
+#[derive(Debug, Clone)]
+pub struct ScopedAuth {
+    auth: Auth,
+    scope: String,
+}
+
+impl ScopedAuth {
+    /// Return the scope identifier bound to this auth handle.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Issue a personal access token bound to this scope inside an open `SQLite` transaction.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Auth::issue_access_token_in_tx with scope fixed by ScopedAuth"
+    )]
+    pub async fn issue_access_token_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        user_id: &str,
+        role: &str,
+        description: &str,
+        permission: &str,
+        ttl_days: Option<i64>,
+        max_active_for_user: Option<u64>,
+    ) -> SlabResult<AccessTokenIssued> {
+        self.auth
+            .issue_access_token_in_tx(
+                tx,
+                user_id,
+                role,
+                description,
+                permission,
+                IssueAccessTokenOptions {
+                    scope: Some(&self.scope),
+                    ttl_days,
+                    max_active_for_user,
+                },
+            )
+            .await
+    }
+
+    /// List all active (non-expired) personal access tokens owned by `user_id` and bound to this
+    /// scope, newest first.
+    pub async fn list_access_tokens(&self, user_id: &str) -> SlabResult<Vec<AccessTokenRecord>> {
+        let now_str = self.auth.clock.now_rfc3339();
+        let rows: Vec<AccessTokenRecord> = sqlx::query_as(
+            "SELECT id, user_id, role, description, permission, scope, last_used_at, expires_at, created_at
+             FROM slabs_access_tokens
+             WHERE user_id = ? AND scope = ? AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(user_id)
+        .bind(&self.scope)
+        .bind(&now_str)
+        .fetch_all(self.auth.db()?.reader())
+        .await?;
+        Ok(rows)
+    }
+
+    /// Delete every personal access token bound to this scope inside an open transaction.
+    pub async fn revoke_access_tokens_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> SlabResult<u64> {
+        self.auth
+            .revoke_access_tokens_for_scope_in_tx(tx, &self.scope)
+            .await
+    }
+
+    /// Delete every personal access token owned by `user_id` and bound to this scope inside an
+    /// open transaction.
+    pub async fn revoke_user_access_tokens_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        user_id: &str,
+    ) -> SlabResult<u64> {
+        self.auth
+            .revoke_user_access_tokens_for_scope_in_tx(tx, user_id, &self.scope)
+            .await
     }
 }
 
@@ -1835,73 +2128,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hash_password_enforces_default_128_char_cap_while_verify_keeps_existing_accounts() {
-        let default_auth = test_auth();
-        assert_eq!(default_auth.max_password_chars(), 128);
-
-        // Exactly 128 chars (ASCII and 4-byte Unicode) succeeds under the default cap.
-        let at_ascii_cap = "a".repeat(128);
-        let at_emoji_cap = "🔑".repeat(128);
-        assert!(default_auth.hash_password(&at_ascii_cap).await.is_ok());
-        assert!(default_auth.hash_password(&at_emoji_cap).await.is_ok());
-
-        // 129 chars is rejected by hash_password under the default 128-char cap.
-        let over_default = "a".repeat(129);
-        let err = default_auth.hash_password(&over_default).await.unwrap_err();
-        assert_eq!(err.status_code(), http::StatusCode::BAD_REQUEST);
-        assert!(err.to_string().contains("128 characters"));
-
-        // Raising the cap lets new accounts use longer passwords; lowering it back to 128 still
-        // allows existing accounts to verify, while blocking new hashes over 128 chars.
-        let raised_auth = test_auth().with_max_password_chars(256);
-        assert_eq!(raised_auth.max_password_chars(), 256);
-        let long_pw = "p".repeat(200);
-        let long_hash = raised_auth.hash_password(&long_pw).await.unwrap();
-
-        assert!(default_auth
-            .verify_password(&long_pw, &long_hash)
-            .await
-            .unwrap());
-        assert!(default_auth
-            .verify_password_constant_time(&long_pw, Some(&long_hash))
-            .await
-            .unwrap());
-        assert_eq!(
-            default_auth
-                .hash_password(&long_pw)
-                .await
-                .unwrap_err()
-                .status_code(),
-            http::StatusCode::BAD_REQUEST
-        );
-
-        // Direct Auth builder clamps out-of-range values to 1..=MAX_PASSWORD_BYTES.
-        assert_eq!(
-            test_auth().with_max_password_chars(0).max_password_chars(),
-            1
-        );
-        assert_eq!(
-            test_auth()
-                .with_max_password_chars(MAX_PASSWORD_BYTES + 100)
-                .max_password_chars(),
-            MAX_PASSWORD_BYTES
-        );
-    }
-
-    #[tokio::test]
     async fn validate_password_len_and_hash_password_share_the_byte_cap() {
-        let auth = test_auth().with_max_password_chars(MAX_PASSWORD_BYTES);
+        let auth = test_auth();
         let at_cap = "é".repeat(MAX_PASSWORD_BYTES / 2);
         let over_cap = format!("{at_cap}é");
         assert_eq!(at_cap.len(), MAX_PASSWORD_BYTES);
 
         let mut v = slabs_core::Validate::new();
-        v.password_len("password", &at_cap, 8, auth.max_password_chars());
+        v.password_len("password", &at_cap, 8, MAX_PASSWORD_BYTES);
         assert!(v.is_empty());
         assert!(auth.hash_password(&at_cap).await.is_ok());
 
         let mut v = slabs_core::Validate::new();
-        v.password_len("password", &over_cap, 8, auth.max_password_chars());
+        v.password_len("password", &over_cap, 8, MAX_PASSWORD_BYTES);
         assert!(!v.is_empty());
         assert_eq!(
             auth.hash_password(&over_cap)
@@ -1910,6 +2149,110 @@ mod tests {
                 .status_code(),
             http::StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_and_transactional_access_token_lifecycle() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let clock = Clock::fixed(time::macros::datetime!(2030-01-01 00:00 UTC));
+        let auth = Auth::new(db.clone(), "test-secret-key-at-least-32-bytes-long", false)
+            .with_clock(clock.clone());
+
+        let org_a = auth.scoped("org_a");
+        let org_b = auth.scoped("org_b");
+
+        let mut tx = db.begin().await.unwrap();
+        let tok_a = org_a
+            .issue_access_token_in_tx(
+                &mut tx,
+                "usr_1",
+                "admin",
+                "CI A",
+                "write",
+                Some(30),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_a.scope.as_deref(), Some("org_a"));
+
+        let tok_b = org_b
+            .issue_access_token_in_tx(&mut tx, "usr_1", "member", "CI B", "read", None, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(tok_b.scope.as_deref(), Some("org_b"));
+
+        // Third token exceeds max_active_for_user = 2 across all scopes.
+        let cap_err = org_a
+            .issue_access_token_in_tx(&mut tx, "usr_1", "admin", "Third", "read", None, Some(2))
+            .await
+            .unwrap_err();
+        assert_eq!(cap_err.status_code(), http::StatusCode::CONFLICT);
+        tx.commit().await.unwrap();
+
+        // Principal carries scope on Bearer auth and None on session auth.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", tok_a.token).parse().unwrap(),
+        );
+        let principal = auth
+            .require_auth(&CookieJar::new(), &headers)
+            .await
+            .unwrap();
+        assert_eq!(principal.scope.as_deref(), Some("org_a"));
+
+        // List all tokens vs list scoped tokens.
+        assert_eq!(auth.list_access_tokens("usr_1").await.unwrap().len(), 2);
+        assert_eq!(org_a.list_access_tokens("usr_1").await.unwrap().len(), 1);
+        assert_eq!(
+            auth.get_access_token(&tok_a.id, "usr_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .description,
+            "CI A"
+        );
+
+        // Rename inside a transaction.
+        let mut tx = db.begin().await.unwrap();
+        assert!(auth
+            .rename_access_token_in_tx(&mut tx, &tok_a.id, "usr_1", "Nightly A")
+            .await
+            .unwrap());
+        assert!(!auth
+            .rename_access_token_in_tx(&mut tx, &tok_a.id, "usr_other", "Nope")
+            .await
+            .unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            auth.get_access_token(&tok_a.id, "usr_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .description,
+            "Nightly A"
+        );
+
+        // Revoke user tokens for org_a leaves org_b untouched.
+        let mut tx = db.begin().await.unwrap();
+        assert_eq!(
+            org_a
+                .revoke_user_access_tokens_in_tx(&mut tx, "usr_1")
+                .await
+                .unwrap(),
+            1
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(auth.list_access_tokens("usr_1").await.unwrap().len(), 1);
+        assert_eq!(org_b.list_access_tokens("usr_1").await.unwrap().len(), 1);
+
+        // Revoke all tokens for org_b clears the remaining token.
+        let mut tx = db.begin().await.unwrap();
+        assert_eq!(org_b.revoke_access_tokens_in_tx(&mut tx).await.unwrap(), 1);
+        tx.commit().await.unwrap();
+        assert!(auth.list_access_tokens("usr_1").await.unwrap().is_empty());
     }
 
     #[test]

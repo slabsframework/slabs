@@ -12,7 +12,7 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 ## Agent skills in this repository
 
-Eight procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
+Seven procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
 
 - [`skills/add-slab/SKILL.md`](skills/add-slab/SKILL.md): end-to-end procedure for authoring and testing a new slab.
 - [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): expand-and-contract schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
@@ -21,7 +21,14 @@ Eight procedural skills live in `skills/` for multi-step Slabs workflows (`slabs
 - [`skills/fix-incident/SKILL.md`](skills/fix-incident/SKILL.md): closed-loop triage, reproduction, query-plan inspection, and fix workflow for runtime errors and slow routes.
 - [`skills/build-ui/SKILL.md`](skills/build-ui/SKILL.md): task-specific Maud, native CSS, HTMX, accessibility, and browser-support recipes.
 - [`skills/verify-ui/SKILL.md`](skills/verify-ui/SKILL.md): autonomous browser UI property-based testing workflow with Bombadil (`slabs verify ui`).
-- [`skills/verify-model/SKILL.md`](skills/verify-model/SKILL.md): exhaustive backend state-machine and concurrency model checking with Stateright (`slabs verify model`).
+
+## Upstreaming & framework scope gate
+
+Before upstreaming any helper, configuration knob, guardrail, or CLI subcommand from an application into `crates/` or `skills/`, check all three criteria:
+
+1. **Invariant vs. convenience:** Upstream security invariants, concurrency/transaction boundaries, and real operational failure modes (for example, CSRF/action-token verification, `BEGIN IMMEDIATE` transactional APIs, glibc memory-arena tuning, anti-rollback deploy guards, or cross-app guardrails). Keep ~10-line styling, markup, cookie, or copy helpers inside each app—an app-owned helper is easier for agents to read and customize than a framework abstraction that leaks inline styles or brand copy.
+2. **One canonical API, not footgun twins:** When introducing a safer or more general primitive (such as `action_token`, header-aware `htmx::flash_redirect`, or `RateLimiter::check_in`), replace or consolidate the older narrower twin instead of keeping both side by side. Never ship a hidden callback or duplicate config path where an explicit call or existing primitive already works.
+3. **Budget `AppConfig`, `slabs::prelude::*`, and `slabs-cli`:** Keep environment variables, prelude exports, and CLI subcommands lean and broadly needed across most apps. Niche capabilities (such as sitemaps, JSON-LD, or read-only mode) belong at `slabs::*` or their sub-crate module rather than in `slabs::prelude::*`. Avoid adding new `SLABS_*` env vars, CLI crawlers, or single-app wrappers unless the invariant genuinely spans the ecosystem.
 
 ## Database and transaction rules
 
@@ -91,9 +98,6 @@ mise exec -- cargo run -q -p slabs-cli -- skills sync --check
 
 # Run autonomous headless browser UI verification with Bombadil
 mise exec -- cargo run -q -p slabs-cli -- verify ui --time-limit 25s
-
-# Run exhaustive Stateright backend formal model tests (`tests/formal_*.rs`)
-mise exec -- cargo run -q -p slabs-cli -- verify model
 
 # Run individual checks
 mise exec -- cargo test --doc --workspace

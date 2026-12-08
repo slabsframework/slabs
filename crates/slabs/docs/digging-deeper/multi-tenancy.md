@@ -14,7 +14,7 @@ Every primitive below accepts an arbitrary `&str` scope identifier and makes no 
 
 ## Scope `AppCtx` subsystems with `ctx.scoped(scope_id)`
 
-Call `ctx.scoped(scope_id)` once you have resolved the active tenant identifier for the request or background job. It returns a cheap, cloneable `ScopedCtx` with isolated handles for `cache`, `realtime`, `webhooks`, and `storage`:
+Call `ctx.scoped(scope_id)` once you have resolved the active tenant identifier for the request or background job. It returns a cheap, cloneable `ScopedCtx` with isolated handles for `auth`, `cache`, `realtime`, `webhooks`, and `storage`:
 
 ```rust,no_run
 use axum::extract::State;
@@ -49,15 +49,16 @@ async fn handle(State(ctx): State<AppCtx>, org_id: String) -> SlabResult<()> {
 }
 ```
 
-You can also call `.scoped(scope_id)` on individual subsystems (`ctx.cache.scoped(&id)`, `ctx.realtime.scoped(&id)`, `ctx.webhooks.scoped(&id)`, `ctx.storage.scoped(&id)`).
+You can also call `.scoped(scope_id)` on individual subsystems (`ctx.auth.scoped(&id)`, `ctx.cache.scoped(&id)`, `ctx.realtime.scoped(&id)`, `ctx.webhooks.scoped(&id)`, `ctx.storage.scoped(&id)`).
 
 When deleting a tenant, clear its framework state cleanly:
 
+- `tenant.auth.revoke_access_tokens_in_tx(&mut tx).await?` revokes every personal access token scoped to that tenant inside your transaction (and `tenant.auth.revoke_user_access_tokens_in_tx(&mut tx, &user_id).await?` revokes one member's tokens when they leave).
 - `tenant.cache.clear_scope().await?` removes every cached key in that scope using a primary-key range scan.
 - `tenant.webhooks.delete_all_in_tx(&mut tx).await?` removes that scope's webhook subscriptions and cascaded deliveries inside your transaction.
 - `tenant.storage.delete(&blob_id).await?` deletes a blob only if its stored `scope` matches.
 
-Unscoped `ctx.cache`, `ctx.realtime`, `ctx.webhooks`, and `ctx.storage` remain available for single-tenant apps and intentionally global state.
+Unscoped `ctx.auth`, `ctx.cache`, `ctx.realtime`, `ctx.webhooks`, and `ctx.storage` remain available for single-tenant apps and intentionally global state.
 
 ## Signed tenant cookies with `sign_cookie`, `verify_cookie`, and `clear_cookie`
 

@@ -70,10 +70,8 @@ use sqlx::{
     AssertSqlSafe, SqlSafeStr, Sqlite, SqlitePool, Transaction,
 };
 use std::collections::HashSet;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub use sqlx::QueryBuilder;
@@ -135,12 +133,14 @@ CREATE TABLE IF NOT EXISTS slabs_access_tokens (
     role TEXT NOT NULL DEFAULT 'member',
     description TEXT NOT NULL DEFAULT '',
     permission TEXT NOT NULL DEFAULT 'write',
+    scope TEXT,
     token_hash TEXT NOT NULL UNIQUE,
     last_used_at TEXT,
     expires_at TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_access_tokens_user_id ON slabs_access_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_slabs_access_tokens_scope ON slabs_access_tokens(scope, user_id);
 
 CREATE TABLE IF NOT EXISTS slabs_jobs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -523,6 +523,26 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
+fn sanitize_incident_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Persisted runtime incident row stored in `slabs_incidents`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct IncidentRecord {
@@ -599,24 +619,11 @@ pub struct IncidentInput {
     pub custom_fingerprint: Option<String>,
 }
 
-type IncidentTransitionCallback = Arc<dyn Fn(IncidentRecord, IncidentOutcome) + Send + Sync>;
-
 /// Deduplicated runtime incident store backed by the `slabs_incidents` system table.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Incidents {
     db: Db,
     clock: slabs_core::Clock,
-    on_transition: Option<IncidentTransitionCallback>,
-}
-
-impl fmt::Debug for Incidents {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Incidents")
-            .field("db", &self.db)
-            .field("clock", &self.clock)
-            .field("has_on_transition", &self.on_transition.is_some())
-            .finish()
-    }
 }
 
 impl Incidents {
@@ -626,7 +633,6 @@ impl Incidents {
         Self {
             db,
             clock: slabs_core::Clock::system(),
-            on_transition: None,
         }
     }
 
@@ -637,20 +643,6 @@ impl Incidents {
         self
     }
 
-    /// Attaches a fast, non-blocking callback invoked after [`Incidents::record_with_outcome`]
-    /// (or [`Incidents::record`]) commits an [`IncidentOutcome::Opened`] or
-    /// [`IncidentOutcome::Reopened`] transition.
-    ///
-    /// Never called for [`IncidentOutcome::Incremented`] occurrences on already-active incidents.
-    #[must_use]
-    pub fn with_on_transition<F>(mut self, callback: F) -> Self
-    where
-        F: Fn(IncidentRecord, IncidentOutcome) + Send + Sync + 'static,
-    {
-        self.on_transition = Some(Arc::new(callback));
-        self
-    }
-
     /// Atomically records or deduplicates an incident and returns its exact [`IncidentOutcome`].
     ///
     /// Uses `input.custom_fingerprint` when provided (hashed under a domain prefix so fingerprints
@@ -658,13 +650,15 @@ impl Incidents {
     /// `(kind, source_file, route_pattern, error_message)`, appending a unique nonce when
     /// `kind == "user_bug_report"` so individual user bug reports remain distinct.
     ///
-    /// Truncates `error_message` to 1024 bytes and `detail` to 4096 bytes on UTF-8 character
-    /// boundaries, and upserts inside a `BEGIN IMMEDIATE` transaction.
+    /// Strips control characters and collapses `error_message` onto a single line, truncates
+    /// `error_message` to 1024 bytes and `detail` to 4096 bytes on UTF-8 character boundaries, and
+    /// upserts inside a `BEGIN IMMEDIATE` transaction.
     pub async fn record_with_outcome(
         &self,
         input: IncidentInput,
     ) -> SlabResult<(IncidentRecord, IncidentOutcome)> {
-        let redacted_error_message = slabs_core::redact::redact_text(&input.error_message);
+        let sanitized_error_message = sanitize_incident_line(&input.error_message);
+        let redacted_error_message = slabs_core::redact::redact_text(&sanitized_error_message);
         let redacted_detail = input.detail.as_deref().map(slabs_core::redact::redact_text);
         let redacted_context = slabs_core::redact::redact_json(&input.context_json);
 
@@ -833,11 +827,6 @@ impl Incidents {
         };
 
         tx.commit().await?;
-        if matches!(outcome, IncidentOutcome::Opened | IncidentOutcome::Reopened) {
-            if let Some(ref callback) = self.on_transition {
-                callback(record.clone(), outcome);
-            }
-        }
         Ok((record, outcome))
     }
 
@@ -1253,9 +1242,11 @@ impl SqliteAdapter {
     }
 
     /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 12 system tables idempotently,
-    /// upgrading legacy `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`, `slabs_mail_outbox`,
-    /// `slabs_incidents`, and `slabs_webhooks` tables in place when needed.
+    /// upgrading legacy `slabs_access_tokens`, `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`,
+    /// `slabs_mail_outbox`, `slabs_incidents`, and `slabs_webhooks` tables in place when needed.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
+        self.ensure_sqlite_column("slabs_access_tokens", "scope", "TEXT")
+            .await?;
         self.ensure_sqlite_column("slabs_jobs", "locked_until", "TEXT")
             .await?;
         self.ensure_sqlite_column("slabs_idempotency_keys", "expires_at", "TEXT")
@@ -3193,5 +3184,33 @@ mod tests {
         assert!(!opened_second);
         assert_eq!(second.id, first.id);
         assert_eq!(second.occurrences, 2);
+    }
+
+    #[tokio::test]
+    async fn incidents_record_sanitizes_error_message_to_a_single_line() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let incidents = Incidents::new(db);
+
+        let (record, opened) = incidents
+            .record(IncidentInput {
+                kind: "user_bug_report".to_owned(),
+                source_file: "slabs/support/report_bug.rs".to_owned(),
+                route_pattern: Some("/support/report_bug".to_owned()),
+                status_code: None,
+                error_message: "Save fails\r\nBcc: evil@example.test\t\x07now  please".to_owned(),
+                detail: None,
+                context_json: serde_json::json!({}),
+                git_sha: None,
+                custom_fingerprint: None,
+            })
+            .await
+            .unwrap();
+        assert!(opened);
+        assert_eq!(
+            record.error_message,
+            "Save fails Bcc: evil@example.test now please"
+        );
+        assert!(!record.error_message.chars().any(char::is_control));
     }
 }
