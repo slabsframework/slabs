@@ -7,7 +7,7 @@ Note on disambiguation: Slabs (`slabs-framework` / `slabsframework/slabs`) is a 
 ## Key Facts
 
 - Package names: `slabs-framework` (imported in Rust as `slabs::prelude::*`), `slabs-build`, `slabs-cli`
-- Current release: v0.18.1 (Rust MSRV 1.94, MIT license, free and open source)
+- Current release: v0.19.0 (Rust MSRV 1.94, MIT license, free and open source)
 - Architecture: One file per HTTP endpoint (`slabs/<feature>/<action>.rs`) and one file per background job (`jobs/<name>.rs`), discovered at compile time via `build.rs` (`slabs_build::discover()`) with zero `routes.rs`, `models/`, `controllers/`, or `services/` layers
 - Database: Raw parameterized SQL via SQLx on SQLite WAL split pools (16-connection reader pool, 1-connection `BEGIN IMMEDIATE` writer pool, background WAL checkpointer) behind a pluggable `#[non_exhaustive]` `DbAdapter` boundary designed for future PostgreSQL and MySQL adapters
 - Frontend: Compile-time Maud HTML templates, standalone Tailwind CSS v4, Basecoat UI, HTMX 2, HTMX SSE, Idiomorph, and Alpine.js 3—zero Node.js or npm

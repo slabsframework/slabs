@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-07
+
 ### Added
 
 - **`format_rfc3339` and `slabs::time` (`slabs-core`, `slabs-framework`):** `format_rfc3339(at)` formats any `OffsetDateTime` as the fixed-width UTC text Slabs stores, the way `Clock::now_rfc3339` formats the current time. A cutoff such as `format_rfc3339(ctx.clock.now() - Duration::days(30))` then compares correctly with stored timestamps. It is in the prelude. `slabs::time` re-exports the `time` crate that `Clock` uses, so date arithmetic needs no extra dependency.
