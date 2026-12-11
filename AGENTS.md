@@ -12,7 +12,7 @@ Slabs is an MIT-licensed Rust web framework built around self-contained Transact
 
 ## Agent skills in this repository
 
-Seven procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
+Eight procedural skills live in `skills/` for multi-step Slabs workflows (`slabs new app` writes canonical copies to `.agents/skills/` and symlinks `.claude/skills -> ../.agents/skills` for cross-harness discovery; `slabs skills sync` refreshes them after upgrades without touching app-owned specs or custom skills):
 
 - [`skills/add-slab/SKILL.md`](skills/add-slab/SKILL.md): end-to-end procedure for authoring and testing a new slab.
 - [`skills/add-migration/SKILL.md`](skills/add-migration/SKILL.md): expand-and-contract schema migration, `schema.sql` dump, and `.sqlx/` preparation workflow.
@@ -21,6 +21,7 @@ Seven procedural skills live in `skills/` for multi-step Slabs workflows (`slabs
 - [`skills/fix-incident/SKILL.md`](skills/fix-incident/SKILL.md): closed-loop triage, reproduction, query-plan inspection, and fix workflow for runtime errors and slow routes.
 - [`skills/build-ui/SKILL.md`](skills/build-ui/SKILL.md): task-specific Maud, native CSS, HTMX, accessibility, and browser-support recipes.
 - [`skills/verify-ui/SKILL.md`](skills/verify-ui/SKILL.md): autonomous browser UI property-based testing workflow with Bombadil (`slabs verify ui`).
+- [`skills/verify-workflow/SKILL.md`](skills/verify-workflow/SKILL.md): formal Stateright model checking and real-SQLite conformance testing for stateful app workflows.
 
 ## Upstreaming & framework scope gate
 

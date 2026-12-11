@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-11
+
+This release brings Slabs' Stateright + live-SQLite formal verification workflow to application builders without adding a runtime dependency, CLI wrapper, or separate specification language.
+
+### Added
+
+- **App-level workflow verification skill (`skills/verify-workflow/SKILL.md`, `slabs-cli`):**
+  - Bundles `verify-workflow` as the eighth framework-owned skill installed by `slabs new app` and kept current by `slabs skills sync` (`.agents/skills/verify-workflow/SKILL.md` and `.claude/skills` symlink).
+  - Guides humans and coding agents through a four-rung verification ladder (`types/SQL` -> `proptest` -> `Stateright + SQLite conformance` -> `Kani`), pure `apply(state, cmd)` transition core extraction in the owning slab or feature-local `slabs/<feature>/_state.rs`, bounded Stateright models (`always` / `sometimes` / `eventually`), real-SQLite trace-equivalence conformance tests, and real-bug vs. model-drift triage.
+  - Updated `review-slab` to check that multi-step state machines and concurrent write races carry Stateright + SQLite conformance coverage.
+- **Worked workflow verification guide and compiled test example (`docs/`, `slabs-framework`):**
+  - Added [`digging-deeper/workflow-verification.md`](docs/src/digging-deeper/workflow-verification.md) (available offline via `slabs docs read workflow-verification`) and a runnable order payment/cancellation/refund suite in `crates/slabs/tests/workflow_verification_example.rs`.
+- **Optimistic Offline Lock formal model and WAL split-pool conformance (`slabs-db`, `docs/`):**
+  - Added exhaustive Stateright model checking and in-memory + WAL split-pool SQLite conformance tests for Principle 3 Optimistic Offline Locking in `crates/slabs-db/tests/formal_optimistic_lock_model.rs`, and clarified versioned `DELETE` guards and same-transaction `&mut *tx` 404-vs-409 existence checks in `transactions-and-jobs.md`.
+
+### Changed
+
+- **Refreshed GitHub Action pins (`slabs-cli`, `.github/workflows/`):** Updated `dtolnay/rust-toolchain` (`stable`) and `taiki-e/install-action` (`v2.91.0`) in generated CI templates and workspace workflows.
+
 ## [0.20.0] - 2026-12-08
 
 This release sharpens Slabs around its core principles: upstreaming high-value multi-tenant, security, and operational invariants discovered in production reference apps while removing redundant twin APIs, hidden callbacks, and app-specific convenience helpers.

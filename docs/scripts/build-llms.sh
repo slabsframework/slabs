@@ -35,7 +35,7 @@ LLMS_FULL="$BOOK_DIR/llms-full.txt"
 cat <<EOF > "$LLMS_TXT"
 # Slabs Documentation
 
-> Slabs (\`slabs-framework\` on crates.io, CLI \`slabs-cli\`) is an MIT-licensed, full-stack Rust web framework (v0.20.0) built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4 for parallel AI agents and humans. Distinct from Tokio's low-level \`slab\` data structure crate.
+> Slabs (\`slabs-framework\` on crates.io, CLI \`slabs-cli\`) is an MIT-licensed, full-stack Rust web framework (v0.21.0) built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4 for parallel AI agents and humans. Distinct from Tokio's low-level \`slab\` data structure crate.
 
 - Homepage: $HOMEPAGE_URL
 - Root llms.txt: ${HOMEPAGE_URL}llms.txt
@@ -128,6 +128,7 @@ emit_section "Database" \
 
 emit_section "Digging Deeper" \
     "digging-deeper/transactions-and-jobs.md" \
+    "digging-deeper/workflow-verification.md" \
     "digging-deeper/multi-tenancy.md" \
     "digging-deeper/incidents-and-performance.md"
 
@@ -149,7 +150,7 @@ emit_section "Reference" \
 echo "Generated $LLMS_TXT, $LLMS_FULL, and raw Markdown copies in $BOOK_DIR/raw/"
 
 if [ "${SLABS_SKIP_PDF:-0}" != "1" ] && [ -f "$SCRIPT_DIR/build-pdf.sh" ]; then
-    PDF_LABEL="${SLABS_PDF_VERSION:-v0.20.0}"
+    PDF_LABEL="${SLABS_PDF_VERSION:-v0.21.0}"
     sh "$SCRIPT_DIR/build-pdf.sh" "$BOOK_DIR" "$PDF_LABEL"
 fi
 

@@ -4,7 +4,7 @@ set -eu
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 MODE="${1:---sync}"
 case "$MODE" in --sync|--check) ;; *) echo "Usage: $0 [--sync | --check]" >&2; exit 1 ;; esac
-for skill in build-ui verify-ui; do
+for skill in build-ui verify-ui verify-workflow; do
     source_dir="$ROOT/skills/$skill"
     target_dir="$ROOT/crates/slabs-cli/skills/$skill"
     if [ "$MODE" = --check ]; then

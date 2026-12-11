@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.20.0`.
+This reference documents every `slabs` CLI subcommand, flag, typed `AppConfig` builder, and runtime environment variable read by Slabs `v0.21.0`.
 
 ## CLI global options
 
@@ -48,7 +48,7 @@ mise exec -- cargo run -p slabs-cli -- --app-dir examples/campfire list
 | `slabs incidents perf` | `--url <url>` (env: `SLABS_URL`), `--token <token>` (env: `SLABS_METRICS_TOKEN`), `--json` | Print per-route `p50`/`p95`/`p99` latency percentiles, job queue stats, and active incident count from `GET /_slabs/metrics`. |
 | `slabs verify init` | `--force` | Scaffold `tests/bombadil/app.ts` with Slabs LTL browser invariants, `tests/bombadil/ui-checks.js` with targeted browser inspection helpers and `.agents/skills/verify-ui/SKILL.md`. |
 | `slabs verify ui` | `--spec <path>`, `--time-limit <dur>` (default `25s`), `--url <origin>`, `--trace <path>`, `--package <name>` / `-p`, `--env KEY=VALUE` (repeatable), `--no-seed`, `--headed` | Rebuild stale Tailwind CSS if needed, boot an isolated ephemeral instance of the app (unless `--url` is passed; pass `--no-seed` to skip `seeds.sql`), wait for `GET /health/ready`, run standalone `bombadil` (zero Node.js) against `tests/bombadil/*.ts`, print explored state count, and clean up the ephemeral sandbox on exit. |
-| `slabs skills sync` | `--check` | Install or refresh all seven framework-owned skills and their supporting UI recipes in `.agents/skills/` and keep `.claude/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`) or custom skills. Pass `--check` in CI to fail if bundled skills are missing or out of date. |
+| `slabs skills sync` | `--check` | Install or refresh all eight framework-owned skills and their supporting UI recipes in `.agents/skills/` and keep `.claude/skills` synced without overwriting app-owned specs (`tests/bombadil/*.ts`) or custom skills. Pass `--check` in CI to fail if bundled skills are missing or out of date. |
 
 ## Local verification CLI contracts
 

@@ -2176,9 +2176,9 @@ disallowed-methods = [
 // branch.
 const CI_USES_CHECKOUT: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 const CI_USES_RUST_TOOLCHAIN: &str =
-    "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable";
+    "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable";
 const CI_USES_INSTALL_ACTION: &str =
-    "taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16";
+    "taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0";
 const CI_USES_UPLOAD_ARTIFACT: &str =
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2";
 // The Fly.io deploy workflow that `slabs deploy init --target fly` writes uses
@@ -2266,6 +2266,7 @@ fn scaffold_app_with_css(
     fs::create_dir_all(dir.join(".agents/skills/deploy-app"))?;
     fs::create_dir_all(dir.join(".agents/skills/fix-incident"))?;
     fs::create_dir_all(dir.join(".agents/skills/verify-ui"))?;
+    fs::create_dir_all(dir.join(".agents/skills/verify-workflow"))?;
     fs::create_dir_all(dir.join(".claude"))?;
     fs::create_dir_all(dir.join("tests/bombadil"))?;
 
@@ -3007,7 +3008,7 @@ jobs:
 - Background jobs live in `jobs/<name>.rs`.
 - Read `schema.sql` before writing raw parameterized SQL inside explicit transactions (`ctx.db.begin().await?`).
 - Read version-matched offline framework documentation for your `Cargo.lock` with `slabs docs list` and `slabs docs read <topic>` (or `slabs docs path`).
-- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `build-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
+- Bundled agent skills live in `.agents/skills/` (`add-slab`, `add-migration`, `review-slab`, `deploy-app`, `fix-incident`, `verify-ui`, `verify-workflow`, `build-ui`), with `.claude/skills` linked to `.agents/skills` for Claude Code. Refresh framework skills after upgrades with `slabs skills sync`.
 - Browser support: essential interactions use Baseline Widely Available features. Newer capabilities require feature detection and a usable fallback; honor an explicit application browser policy. Read `.agents/skills/build-ui/SKILL.md` for UI recipes and verify keyboard, focus, form errors, and reduced motion.
 - Run `slabs doctor`, `slabs fmt --check`, `slabs check --no-docs`, and `slabs verify ui` (after UI changes) before finishing changes.
 - Browser error pages are the static files `public/404.html`, `public/422.html`, and `public/500.html`. Edit a file to customize that page. Add `public/403.html` (or any other status) to override that code. `public/500.html` also covers other 5xx responses that have no file of their own. Delete a file to restore the built-in page.
@@ -3071,6 +3072,7 @@ const BUNDLED_SKILLS: &[(&str, &str)] = &[
     ("deploy-app", SKILL_DEPLOY_APP),
     ("fix-incident", SKILL_FIX_INCIDENT),
     ("verify-ui", SKILL_VERIFY_UI),
+    ("verify-workflow", SKILL_VERIFY_WORKFLOW),
     ("build-ui", include_str!("../skills/build-ui/SKILL.md")),
 ];
 
@@ -11612,6 +11614,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Run `slabs fmt --check` (instead of `cargo fmt --check` alone, which skips `slabs/` and `jobs/`).
 - Run `slabs doctor` and `slabs check --no-docs --strict-explain` (add `--verbose` to expand all collapsed `[security]` warnings; runs `[security]` including `possible-idor`, `[sql]` schema + `?`/`.bind(...)` count + `[SCHEMA]` drift, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
 - When HTML pages, public routes, HTMX/SSE interactions, or `assets/behaviors/*.js` files changed, verify `tests/bombadil/*.ts` covers the new UI/security invariants and run `slabs verify ui`.
+- When a change introduces or modifies a multi-step state machine, concurrent write race, or idempotent webhook/job workflow, verify it with a Stateright model and SQLite conformance test using the `verify-workflow` skill.
 - Confirm bundled framework skills are current with `slabs skills sync --check` (run `slabs skills sync` after upgrading `slabs-cli`).
 "#;
 
@@ -11835,6 +11838,7 @@ const STARTER_BOMBADIL_SPEC: &str = include_str!("../templates/bombadil-app.ts")
 const UI_CHECKS: &str = include_str!("../templates/ui-checks.js");
 
 const SKILL_VERIFY_UI: &str = include_str!("../skills/verify-ui/SKILL.md");
+const SKILL_VERIFY_WORKFLOW: &str = include_str!("../skills/verify-workflow/SKILL.md");
 
 #[cfg(test)]
 mod tests {
@@ -12821,6 +12825,8 @@ ENV SLABS_ENV=development
             "deploy-app",
             "fix-incident",
             "verify-ui",
+            "verify-workflow",
+            "build-ui",
         ];
         for skill in skill_names {
             let agents_path = app_dir.join(".agents/skills").join(skill).join("SKILL.md");

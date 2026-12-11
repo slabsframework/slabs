@@ -115,6 +115,8 @@ If you need to distinguish a deleted record (`404 Not Found`) from a stale versi
 
 When the same shared record can also be deleted (or soft-deleted), guard `DELETE` with `WHERE id = ? AND version = ?` (and the same `rows_affected() == 0` check) so a stale client cannot silently destroy a concurrent edit it never observed.
 
+When optimistic locking guards a multi-step state machine (such as checkout/orders, bookings, approvals, or idempotent webhooks), see [Verify stateful workflows with Stateright](workflow-verification.md) to model concurrent interleavings and verify your SQLite queries against the pure transition core.
+
 ### When not to use an Optimistic Offline Lock
 
 Keep `version` checks opt-in and only on shared editable records. Skip them for:

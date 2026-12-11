@@ -156,6 +156,12 @@ New specifications also check that visible dialogs have names and that explicitl
 
 Existing apps keep their custom specifications and helpers during `slabs skills sync`. Review and merge the new checks into those specs; `slabs verify init --force` replaces `app.ts` but preserves an existing `ui-checks.js`.
 
+## Formal workflow verification with Stateright
+
+For multi-step stateful workflows with concurrent writers, optimistic locks, retries, or idempotent webhooks (orders, bookings, approvals, onboarding), extract a pure Rust transition core (`apply(state, cmd) -> Result<Transition, TransitionError>`) called by both your SQLite transaction shell and a bounded [Stateright](https://docs.rs/stateright) model (`[dev-dependencies]`), paired with a live SQLite conformance test.
+
+These models run as ordinary `#[test]` / `#[tokio::test]` functions inside `cargo nextest run` and `slabs check` with zero extra runtime dependencies or separate specification languages. Read [Verify stateful workflows with Stateright](../digging-deeper/workflow-verification.md) or invoke the bundled `verify-workflow` skill (`.agents/skills/verify-workflow/SKILL.md`).
+
 ## Run one-off jobs from the CLI (`slabs job run`)
 
 Run any discovered `jobs/*.rs` handler once with full `AppCtx` (database, storage, mail, config) without booting an HTTP server:
@@ -250,7 +256,7 @@ Put your formatting, security scan, Clippy, Tailwind, and `cargo nextest` comman
 @AGENTS.md
 ```
 
-See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the six Slabs skills and keep them refreshed with `slabs skills sync`.
+See [Use Slabs agent skills in your workflow](agent-skills.md) to pair those always-on rules with the eight Slabs skills and keep them refreshed with `slabs skills sync`.
 
 ## Run isolated tests with `cargo-nextest`
 
@@ -335,10 +341,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # This action has no release tags. The pin is the head of its stable
       # branch, so Dependabot cannot bump it; update it by hand.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: nextest
       - name: Check formatting (crate + slabs/ + jobs/)

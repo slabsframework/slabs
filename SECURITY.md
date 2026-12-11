@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-Slabs is in `0.20.x` development. Security fixes apply to the `main` branch and ship in the next release.
+Slabs is in `0.21.x` development. Security fixes apply to the `main` branch and ship in the next release.
 
-## Default security controls (v0.20.0)
+## Default security controls (v0.21.0)
 
 Slabs enforces fail-closed security defaults across its core crates and CLI:
 

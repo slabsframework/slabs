@@ -79,6 +79,12 @@
     <priority>0.8</priority>
   </url>
   <url>
+    <loc>https://slabsframework.github.io/slabs/docs/digging-deeper/workflow-verification.html</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://slabsframework.github.io/slabs/docs/getting-started/agent-skills.html</loc>
     <lastmod>2026-12-07</lastmod>
     <changefreq>weekly</changefreq>

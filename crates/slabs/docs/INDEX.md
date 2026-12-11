@@ -1,4 +1,4 @@
-# Slabs v0.20.0 offline documentation
+# Slabs v0.21.0 offline documentation
 
 Bundled Markdown guides matching the exact `slabs-framework` version pinned in `Cargo.lock`.
 Read any topic directly with `slabs docs read <topic>` or open the files below.
@@ -35,6 +35,7 @@ Read any topic directly with `slabs docs read <topic>` or open the files below.
 ## Digging Deeper
 
 - `digging-deeper/transactions-and-jobs.md`: Write an atomic transaction with a background job
+- `digging-deeper/workflow-verification.md`: Verify stateful workflows with Stateright
 - `digging-deeper/multi-tenancy.md`: Multi-tenancy primitives
 - `digging-deeper/incidents-and-performance.md`: Track incidents, bug reports, and performance
 
