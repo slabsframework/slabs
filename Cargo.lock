@@ -2245,6 +2245,7 @@ dependencies = [
  "serde_json",
  "slabs-core",
  "sqlx",
+ "stateright",
  "time",
  "tokio",
  "tracing",

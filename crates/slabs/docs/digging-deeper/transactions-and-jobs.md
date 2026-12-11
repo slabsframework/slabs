@@ -111,7 +111,9 @@ if res.rows_affected() == 0 {
 tx.commit().await?;
 ```
 
-If you need to distinguish a deleted record (`404 Not Found`) from a stale version (`409 Conflict`), run a quick `SELECT 1 FROM cards WHERE id = ?` inside the same `rows_affected() == 0` branch before choosing between `SlabError::not_found` and `SlabError::conflict`.
+If you need to distinguish a deleted record (`404 Not Found`) from a stale version (`409 Conflict`), run `SELECT 1 FROM cards WHERE id = ?` on `&mut *tx` inside the same `BEGIN IMMEDIATE` transaction's `rows_affected() == 0` branch before choosing between `SlabError::not_found` and `SlabError::conflict`. Keeping the check on `&mut *tx` avoids a TOCTOU race against concurrent writers and avoids acquiring a second pool connection while holding the writer lock.
+
+When the same shared record can also be deleted (or soft-deleted), guard `DELETE` with `WHERE id = ? AND version = ?` (and the same `rows_affected() == 0` check) so a stale client cannot silently destroy a concurrent edit it never observed.
 
 ### When not to use an Optimistic Offline Lock
 

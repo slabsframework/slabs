@@ -20,6 +20,9 @@ time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+stateright = "0.31"
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
