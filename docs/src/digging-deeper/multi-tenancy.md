@@ -1,20 +1,16 @@
-# Multi-tenancy primitives
+# Multi-tenancy scoping
 
-Slabs does not require multi-tenancy and does not force a single tenancy model. Single-tenant apps work with zero extra configuration. Multi-tenant apps can choose whichever isolation strategy fits their product and compose the framework's opt-in scoping primitives.
+Slabs does not require multi-tenancy or force one tenancy model. Single-tenant apps need zero extra setup. Multi-tenant apps compose opt-in scoping helpers around whichever isolation strategy fits the product:
 
-## Choosing a tenancy strategy
+- **Shared database with a tenant column.** Domain tables store `organization_id` or `account_id`, and queries filter by it. The active tenant comes from a signed cookie, a URL segment (`/{account_slug}/boards`), or a `Host` subdomain (`acme.example.com`).
+- **Database per tenant.** Each tenant gets its own SQLite file and pool selected from a URL segment, subdomain, or session claim.
+- **Hybrid public and tenant pages.** Public routes read one published scope while authenticated routes operate on the caller's active tenant.
 
-Different apps isolate tenants in different ways:
-
-- **Shared database with row-level column.** Domain tables store a tenant column such as `organization_id` or `account_id`, and every query filters by it. The active tenant comes from a signed cookie, a URL segment (`/{account_slug}/boards`), or a `Host` subdomain (`acme.example.com`).
-- **Database per tenant.** Each tenant has its own SQLite database file, and requests select the tenant's pool from a URL segment, subdomain, or session claim.
-- **Hybrid public and tenant pages.** Public routes serve a specific published scope while authenticated routes operate on the caller's active tenant.
-
-Every primitive below accepts an arbitrary `&str` scope identifier and makes no assumptions about your database tables, roles, or URL layout.
+Every scoping helper below accepts any `&str` scope identifier and makes zero assumptions about your tables, roles, or URLs.
 
 ## Scope `AppCtx` subsystems with `ctx.scoped(scope_id)`
 
-Call `ctx.scoped(scope_id)` once you have resolved the active tenant identifier for the request or background job. It returns a cheap, cloneable `ScopedCtx` with isolated handles for `auth`, `cache`, `realtime`, `webhooks`, and `storage`:
+Call `ctx.scoped(scope_id)` once you resolve the active tenant. It returns a cheap, cloneable `ScopedCtx` with isolated handles for `auth`, `cache`, `realtime`, `webhooks`, and `storage`:
 
 ```rust,no_run
 use axum::extract::State;
@@ -49,20 +45,18 @@ async fn handle(State(ctx): State<AppCtx>, org_id: String) -> SlabResult<()> {
 }
 ```
 
-You can also call `.scoped(scope_id)` on individual subsystems (`ctx.auth.scoped(&id)`, `ctx.cache.scoped(&id)`, `ctx.realtime.scoped(&id)`, `ctx.webhooks.scoped(&id)`, `ctx.storage.scoped(&id)`).
+You can also scope individual subsystems (`ctx.auth.scoped(&id)`, `ctx.cache.scoped(&id)`, `ctx.realtime.scoped(&id)`, `ctx.webhooks.scoped(&id)`, `ctx.storage.scoped(&id)`). Unscoped handles stay available for global state.
 
-When deleting a tenant, clear its framework state cleanly:
+When deleting a tenant, clear its framework rows inside your transaction:
 
-- `tenant.auth.revoke_access_tokens_in_tx(&mut tx).await?` revokes every personal access token scoped to that tenant inside your transaction (and `tenant.auth.revoke_user_access_tokens_in_tx(&mut tx, &user_id).await?` revokes one member's tokens when they leave).
-- `tenant.cache.clear_scope().await?` removes every cached key in that scope using a primary-key range scan.
-- `tenant.webhooks.delete_all_in_tx(&mut tx).await?` removes that scope's webhook subscriptions and cascaded deliveries inside your transaction.
-- `tenant.storage.delete(&blob_id).await?` deletes a blob only if its stored `scope` matches.
+- `tenant.auth.revoke_access_tokens_in_tx(&mut tx).await?` (or `revoke_user_access_tokens_in_tx(&mut tx, &user_id)` when one member leaves).
+- `tenant.cache.clear_scope().await?` removes every cached key in that scope.
+- `tenant.webhooks.delete_all_in_tx(&mut tx).await?` deletes that scope's webhook subscriptions and deliveries.
+- `tenant.storage.delete(&blob_id).await?` deletes a blob only when its stored `scope` matches.
 
-Unscoped `ctx.auth`, `ctx.cache`, `ctx.realtime`, `ctx.webhooks`, and `ctx.storage` remain available for single-tenant apps and intentionally global state.
+## Signed tenant cookies
 
-## Signed tenant cookies with `sign_cookie`, `verify_cookie`, and `clear_cookie`
-
-If your app stores the active tenant in a cookie, use `Auth`'s signed cookie helpers so the cookie matches session cookie flags (`Path=/`, `HttpOnly`, `SameSite=Lax`, and `Secure` when `cookie_secure` is enabled):
+Use `sign_cookie`, `verify_cookie`, and `clear_cookie` when storing the active tenant in a cookie so it matches session cookie flags (`Path=/`, `HttpOnly`, `SameSite=Lax`, and `Secure` when `cookie_secure` is `true`):
 
 ```rust,no_run
 use axum_extra::extract::CookieJar;
@@ -81,13 +75,11 @@ fn clear_tenant(ctx: &AppCtx, jar: CookieJar) -> CookieJar {
 }
 ```
 
-`ctx.auth.clear_cookie(name)` marks the cookie for immediate removal (`Max-Age=0`), which prevents stale tenant cookies from persisting after logout or after a user leaves their last organization.
+Always verify tenant membership in SQLite on every request instead of trusting the cookie alone.
 
-Always verify membership against the database on every request instead of trusting the cookie alone.
+## Opt-in static tenancy check in `slabs check`
 
-## Opt-in static guardrail for row-level tenancy (`slabs check`)
-
-Apps that use a shared database with a tenant column can opt into compile-free static checking in `slabs check` by adding `[package.metadata.slabs.tenancy]` to `Cargo.toml`:
+For shared-database row-level tenancy, add `[package.metadata.slabs.tenancy]` to `Cargo.toml`:
 
 ```toml
 [package.metadata.slabs.tenancy]
@@ -96,22 +88,19 @@ extra_tables = ["slabs_webhooks"]
 exempt_tables = ["organization_members"]
 ```
 
-How the guardrail works:
-
-- If `[package.metadata.slabs.tenancy]` is omitted, `slabs check` runs no tenancy checks. Single-tenant and database-per-tenant apps see zero noise.
-- If `tables = [...]` is omitted, `slabs check` reads `schema.sql` and discovers every table that defines `column`, merges `extra_tables`, and removes `exempt_tables`.
-- In every non-`.public()` slab, any `SELECT`, `WITH`, `UPDATE`, or `DELETE` touching a tenant-scoped table without referencing `column` fails `slabs check` with `unscoped-tenant-query`.
-- For an intentional cross-tenant query (such as an internal superadmin audit route), place `// slabs:allow-unscoped: <reason>` immediately above that query.
+- When omitted, `slabs check` runs no tenancy checks.
+- When `tables = [...]` is omitted, `slabs check` discovers every table in `schema.sql` with `column`, adds `extra_tables`, and removes `exempt_tables`.
+- Any `SELECT`, `WITH`, `UPDATE`, or `DELETE` in a non-`.public()` slab touching a tenant table without referencing `column` fails `slabs check` with `unscoped-tenant-query`.
+- Annotate intentional cross-tenant queries (such as superadmin audits) with `// slabs:allow-unscoped: <reason>` immediately above the query.
 
 ## Testing multi-tenant flows with `TestClient`
 
-`TestApp::client()` returns a stateful `TestClient` that persists `Set-Cookie` headers across requests, drops cookies cleared with `Max-Age=0`, and attaches optional default headers such as `Host`:
+`TestApp::client()` persists `Set-Cookie` headers across requests, drops cookies cleared with `Max-Age=0`, and attaches default headers such as `Host`:
 
 ```rust,no_run
 use slabs_test::TestApp;
 
 async fn test_cookie_and_subdomain_tenants(app: &TestApp) {
-    // Cookie-based tenant flow: carries both `slabs_session` and `active_org`.
     let mut client = app.client();
     let res = client
         .post_form("/signup", "name=Dana+Ops&email=dana@example.com&password=strong-password-1")
@@ -119,10 +108,9 @@ async fn test_cookie_and_subdomain_tenants(app: &TestApp) {
     assert!(res.cookie("active_org").is_some());
     client.get("/dashboard").await.assert_ok();
 
-    // Subdomain-based tenant flow: sends `Host: acme.example.test` on every request.
     let mut acme = app.client().with_header("host", "acme.example.test");
     acme.get("/").await.assert_ok();
 }
 ```
 
-On individual `TestResponse` values, use `res.cookie(name)`, `res.cookie_value(name)`, and `res.cookies()` to inspect or forward specific cookies without string manipulation.
+Inspect individual response cookies with `res.cookie(name)`, `res.cookie_value(name)`, and `res.cookies()`.

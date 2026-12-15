@@ -31,7 +31,7 @@
 
 - [Transactions, jobs, and blobs](digging-deeper/transactions-and-jobs.md)
 - [Verify stateful workflows with Stateright](digging-deeper/workflow-verification.md)
-- [Multi-tenancy primitives](digging-deeper/multi-tenancy.md)
+- [Multi-tenancy scoping](digging-deeper/multi-tenancy.md)
 - [Incidents and performance](digging-deeper/incidents-and-performance.md)
 
 # Security

@@ -1,18 +1,10 @@
 # Routing and slabs
 
-In Slabs, each HTTP endpoint is a self-contained Rust file at `slabs/<feature>/<action>.rs`. Every slab declares its own route with `pub fn slab() -> SlabDef`, defines its local request and response types, runs its raw SQL queries, and ends with co-located `#[cfg(test)] mod tests`.
+Every HTTP endpoint lives in its own Rust file at `slabs/<feature>/<action>.rs`. It declares its route with `pub fn slab() -> SlabDef`, defines local input and output structs, runs raw SQL, and ends with co-located `#[cfg(test)] mod tests`.
 
 ## Declare a route with `SlabDef`
 
-Export `pub fn slab() -> SlabDef` at the top of your slab file using one of the five HTTP method constructors:
-
-- `SlabDef::get(path, handle)`
-- `SlabDef::post(path, handle)`
-- `SlabDef::put(path, handle)`
-- `SlabDef::patch(path, handle)`
-- `SlabDef::delete(path, handle)`
-
-Use Axum 0.8 route syntax: `{id}` for path parameters and `{*filepath}` for wildcard suffixes. Never use `:id` or `*filepath`.
+Export `pub fn slab() -> SlabDef` using `get`, `post`, `put`, `patch`, or `delete`. Use Axum 0.8 path syntax (`{id}`, `{*filepath}`), never `:id` or `*filepath`.
 
 ```rust
 use axum::{extract::{Path, State}, http::StatusCode, Json};
@@ -55,30 +47,21 @@ async fn handle(
 }
 ```
 
-## Configure per-slab behavior
-
-Chain builder methods directly on `SlabDef` to customize a single endpoint without touching global middleware:
+## Per-slab options
 
 | Method | Purpose |
 | --- | --- |
-| `.name("feature.action")` | Explicit route name shown in `slabs manifest` and `/_slabs/manifest`. |
+| `.name("feature.action")` | Route name shown in `slabs manifest` and `/_slabs/manifest`. |
 | `.summary("...")` | Short description included in OpenAPI 3.1 exports. |
-| `.public()` | Declares that the endpoint intentionally accepts unauthenticated requests. Required by `slabs check` whenever a slab does not call `require_session`, `require_admin`, `require_auth`, or `require_write_auth`. |
+| `.public()` | Declares that anonymous traffic is allowed (required by `slabs check` whenever a slab has no auth guard, including `optional_session` routes). |
 | `.max_body_bytes(bytes)` | Overrides `AppConfig::max_body_bytes` for one upload or webhook route. |
 | `.skip_csrf()` | Exempts a non-browser callback route from Fetch Metadata CSRF checks (flagged in `slabs manifest --diff`). |
 
-## Explicit auth guard or `.public()`
-
-Every slab file under `slabs/` must make its authentication boundary explicit:
-
-- **Protected routes** call `ctx.auth.require_session(&jar).await?`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle`.
-- **Public routes** (including login forms, sign-up handlers, PWA assets, and routes using `optional_session`) call `.public()` on `SlabDef`.
-
-If a slab omits both an auth guard and `.public()`, `slabs check` fails with a hard `[security]` error (`missing-auth-guard`).
+Every slab under `slabs/` must either call an auth guard (`require_session`, `require_admin`, `require_auth`, `require_write_auth`) on line 1 or declare `.public()`. Omitting both fails `slabs check` with `missing-auth-guard`.
 
 ## Validate inputs and return `SlabError`
 
-Validate and normalize inputs inside the slab before opening a database transaction. Use `Validate` to accumulate multiple field errors into a single `422 Unprocessable Entity` response:
+Validate inputs before opening a transaction. `Validate` collects multiple field errors into one `422 Unprocessable Entity` response:
 
 ```rust
 let mut v = Validate::new();
@@ -88,24 +71,13 @@ v.max_len("name", name, 120);
 v.finish()?;
 ```
 
-For single errors, return `SlabError` constructors directly:
+For single errors, return `SlabError` constructors directly: `validation` (`422`), `bad_request` (`400`), `unauthorized` (`401`), `forbidden` (`403`), `not_found` (`404`), `conflict` (`409`), `payload_too_large` (`413`), and `unsupported_media_type` (`415`). Never call `.unwrap()` or `.expect()` in production handlers.
 
-- `SlabError::validation("field", "message")` -> HTTP `422`
-- `SlabError::bad_request("message")` -> HTTP `400`
-- `SlabError::unauthorized("message")` -> HTTP `401`
-- `SlabError::forbidden("message")` -> HTTP `403`
-- `SlabError::not_found("message")` -> HTTP `404`
-- `SlabError::conflict("message")` -> HTTP `409`
-- `SlabError::payload_too_large("message")` -> HTTP `413`
-- `SlabError::unsupported_media_type("message")` -> HTTP `415`
+## Structured extractors and content negotiation
 
-Never call `.unwrap()` or `.expect()` in handler code outside `#[cfg(test)]`; `slabs check` rejects them as hard errors.
+Use `SlabJson<T>`, `SlabForm<T>`, and `SlabQuery<T>` (in `slabs::prelude::*`) instead of raw Axum extractors so parse rejections return structured `SlabError` JSON (`422`, `415`, `413`, `400`) instead of plain text.
 
-## Structured extractors (`SlabJson`, `SlabForm`, `SlabQuery`) and `HtmlOrJson`
-
-Prefer `SlabJson<T>`, `SlabForm<T>`, and `SlabQuery<T>` (re-exported in `slabs::prelude::*`) over raw `axum::Json` / `axum::Form` / `axum::extract::Query` when you want parse and deserialization rejections to return Slabs' structured `SlabError` JSON envelope (`422` for deserialization mismatches, `415` for missing/wrong `Content-Type`, `413` for oversized bodies, `400` for malformed syntax) instead of plain text.
-
-When a single slab serves both browser HTML and JSON API callers, use `HtmlOrJson::negotiate(&headers, html_fn, json_fn)` (backed by `wants_json(&headers)` with RFC 9110 `q=` quality-weight parsing and automatic `Vary: Accept, HX-Request` headers):
+When one slab serves both HTML and JSON, use `HtmlOrJson::negotiate(&headers, html_fn, json_fn)` (parses RFC 9110 `Accept` quality weights and sets `Vary: Accept, HX-Request`):
 
 ```rust
 Ok(HtmlOrJson::negotiate(
@@ -115,26 +87,22 @@ Ok(HtmlOrJson::negotiate(
 ))
 ```
 
-## Compile-time typed reverse route URLs (`crate::routes`)
+## Typed reverse route URLs (`crate::routes`)
 
-`slabs::discover_slabs!()` generates a typed `pub mod routes` module from every static `SlabDef::<method>("<path>", ...)` call:
+`slabs::discover_slabs!()` generates `pub mod routes` from every static `SlabDef` path:
 
 ```rust
 let url = crate::routes::orders::show_order(&order.id);
 // Zero-param routes return `&'static str`; parameterized routes percent-encode each segment.
 ```
 
-Renaming a route path or `{param}` turns stale `<a href=...>` links and `hx-post=...` targets into compile-time errors with zero proc macros and zero central route registry.
+Renaming a route path or `{param}` turns stale links and `hx-post` targets into compile-time errors.
 
-## Share feature-local helpers without creating `models/`
+## Feature-local helpers and co-located tests
 
-Duplicate small `SELECT` queries and DTO structs freely across slabs. When two slabs in the same feature share a security invariant or multi-step write state machine, put the shared function in `slabs/<feature>/_helpers.rs`. `slabs-build` declares `_`-prefixed files inside `slabs/<feature>/` as `pub mod _helpers;` (imported via `super::_helpers::...`) and top-level `_`-prefixed files in `slabs/` (such as `slabs/_layout.rs`) as `pub mod _layout;` (imported via `crate::discovered_slabs::_layout::...`) without registering them as routes.
+Duplicate small `SELECT` queries and DTO structs freely. When two slabs in one feature share a security invariant or multi-step write state machine, put the helper in `slabs/<feature>/_helpers.rs` (imported via `super::_helpers::...`). Top-level `_`-prefixed files such as `slabs/_layout.rs` import via `crate::discovered_slabs::_layout::...`. `slabs-build` skips `_`-prefixed files as routes.
 
-## Co-locate tests in the same file
-
-Place `#[cfg(test)] mod tests` at the bottom of every slab using `crate::test_app().await`. Use `app.acting_as(user_id, role).await` and chainable assertions on `TestResponse` (`assert_ok()`, `assert_created()`, `assert_unauthorized()`, `assert_contains(...)`, `assert_redirect(...)`).
-
-Run targeted checks while editing a single slab:
+Put `#[cfg(test)] mod tests` at the bottom of every slab using `crate::test_app().await`, `app.acting_as(user_id, role).await`, and `TestResponse::assert_*` helpers. Run targeted loops while editing:
 
 ```bash
 slabs check --slab orders/show_order --explain

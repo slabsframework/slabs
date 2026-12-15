@@ -418,7 +418,7 @@ mod tests {
 }
 ```
 
-Apply the same change to `slabs/products/update_product.rs` and `slabs/products/delete_product.rs`: remove `.public()`, add `jar: CookieJar` and `let _admin = ctx.auth.require_admin(&jar).await?;`, and pass `&admin` from `app.acting_as("usr_admin", "admin").await` in their co-located tests (also asserting `assert_unauthorized()` for anonymous callers and `assert_forbidden()` for `member` callers).
+Apply the same change to `slabs/products/update_product.rs` and `slabs/products/delete_product.rs`. Remove `.public()`, add `jar: CookieJar` and `let _admin = ctx.auth.require_admin(&jar).await?;`, and pass `&admin` from `app.acting_as("usr_admin", "admin").await` in their co-located tests (also asserting `assert_unauthorized()` for anonymous callers and `assert_forbidden()` for `member` callers).
 
 ## 4. Build profile settings with signed flash banners
 

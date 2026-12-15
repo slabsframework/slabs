@@ -36,7 +36,7 @@ Read any topic directly with `slabs docs read <topic>` or open the files below.
 
 - `digging-deeper/transactions-and-jobs.md`: Write an atomic transaction with a background job
 - `digging-deeper/workflow-verification.md`: Verify stateful workflows with Stateright
-- `digging-deeper/multi-tenancy.md`: Multi-tenancy primitives
+- `digging-deeper/multi-tenancy.md`: Multi-tenancy scoping
 - `digging-deeper/incidents-and-performance.md`: Track incidents, bug reports, and performance
 
 ## Security

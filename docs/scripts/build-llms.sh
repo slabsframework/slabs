@@ -104,6 +104,22 @@ emit_section() {
     done
 }
 
+emit_optional_section() {
+    heading="$1"
+    shift
+    printf '\n## %s\n\n' "$heading" >> "$LLMS_TXT"
+    for rel in "$@"; do
+        file="$DOCS_DIR/$rel"
+        title="$(head -n 1 "$file" | sed 's/^# *//')"
+        summary="$(extract_summary "$file")"
+        if [ -n "$summary" ]; then
+            printf -- '- [%s](%s/raw/%s): %s\n' "$title" "$BASE_URL" "$rel" "$summary" >> "$LLMS_TXT"
+        else
+            printf -- '- [%s](%s/raw/%s)\n' "$title" "$BASE_URL" "$rel" >> "$LLMS_TXT"
+        fi
+    done
+}
+
 emit_section "Getting Started" \
     "introduction.md" \
     "getting-started/anatomy.md" \
@@ -135,17 +151,17 @@ emit_section "Digging Deeper" \
 emit_section "Security" \
     "security/authentication.md"
 
-emit_section "Tutorials" \
-    "tutorials/create-a-store.md" \
-    "tutorials/sign-up-and-settings.md" \
-    "tutorials/user-wishlists.md" \
-    "tutorials/product-reviews.md"
-
 emit_section "Reference" \
     "reference/crates-and-appctx.md" \
     "reference/cli-and-env.md" \
     "reference/system-tables-and-routes.md" \
     "reference/glossary.md"
+
+emit_optional_section "Optional" \
+    "tutorials/create-a-store.md" \
+    "tutorials/sign-up-and-settings.md" \
+    "tutorials/user-wishlists.md" \
+    "tutorials/product-reviews.md"
 
 echo "Generated $LLMS_TXT, $LLMS_FULL, and raw Markdown copies in $BOOK_DIR/raw/"
 
