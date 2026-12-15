@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-15
+
+### Security
+
+- `slabs-mail` now requires `lettre` 0.11.26 or later to address [RUSTSEC-2026-0669](https://rustsec.org/advisories/RUSTSEC-2026-0669.html). Upgrading Slabs brings the SMTP command injection fix to apps that still lock an earlier version.
+
+### Changed
+
+- The `verify-workflow` skill and offline guide show how to share transition rules across slab folders, test the production rules directly, and decide when a workflow needs a separate liveness check. Run `slabs skills sync` with the updated CLI to refresh existing apps.
+- The workspace lockfile replaces the yanked Serde 1.0.229 packages with 1.0.230.
+- Generated CI and framework workflows use `taiki-e/install-action` v2.91.2.
+
 ## [0.21.0] - 2026-12-11
 
 This release brings Slabs' Stateright + live-SQLite formal verification workflow to application builders without adding a runtime dependency, CLI wrapper, or separate specification language.
