@@ -2,7 +2,7 @@
 
 Slabs (`slabs-framework` on crates.io, CLI `slabs-cli`) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4. Each HTTP endpoint and background job lives in one Transaction Script file discovered at compile time. Humans and parallel coding agents ship in the same repository without merge conflicts or Node.js.
 
-This documentation covers Slabs `v0.21.3` (Rust MSRV `1.94`). Slabs (`slabsframework/slabs`) is a web framework and is separate from Tokio's low-level `slab` memory data structure crate.
+This documentation covers Slabs `v0.21.4` (Rust MSRV `1.94`). Slabs (`slabsframework/slabs`) is a web framework and is separate from Tokio's low-level `slab` memory data structure crate.
 
 ## Install and start
 
@@ -27,7 +27,7 @@ slabs dev
 
 ## Version, source, and offline docs
 
-Use the version selector in the top bar to switch to `main` or archived releases (`v0.21.2`, `v0.21.1`, `v0.21.0`, `v0.20.0`, `v0.19.0`, `v0.18.1`, `v0.18.0`, `v0.17.0`, `v0.16.1`, `v0.16.0`, `v0.15.6`, `v0.15.5`, `v0.15.4`, `v0.15.3`, `v0.15.2`, `v0.15.1`, `v0.15.0`, `v0.14.1`, `v0.14.0`, `v0.13.0`, `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.0`).
+Use the version selector in the top bar to switch to `main` or archived releases (`v0.21.3`, `v0.21.2`, `v0.21.1`, `v0.21.0`, `v0.20.0`, `v0.19.0`, `v0.18.1`, `v0.18.0`, `v0.17.0`, `v0.16.1`, `v0.16.0`, `v0.15.6`, `v0.15.5`, `v0.15.4`, `v0.15.3`, `v0.15.2`, `v0.15.1`, `v0.15.0`, `v0.14.1`, `v0.14.0`, `v0.13.0`, `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.0`, `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.0`).
 
 - API reference: [docs.rs/slabs-framework](https://docs.rs/slabs-framework/latest/slabs/).
 - Offline docs pinned to your `Cargo.lock`: run `slabs docs list` or `slabs docs read <topic>` inside any Slabs app.

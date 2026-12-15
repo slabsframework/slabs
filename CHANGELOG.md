@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.21.4] - 2026-12-15
+
+### Added
+
+- Exposed `htmx::wants_html(&headers)` in `slabs-html` and reused it in `slabs-http`'s static error-page middleware so browser form slabs can match the exact `Accept` negotiation predicate and return a flash redirect or inline HTML error while keeping JSON `SlabError` responses for API callers.
+
+### Changed
+
+- Documented browser form error handling with `htmx::wants_html` in `basics/html-and-frontend.md`, `skills/build-ui/references/forms.md`, and `skills/review-slab/SKILL.md`.
+- Updated the Beacon Probes slab count on the homepage (`78 slabs, 4 jobs`).
+
 ## [0.21.3] - 2026-12-15
 
 ### Changed
