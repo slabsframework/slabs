@@ -22,7 +22,10 @@ Skip Stateright for ordinary single-row CRUD slabs. Reach for it whenever two co
 Traditional formal specifications drift from production code because the spec lives in a separate language. In Slabs, eliminate spec drift by putting your workflow's transition rules in one pure Rust function and calling that exact function from both your HTTP/job handlers and your Stateright model:
 
 - **Single-slab workflow:** Keep `apply(state, cmd) -> Result<Transition, TransitionError>` directly inside `slabs/<feature>/<action>.rs` and its tests in co-located `#[cfg(test)] mod tests`.
-- **Multi-slab or slab + job workflow:** Place `apply` in a feature-local helper module `slabs/<feature>/_state.rs`. Because the filename starts with `_`, `slabs-build` exposes it as `pub mod _state;` without registering a route. Sibling slabs import `super::_state::*` and background jobs import `crate::discovered_slabs::<feature>::_state::*` — keeping Slabs' zero-MVC isolation intact (no `models/` or `services/` directories).
+- **Same-feature multi-slab or slab + job workflow:** Place `apply` in a feature-local helper module `slabs/<feature>/_state.rs`. Because the filename starts with `_`, `slabs-build` exposes it as `pub mod _state;` without registering a route. Sibling slabs import `super::_state::*` and background jobs import `crate::discovered_slabs::<feature>::_state::*`.
+- **Cross-folder workflow (such as API slabs plus `slabs/web/*_form.rs` twins, or multiple features sharing one lifecycle):** Place `apply` in a top-level helper module `slabs/_<name>_state.rs` (for example `slabs/_card_state.rs`). `slabs-build` exposes it as `crate::discovered_slabs::_<name>_state`, which every slab and job can import without tripping `cross-slab-import` — keeping Slabs' zero-MVC isolation intact (no `models/` or `services/` directories).
+
+Avoid disconnected "shadow" models that reimplement transition rules inside `tests/` without importing your app crate's `apply(...)`. A shadow model stays green even when production SQL or an HTML form twin breaks an invariant.
 
 This matches [Principle 4](../architecture/principles.md): state lives in explicit SQL columns updated inside `BEGIN IMMEDIATE` transactions, never in hidden callbacks or opaque replay logs.
 
@@ -191,7 +194,8 @@ use stateright::{Checker, Model, Property};
 // - `stale_actor_rejected_with_conflict`, `duplicate_payment_key_is_idempotent`
 // - `rolled_back_tx_leaves_zero_side_effects`
 //
-// Liveness (`Property::eventually`, under fair progress):
+// Liveness (`Property::eventually`, under fair progress — add when leases, retries,
+// timeouts, or multi-step external waits could stall; skip for 2-state CRUD flows):
 // - `order_reaches_settled_state`: in_flight.is_none() && status != Pending
 ```
 
