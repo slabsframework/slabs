@@ -67,7 +67,7 @@ Pushing a `v*.*.*` tag triggers [`.github/workflows/release.yml`](.github/workfl
 
 Once the new version is live on crates.io, update the reference applications repository:
 
-1. **`slabsframework/reference-apps`:** Upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`.
+1. **`slabsframework/reference-apps`:** Upgrade `beacon/`, `campfire/`, `fizzy/`, and `writebook/` to the published `slabs-framework` and `slabs-build` version, adopt new framework features where they fit, sync `.agents/skills/`, and verify `slabs doctor` and `slabs check --no-docs --strict-explain`. Review any removed workflow tests against their replacements. For Rung 3, confirm the production-backed Stateright model and SQLite conformance tests both run. Report any lost properties or reduced bounds.
 2. **`site/index.html`:** If slab/job counts changed in `slabsframework/reference-apps`, refresh the `#examples` counts in `site/index.html`.
 
 To publish locally instead of via GitHub Actions, create a short-lived personal API token on crates.io, export it as `CARGO_REGISTRY_TOKEN` in your shell, run the script, and revoke the token afterwards:

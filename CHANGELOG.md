@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- The `verify-workflow` and `review-slab` skills now check for lost properties when replacing a workflow model. Rung 3 workflows keep both production-backed Stateright exploration and SQLite conformance.
+
+### Fixed
+
+- `slabs verify ui` now reports incomplete browser runs and exits nonzero when Bombadil reaches the time limit while waiting for its driver, even if Bombadil exits successfully. Slabs keeps the trace for diagnosis.
+
 ## [0.21.1] - 2026-12-15
 
 ### Security

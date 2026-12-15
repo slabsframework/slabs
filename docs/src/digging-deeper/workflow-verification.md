@@ -17,6 +17,14 @@ Formal model checking is a sharp tool for concurrency and state transitions, not
 
 Skip Stateright for ordinary single-row CRUD slabs. Reach for it whenever two concurrent requests, a webhook replay, or a retried background job could interleave on the same domain record.
 
+### Preserve coverage when replacing a model
+
+Classify the workflow by what can go wrong. Two webhook deliveries can race even if each runs in one transaction. Replacing a disconnected model for this Rung 3 workflow takes both a bounded model that calls production logic and a real SQLite test in the same change. Keep concurrent delivery tests as well.
+
+Before removing a model, list its bounds, safety properties, and reachability witnesses. Name the replacement check for each one and explain any gap. For example, check that an expired delivery leaves no claim, a replay produces no extra audit entry, and an audit failure permits a successful retry. A model can cover every ordering within a small bound while SQLite tests check the real signature, constraint, and rollback behavior.
+
+For critical checks, CI can run each required test separately with `cargo nextest run --no-tests fail -E 'test(=FULL_TEST_NAME)'`. Use the full name from `cargo nextest list`. A combined filter can still match one surviving test. This catches missing tests. Review the assertions and confirm a deliberately broken production decision fails the model.
+
 ## Zero spec drift: pure transition core + thin SQLite shell
 
 Traditional formal specifications drift from production code because the spec lives in a separate language. In Slabs, eliminate spec drift by putting your workflow's transition rules in one pure Rust function and calling that exact function from both your HTTP/job handlers and your Stateright model:

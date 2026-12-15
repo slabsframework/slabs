@@ -9255,6 +9255,50 @@ struct VerifyUiOptions<'a> {
     headed: bool,
 }
 
+/// Bombadil 0.8.1 exits successfully at the time limit even when the driver
+/// never replied. A clean deadline has no terminal `time_limit` record.
+/// Read one state at a time since browser metadata can be large.
+async fn bombadil_trace_summary(
+    binary: &Path,
+    trace: &Path,
+) -> Result<(usize, Option<&'static str>), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut decoder = Command::new(binary)
+        .args(["trace", "--json"])
+        .arg(trace)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = decoder.stdout.take().ok_or("missing trace output")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut states = 0;
+    let mut incomplete = None;
+    while let Some(line) = lines.next_line().await? {
+        let record: Value = serde_json::from_str(&line)?;
+        if let Some(kind) = record.pointer("/error/kind").and_then(Value::as_str) {
+            incomplete = Some(match kind {
+                "time_limit" => "time limit reached while waiting for the browser driver",
+                "stalled" => "browser driver stalled",
+                "interrupted" => "browser verification was interrupted",
+                _ => "Bombadil reported an unfinished step",
+            });
+        } else if record.get("index").is_some_and(Value::is_u64) {
+            states += 1;
+        } else {
+            return Err("unrecognized Bombadil trace record".into());
+        }
+    }
+    let decoder_exit = decoder.wait().await?;
+    if !decoder_exit.success() {
+        return Err(format!("bombadil trace --json failed ({decoder_exit})").into());
+    }
+    if states == 0 && incomplete.is_none() {
+        incomplete = Some("no browser states were verified");
+    }
+    Ok((states, incomplete))
+}
+
 async fn run_verify_ui(
     app_dir: &Path,
     opts: &VerifyUiOptions<'_>,
@@ -9361,31 +9405,32 @@ async fn run_verify_ui(
     }
     drop(sandbox_guard);
 
-    if trace_path.is_file() {
-        if let Ok(out) = Command::new(&bombadil_bin)
-            .arg("trace")
-            .arg(&trace_path)
-            .output()
-            .await
-        {
-            let state_count = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter(|line| line.starts_with('#'))
-                .count();
-            println!("[slabs verify ui] explored {state_count} browser states (exit={status})");
-        }
+    let summary = if trace_path.is_file() {
+        bombadil_trace_summary(&bombadil_bin, &trace_path).await
+    } else {
+        Err("Bombadil did not write a trace".into())
+    };
+    if let Ok((states, _)) = &summary {
+        println!("[slabs verify ui] explored {states} browser states");
     }
 
-    if !status.success() {
-        return Err(format!(
-            "Bombadil found UI property violations (exit={status}). Trace preserved at: {}\nInspect with:\n  {} trace {}\n  {} browser inspect {}",
-            trace_path.display(),
-            bombadil_bin.display(),
-            trace_path.display(),
-            bombadil_bin.display(),
-            trace_path.display()
-        )
-        .into());
+    // An actual property violation takes precedence over a partial trace.
+    let failure = match (status.code(), summary) {
+        (Some(2), _) => Some("Bombadil found UI property violations".to_owned()),
+        (_, Err(err)) => Some(format!("INCOMPLETE — cannot verify browser trace: {err}")),
+        (_, Ok((_, Some(reason)))) => Some(format!("INCOMPLETE — {reason}")),
+        _ if !status.success() => Some(format!("Bombadil browser test failed ({status})")),
+        _ => None,
+    };
+    if let Some(reason) = failure {
+        if trace_path.is_file() {
+            eprintln!(
+                "[slabs verify ui] Trace preserved at {trace}\n  {bin} trace {trace}\n  {bin} browser inspect {trace}",
+                trace = trace_path.display(),
+                bin = bombadil_bin.display(),
+            );
+        }
+        return Err(format!("[slabs verify ui] {reason}").into());
     }
 
     if !user_requested_trace {
@@ -11615,6 +11660,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Run `slabs doctor` and `slabs check --no-docs --strict-explain` (add `--verbose` to expand all collapsed `[security]` warnings; runs `[security]` including `possible-idor`, `[sql]` schema + `?`/`.bind(...)` count + `[SCHEMA]` drift, SQLite `EXPLAIN QUERY PLAN` gate, Clippy `-D warnings`, and parallel tests).
 - When HTML pages, public routes, HTMX/SSE interactions, or `assets/behaviors/*.js` files changed, verify `tests/bombadil/*.ts` covers the new UI/security invariants and run `slabs verify ui`.
 - When a change introduces or modifies a multi-step state machine, concurrent write race, or idempotent webhook/job workflow, verify it with a Stateright model and SQLite conformance test using the `verify-workflow` skill.
+- When a change removes a workflow test, trace each property and reachability witness to its replacement. For Rung 3, check that both production-backed model exploration and SQLite conformance still run, including on dependency-only upgrades.
 - Confirm bundled framework skills are current with `slabs skills sync --check` (run `slabs skills sync` after upgrading `slabs-cli`).
 "#;
 

@@ -90,14 +90,20 @@ Choose scenario selectors from the rendered application; these examples are not 
 
 The framework repository's `evals/ui` harness demonstrates browser-driven checks with real keyboard input and guided/unguided tasks. Run the app's scenario tests in addition to `slabs verify ui`; passing a random exploration run alone does not establish these behaviors.
 
-## 4. Triage a violation
+## 4. Triage an incomplete run or property violation
 
-When Bombadil finds a violation, `slabs verify ui` exits non-zero and preserves the `.trace` file:
+A normal time limit can pass. A deadline reached while waiting for the browser driver produces `INCOMPLETE`, even if Bombadil exited zero. Slabs also rejects missing, unreadable, or empty traces. An isolated warning followed by successful progress can still pass.
+
+Slabs exits nonzero for incomplete runs and property violations. Inspect the preserved trace when available:
 
 ```bash
 bombadil trace <trace_path>
 bombadil browser inspect <trace_path>
 ```
+
+For `INCOMPLETE`, check the last action and timestamp. A slow final action can exhaust the remaining budget. Repeat with a longer limit to distinguish that case from a recurring stall. If room or page switches accumulate live SSE connections, check that the old page releases its stream and that restored pages resume live updates.
+
+For a property violation:
 
 1. Read the sequence of clicks, scrolls, and navigations leading to the violated property.
 2. Add a co-located regression test in the owning `slabs/<feature>/<action>.rs` file.
