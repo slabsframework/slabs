@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.21.3] - 2026-12-15
+
+### Changed
+
+- Trimmed documentation guides in `docs/src/` and the bundled offline docs (`slabs docs read`) by 46 percent, removing repeated framework pitches and rule dumps while preserving every API, flag, and runnable example.
+- Moved walkthrough tutorials under `## Optional` in `docs/llms.txt` and excluded them from `docs/llms-full.txt` so agents get core guides and reference facts without 5,500 words of tutorial code.
+- Rewrote the homepage (`site/`) with real slab code first, direct prose, >= 4.99:1 WCAG AA contrast across light and dark modes, reduced-motion support, and accessible copy announcements.
+- Polished the documentation theme (`docs/theme/custom.css`) with >= 4.99:1 contrast, a 68ch reading measure for prose, restored `:focus-visible` outlines, horizontal mobile table scrolling, and reduced-motion opt-outs.
+
 ## [0.21.2] - 2026-12-15
 
 ### Changed
