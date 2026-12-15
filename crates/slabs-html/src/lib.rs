@@ -515,6 +515,79 @@ pub mod htmx {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     }
 
+    fn is_non_boosted_htmx(headers: &HeaderMap) -> bool {
+        if !is_htmx(headers) {
+            return false;
+        }
+        let is_boosted = headers
+            .get("hx-boosted")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        !is_boosted
+    }
+
+    /// Return `true` when the request is a browser HTML navigation (or `HX-Boosted: true`
+    /// navigation) whose `Accept` header prefers `text/html` or `application/xhtml+xml` over
+    /// JSON, honoring RFC 9110 `q=` quality weights.
+    ///
+    /// Returns `false` when `Accept` is absent, when `Accept` only lists `*/*` or JSON, and for
+    /// non-boosted HTMX fragment requests. This matches the exact predicate used by the
+    /// framework's static error-page middleware, so browser form slabs can return a
+    /// [`flash_redirect`] or inline HTML error instead of letting a bare `SlabError` message be
+    /// replaced with a static `public/{status}.html` page.
+    pub fn wants_html(headers: &HeaderMap) -> bool {
+        if is_non_boosted_htmx(headers) {
+            return false;
+        }
+        let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+
+        let mut best_html: Option<(f32, usize)> = None;
+        let mut best_json: Option<(f32, usize)> = None;
+
+        for (idx, raw_range) in accept.split(',').enumerate() {
+            let trimmed = raw_range.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (media, params) = trimmed.split_once(';').unwrap_or((trimmed, ""));
+            let media_lower = media.trim().to_ascii_lowercase();
+            let q = parse_q_value(params);
+
+            if (media_lower == "text/html" || media_lower == "application/xhtml+xml")
+                && best_html.is_none_or(|(prev_q, _)| q > prev_q)
+            {
+                best_html = Some((q, idx));
+            } else if (media_lower == "application/json"
+                || (media_lower.starts_with("application/") && media_lower.ends_with("+json")))
+                && best_json.is_none_or(|(prev_q, _)| q > prev_q)
+            {
+                best_json = Some((q, idx));
+            }
+        }
+
+        let Some((html_q, html_idx)) = best_html else {
+            return false;
+        };
+        if html_q <= 0.0 {
+            return false;
+        }
+        match best_json {
+            None => true,
+            Some((json_q, json_idx)) => {
+                if json_q <= 0.0 {
+                    return true;
+                }
+                if (html_q - json_q).abs() < f32::EPSILON {
+                    html_idx < json_idx
+                } else {
+                    html_q > json_q
+                }
+            }
+        }
+    }
+
     fn parse_q_value(params: &str) -> f32 {
         for param in params.split(';') {
             let trimmed = param.trim();
@@ -1731,6 +1804,39 @@ mod tests {
             flash_from_response(&auth, &resp),
             Some(Flash::success("Room created"))
         );
+    }
+
+    #[test]
+    fn wants_html_matches_browser_navigations_and_boosted_htmx() {
+        let accept = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT, HeaderValue::from_static(value));
+            headers
+        };
+
+        assert!(!htmx::wants_html(&HeaderMap::new()));
+        assert!(!htmx::wants_html(&accept("*/*")));
+        assert!(!htmx::wants_html(&accept("application/json")));
+        assert!(htmx::wants_html(&accept("text/html")));
+        assert!(htmx::wants_html(&accept(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        )));
+        assert!(!htmx::wants_html(&accept(
+            "application/json, text/html;q=0.5"
+        )));
+        assert!(htmx::wants_html(&accept(
+            "text/html, application/json;q=0.9"
+        )));
+        assert!(!htmx::wants_html(&accept("text/html;q=0")));
+        assert!(htmx::wants_html(&accept("text/html, application/json;q=0")));
+
+        let mut htmx_fragment = accept("text/html");
+        htmx_fragment.insert("hx-request", HeaderValue::from_static("true"));
+        assert!(!htmx::wants_html(&htmx_fragment));
+
+        let mut htmx_boosted = htmx_fragment.clone();
+        htmx_boosted.insert("hx-boosted", HeaderValue::from_static("true"));
+        assert!(htmx::wants_html(&htmx_boosted));
     }
 
     #[test]

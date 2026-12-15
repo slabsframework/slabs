@@ -325,7 +325,7 @@ pub(crate) async fn error_page_middleware(
     next: Next,
 ) -> Response {
     let is_head = request.method() == Method::HEAD;
-    let prefers_html = prefers_html_error_page(request.headers());
+    let prefers_html = slabs_html::htmx::wants_html(request.headers());
     let response = next.run(request).await;
     if !prefers_html {
         return response;
@@ -360,94 +360,6 @@ pub(crate) async fn error_page_middleware(
         Body::from(pages.resolve_html(status).await.into_owned())
     };
     Response::from_parts(parts, body)
-}
-
-fn is_non_boosted_htmx(headers: &HeaderMap) -> bool {
-    let is_htmx = headers
-        .get("hx-request")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
-    if !is_htmx {
-        return false;
-    }
-    let is_boosted = headers
-        .get("hx-boosted")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
-    !is_boosted
-}
-
-fn prefers_html_error_page(headers: &HeaderMap) -> bool {
-    if is_non_boosted_htmx(headers) {
-        return false;
-    }
-    let Some(accept) = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-
-    let mut best_html: Option<(f32, usize)> = None;
-    let mut best_json: Option<(f32, usize)> = None;
-
-    for (idx, raw_range) in accept.split(',').enumerate() {
-        let trimmed = raw_range.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (media, params) = trimmed.split_once(';').unwrap_or((trimmed, ""));
-        let media = media.trim().to_ascii_lowercase();
-        let quality = parse_q_value(params);
-        if (media == "text/html" || media == "application/xhtml+xml")
-            && best_html.is_none_or(|(prev, _)| quality > prev)
-        {
-            best_html = Some((quality, idx));
-        } else if (media == "application/json"
-            || (media.starts_with("application/") && media.ends_with("+json")))
-            && best_json.is_none_or(|(prev, _)| quality > prev)
-        {
-            best_json = Some((quality, idx));
-        }
-    }
-
-    let Some((html_q, html_idx)) = best_html else {
-        return false;
-    };
-    if html_q <= 0.0 {
-        return false;
-    }
-    match best_json {
-        None => true,
-        Some((json_q, json_idx)) => {
-            if json_q <= 0.0 {
-                return true;
-            }
-            if (html_q - json_q).abs() < f32::EPSILON {
-                html_idx < json_idx
-            } else {
-                html_q > json_q
-            }
-        }
-    }
-}
-
-fn parse_q_value(params: &str) -> f32 {
-    for param in params.split(';') {
-        let trimmed = param.trim();
-        if let Some(value) = trimmed
-            .strip_prefix("q=")
-            .or_else(|| trimmed.strip_prefix("Q="))
-        {
-            return value
-                .trim()
-                .parse::<f32>()
-                .ok()
-                .filter(|parsed| parsed.is_finite())
-                .map_or(0.0, |parsed| parsed.clamp(0.0, 1.0));
-        }
-    }
-    1.0
 }
 
 fn error_body_is_replaceable(headers: &HeaderMap) -> bool {
@@ -497,28 +409,28 @@ mod tests {
 
     #[test]
     fn html_is_preferred_only_when_accept_says_so() {
-        assert!(!prefers_html_error_page(&HeaderMap::new()));
-        assert!(!prefers_html_error_page(&accept("*/*")));
-        assert!(!prefers_html_error_page(&accept("application/json")));
-        assert!(prefers_html_error_page(&accept("text/html")));
-        assert!(prefers_html_error_page(&accept(
+        assert!(!slabs_html::htmx::wants_html(&HeaderMap::new()));
+        assert!(!slabs_html::htmx::wants_html(&accept("*/*")));
+        assert!(!slabs_html::htmx::wants_html(&accept("application/json")));
+        assert!(slabs_html::htmx::wants_html(&accept("text/html")));
+        assert!(slabs_html::htmx::wants_html(&accept(
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         )));
-        assert!(!prefers_html_error_page(&accept(
+        assert!(!slabs_html::htmx::wants_html(&accept(
             "application/json, text/html;q=0.5"
         )));
-        assert!(prefers_html_error_page(&accept(
+        assert!(slabs_html::htmx::wants_html(&accept(
             "text/html, application/json;q=0.9"
         )));
-        assert!(!prefers_html_error_page(&accept("text/html;q=0")));
+        assert!(!slabs_html::htmx::wants_html(&accept("text/html;q=0")));
 
         let mut htmx_fragment = accept("text/html");
         htmx_fragment.insert("hx-request", HeaderValue::from_static("true"));
-        assert!(!prefers_html_error_page(&htmx_fragment));
+        assert!(!slabs_html::htmx::wants_html(&htmx_fragment));
 
         let mut htmx_boosted = htmx_fragment.clone();
         htmx_boosted.insert("hx-boosted", HeaderValue::from_static("true"));
-        assert!(prefers_html_error_page(&htmx_boosted));
+        assert!(slabs_html::htmx::wants_html(&htmx_boosted));
     }
 
     #[test]

@@ -160,6 +160,7 @@ Each slab calls its layout explicitly (`crate::discovered_slabs::_layout::app(..
 
 - Check `htmx::is_htmx(&headers)` to return a fragment plus `htmx::oob_replace` for HTMX clicks and a full `html::Page` for direct browser loads.
 - Return `htmx::form_error_response(&headers, partial, full_page)` or `htmx::form_error_retarget(&headers, "#form-errors", partial, full_page)` with `field_error` and `error_summary` so HTTP `422` validation errors work with or without JavaScript.
+- Check `htmx::wants_html(&headers)` when a browser form submission can fail with a user-actionable `403`, `409`, `422`, or `429` error (such as an unverified email, a membership conflict, or a rate limit) and return `htmx::flash_redirect(&ctx.auth, &headers, jar, path, &Flash::error(...))` or an HTML error response so the static error-page middleware does not replace the message with a generic `public/{status}.html` page.
 - Embed data safely with `json_script("boot-data", &payload)?` and `slabs::json_ld(&value)?`, which escape `<`, `>`, `&`, U+2028, and U+2029.
 - Guard redirects with `htmx::redirect(path)`, `htmx::flash_redirect(...)`, `safe_return_path(raw, fallback)`, and explicit `redirect_external(url)`.
 
@@ -184,6 +185,7 @@ Browser requests preferring `text/html` receive self-contained error pages with 
 - `public/500.html` also covers other 5xx codes unless they have their own file.
 - In `development`, overrides reload from disk on each error without restarting. In `staging` and `production`, they load once at boot.
 - API callers (`Accept: application/json` or no `Accept`), non-boosted HTMX fragment requests, and slabs that already return `text/html` keep their own response body.
+- Because `TestApp::post_plain_form*` does not send `Accept: text/html`, test browser form error paths with an explicit `Accept: text/html` header when verifying that users see the real error message instead of `public/{status}.html`.
 
 ## Serving AI agents and browser support
 
