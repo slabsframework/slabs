@@ -870,6 +870,10 @@ impl<'a> Page<'a> {
     }
 
     /// Toggle the vendored HTMX SSE extension (`/_slabs/vendor/htmx-ext-sse.js`).
+    ///
+    /// Enable HTMX as well when starting from [`Page::bare`]. The extension closes
+    /// streams on navigation and reopens them on a back/forward cache restore.
+    /// Listen for `slabs:sse-restored` on the connection element to refresh missed data.
     #[must_use]
     pub const fn with_sse(self, enabled: bool) -> Self {
         self.set_vendor_flag(VENDOR_SSE, enabled)
@@ -1145,7 +1149,8 @@ impl<'a> Page<'a> {
                         script src="/_slabs/vendor/htmx.min.js" defer {}
                     }
                     @if include_sse {
-                        script src="/_slabs/vendor/htmx-ext-sse.js" defer {}
+                        // Bypass the previous script cached for a day by returning visitors.
+                        script src="/_slabs/vendor/htmx-ext-sse.js?v=2" defer {}
                     }
                     @if include_idiomorph {
                         script src="/_slabs/vendor/idiomorph-ext.min.js" defer {}
@@ -2186,7 +2191,7 @@ mod tests {
 
         assert!(selective.contains("htmx.min.js"));
         assert!(selective.contains("htmx-config"));
-        assert!(selective.contains("htmx-ext-sse.js"));
+        assert!(selective.contains("htmx-ext-sse.js?v=2"));
         assert!(selective.contains("manifest.webmanifest"));
         assert!(!selective.contains("basecoat.min.css"));
         assert!(!selective.contains("alpine.min.js"));

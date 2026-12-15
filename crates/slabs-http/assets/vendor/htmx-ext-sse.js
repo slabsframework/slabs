@@ -9,6 +9,35 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
   /** @type {import("../htmx").HtmxInternalApi} */
   var api
 
+  // Slabs addition: history entries can retain the DOM without an HTMX cleanup.
+  // HTMX clears its own data when processing changed attributes. Keep stream
+  // and listener ownership across those passes so they cannot leak duplicates.
+  const connections = new WeakMap()
+  const subscriptions = new WeakMap()
+  const owners = '[sse-connect], [data-sse-connect]'
+  window.addEventListener('pagehide', function() {
+    document.querySelectorAll(owners).forEach(function(elt) {
+      const data = connections.get(elt)
+      const source = data?.source
+      // An explicit sse-close (or application close) is terminal.
+      if (!source || (source.readyState === EventSource.CLOSED && !data.retryTimer)) return
+      clearTimeout(data.retryTimer)
+      data.retryTimer = null
+      data.suspended = true
+      source.close()
+    })
+  }, { capture: true })
+
+  window.addEventListener('pageshow', function(event) {
+    if (!event.persisted) return
+    document.querySelectorAll(owners).forEach(function(elt) {
+      const data = connections.get(elt)
+      if (!data?.suspended) return
+      data.suspended = false
+      ensureEventSourceOnElement(elt, 0, true)
+    })
+  })
+
   htmx.defineExtension('sse', {
 
     /**
@@ -42,17 +71,9 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
       var parent = evt.target || evt.detail.elt
       switch (name) {
         case 'htmx:beforeCleanupElement':
-          var internalData = api.getInternalData(parent)
-          // Try to remove remove an EventSource when elements are removed
-          var source = internalData.sseEventSource
-          if (source) {
-            api.triggerEvent(parent, 'htmx:sseClose', {
-              source,
-              type: 'nodeReplaced',
-            })
-            internalData.sseEventSource.close()
-          }
-
+          if (connections.get(parent)?.suspended) return
+          unsubscribe(parent)
+          disconnect(parent, 'nodeReplaced')
           return
 
         // Try to create EventSources when elements are processed
@@ -77,6 +98,23 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
     return new EventSource(url, { withCredentials: true })
   }
 
+  function disconnect(elt, type) {
+    const data = connections.get(elt)
+    if (!data) return
+    connections.delete(elt)
+    clearTimeout(data.retryTimer)
+    const source = data.source
+    if (source.readyState !== EventSource.CLOSED) {
+      source.close()
+      api.triggerEvent(elt, 'htmx:sseClose', { source, type })
+    }
+  }
+
+  function unsubscribe(elt) {
+    subscriptions.get(elt)?.controller.abort()
+    subscriptions.delete(elt)
+  }
+
   /**
    * registerSSE looks for attributes that can contain sse events, right
    * now hx-trigger and sse-swap and adds listeners based on these attributes too
@@ -85,20 +123,18 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
    * @param {HTMLElement} elt
    */
   function registerSSE(elt) {
-    // Add message handlers for every `sse-swap` attribute
-    if (api.getAttributeValue(elt, 'sse-swap')) {
-      // Find closest existing event source
-      var sourceElement = api.getClosestMatch(elt, hasEventSource)
-      if (sourceElement == null) {
-        // api.triggerErrorEvent(elt, "htmx:noSSESourceError")
-        return null // no eventsource in parentage, orphaned element
-      }
+    unsubscribe(elt)
+    const sseSwapAttr = api.getAttributeValue(elt, 'sse-swap')
+    const trigger = api.getAttributeValue(elt, 'hx-trigger')
+    if (!sseSwapAttr && !trigger?.includes('sse:')) return
 
-      // Set internalData and source
-      var internalData = api.getInternalData(sourceElement)
-      var source = internalData.sseEventSource
+    const sourceElement = api.getClosestMatch(elt, hasEventSource)
+    if (!sourceElement) return
+    const source = connections.get(sourceElement).source
+    const controller = new AbortController()
+    subscriptions.set(elt, { source, controller })
 
-      var sseSwapAttr = api.getAttributeValue(elt, 'sse-swap')
+    if (sseSwapAttr) {
       var sseEventNames = sseSwapAttr.split(',')
 
       for (var i = 0; i < sseEventNames.length; i++) {
@@ -124,24 +160,12 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
         }
 
         // Register the new listener
-        api.getInternalData(elt).sseEventListener = listener
-        source.addEventListener(sseEventName, listener)
+        source.addEventListener(sseEventName, listener, { signal: controller.signal })
       }
     }
 
     // Add message handlers for every `hx-trigger="sse:*"` attribute
-    if (api.getAttributeValue(elt, 'hx-trigger')) {
-      // Find closest existing event source
-      var sourceElement = api.getClosestMatch(elt, hasEventSource)
-      if (sourceElement == null) {
-        // api.triggerErrorEvent(elt, "htmx:noSSESourceError")
-        return null // no eventsource in parentage, orphaned element
-      }
-
-      // Set internalData and source
-      var internalData = api.getInternalData(sourceElement)
-      var source = internalData.sseEventSource
-
+    if (trigger) {
       var triggerSpecs = api.getTriggerSpecs(elt)
       triggerSpecs.forEach(function(ts) {
         if (ts.trigger.slice(0, 4) !== 'sse:') {
@@ -154,6 +178,7 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
           }
           if (!api.bodyContains(elt)) {
             source.removeEventListener(ts.trigger.slice(4), listener)
+            return
           }
           // Trigger events to be handled by the rest of htmx
           htmx.trigger(elt, ts.trigger, event)
@@ -161,42 +186,38 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
         }
 
         // Register the new listener
-        api.getInternalData(elt).sseEventListener = listener
-        source.addEventListener(ts.trigger.slice(4), listener)
+        source.addEventListener(ts.trigger.slice(4), listener, { signal: controller.signal })
       })
     }
   }
 
-  /**
-   * ensureEventSourceOnElement creates a new EventSource connection on the provided element.
-   * If a usable EventSource already exists, then it is returned.  If not, then a new EventSource
-   * is created and stored in the element's internalData.
-   * @param {HTMLElement} elt
-   * @param {number} retryCount
-   * @returns {EventSource | null}
-   */
-  function ensureEventSourceOnElement(elt, retryCount) {
-    if (elt == null) {
-      return null
-    }
-
-    // handle extension source creation attribute
-    if (api.getAttributeValue(elt, 'sse-connect')) {
-      var sseURL = api.getAttributeValue(elt, 'sse-connect')
-      if (sseURL == null) {
-        return
-      }
-
-      ensureEventSource(elt, sseURL, retryCount)
+  function ensureEventSourceOnElement(elt, retryCount, restoring) {
+    const url = api.getAttributeValue(elt, 'sse-connect')
+    const data = connections.get(elt)
+    if (data?.suspended) return
+    if (data && data.url !== url) disconnect(elt, 'nodeReplaced')
+    if (url && (data?.url !== url || retryCount || restoring)) {
+      ensureEventSource(elt, url, retryCount, data?.source, restoring || data?.restoring)
     }
 
     registerSSE(elt)
   }
 
-  function ensureEventSource(elt, url, retryCount) {
-    var source = htmx.createEventSource(url)
+  function ensureEventSource(elt, url, retryCount, previous, restoring) {
+    const source = htmx.createEventSource(url)
+    const data = { source, url, restoring }
+    connections.set(elt, data)
+
+    // Rebind only listeners that belonged to this source, never a nested stream.
+    // Do it before open so the first message cannot race listener registration.
+    if (previous) {
+      elt.querySelectorAll('[sse-swap], [data-sse-swap], [hx-trigger], [data-hx-trigger]').forEach(function(child) {
+        if (subscriptions.get(child)?.source === previous) registerSSE(child)
+      })
+    }
 
     source.onerror = function(err) {
+      if (data.suspended || connections.get(elt) !== data) return
       // Log an error event
       api.triggerErrorEvent(elt, 'htmx:sseError', { error: err, source })
 
@@ -210,27 +231,25 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
         retryCount = retryCount || 0
         retryCount = Math.max(Math.min(retryCount * 2, 128), 1)
         var timeout = retryCount * 500
-        window.setTimeout(function() {
-          ensureEventSourceOnElement(elt, retryCount)
+        clearTimeout(data.retryTimer)
+        data.retryTimer = window.setTimeout(function() {
+          data.retryTimer = null
+          if (connections.get(elt) === data && api.bodyContains(elt)) {
+            ensureEventSourceOnElement(elt, retryCount)
+          }
         }, timeout)
       }
     }
 
-    source.onopen = function(evt) {
+    source.onopen = function() {
+      if (data.suspended || connections.get(elt) !== data) return
+      retryCount = 0
       api.triggerEvent(elt, 'htmx:sseOpen', { source })
-
-      if (retryCount && retryCount > 0) {
-        const childrenToFix = elt.querySelectorAll("[sse-swap], [data-sse-swap], [hx-trigger], [data-hx-trigger]")
-        for (let i = 0; i < childrenToFix.length; i++) {
-          registerSSE(childrenToFix[i])
-        }
-        // We want to increase the reconnection delay for consecutive failed attempts only
-        retryCount = 0
+      if (data.restoring) {
+        data.restoring = false
+        api.triggerEvent(elt, 'slabs:sse-restored', { source })
       }
     }
-
-    api.getInternalData(elt).sseEventSource = source
-
 
     var closeAttribute = api.getAttributeValue(elt, "sse-close");
     if (closeAttribute) {
@@ -253,19 +272,9 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
    * @returns boolean
    */
   function maybeCloseSSESource(elt) {
-    if (!api.bodyContains(elt)) {
-      var source = api.getInternalData(elt).sseEventSource
-      if (source != undefined) {
-        api.triggerEvent(elt, 'htmx:sseClose', {
-          source,
-          type: 'nodeMissing',
-        })
-        source.close()
-        // source = null
-        return true
-      }
-    }
-    return false
+    if (api.bodyContains(elt)) return false
+    disconnect(elt, 'nodeMissing')
+    return true
   }
 
 
@@ -285,6 +294,6 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
 
 
   function hasEventSource(node) {
-    return api.getInternalData(node).sseEventSource != null
+    return connections.has(node)
   }
 })()

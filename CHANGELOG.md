@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
+- The bundled HTMX SSE extension releases connections when navigating away and restores subscriptions when Back or Forward revives a cached page. The connection element emits `slabs:sse-restored` after reopening so apps can refresh missed updates.
 - `slabs verify ui` now reports incomplete browser runs and exits nonzero when Bombadil reaches the time limit while waiting for its driver, even if Bombadil exits successfully. Slabs keeps the trace for diagnosis.
 
 ## [0.21.1] - 2026-12-15

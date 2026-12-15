@@ -125,6 +125,28 @@ section id="notes-list"
 }
 ```
 
+### Restore live updates after Back or Forward
+
+A browser can keep an entire document in its back/forward cache. The page still owns its DOM, so ordinary HTMX element cleanup never runs. On `pagehide`, the bundled HTMX SSE extension closes its open and connecting streams and cancels pending retries. This frees connections for the next page. Switching tabs leaves the streams alone.
+
+On a persisted `pageshow`, Slabs reconnects each suspended `sse-connect` element and reattaches its `sse-swap` and `hx-trigger="sse:…"` listeners. Streams intentionally closed with `sse-close` stay closed. This behavior ships with `html::Page::new` and `html::document`. For `Page::bare`, enable both `.with_htmx(true)` and `.with_sse(true)`. Applications that construct their own `EventSource` still own its lifetime.
+
+After the restored connection opens, the owner emits the usual `htmx:sseOpen` and then a bubbling `slabs:sse-restored` event with the new source in `event.detail.source`. The latter fires once per restored stream. A fresh page load or a network retry alone does not emit it.
+
+A new connection cannot recover messages sent while the page was away. Refresh the affected read-only region from the server. For example, if `/notes/list` returns the current list contents, add these attributes to a **separate** refresh control outside the list. Leave the composer outside the swap target.
+
+```rust
+button type="button"
+       hx-get="/notes/list"
+       hx-trigger="click, slabs:sse-restored from:#notes-list"
+       hx-target="#notes-list"
+       hx-swap="innerHTML" {
+    "Refresh notes"
+}
+```
+
+If the app already refreshes on every `htmx:sseOpen`, keep that single refresh path. Remove any manual close and reopen handlers for HTMX streams. Recheck the session and resource permissions on both the stream and snapshot requests. Keep private page caching and sign-out behavior explicit in the app.
+
 ## Step 4. Morph updated regions with Idiomorph
 
 When an event replaces a card, form, or modal body instead of appending a new row, use `hx-swap="morph:innerHTML"` or `hx-swap="morph:outerHTML"`. Idiomorph diffs the incoming HTML against the live DOM and patches only changed attributes and text nodes. Open inputs keep focus and scroll positions stay put.

@@ -867,6 +867,13 @@ impl TestServer {
                 .route("/save", post(handle_save))
                 .with_state(state);
 
+        // The evaluator's no-store pages can be ineligible for the back/forward cache.
+        #[cfg(test)]
+        let app = app.route(
+            "/history",
+            get(|| async { axum::response::Html(sse_history::PAGE) }),
+        );
+
         let (listener, addr) = rt.block_on(async {
             let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
                 .await
@@ -1947,6 +1954,9 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod sse_history;
 
 #[cfg(test)]
 mod tests {

@@ -4288,6 +4288,23 @@ mod tests {
             .unwrap();
         assert!(req_id.starts_with("req_"));
 
+        // Applications load the lifecycle behavior through the existing SSE script.
+        let (status, headers, js) = send(
+            &router,
+            http::Request::builder()
+                .uri("/_slabs/vendor/htmx-ext-sse.js?v=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(headers[header::ETAG], compute_etag(&js));
+        assert!(js.contains("slabs:sse-restored"));
+
         // basecoat.min.css includes @view-transition rule and ETag
         let (status, headers, css) = send(
             &router,

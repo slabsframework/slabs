@@ -413,7 +413,7 @@
             <h3>Durable jobs, streams, and webhooks</h3>
             <ul class="cap-list">
               <li>Stateright-verified SQLite job queue with transactional <code>enqueue_in_tx</code>, attempt-fenced leases, auto-discovered schedules, and <code>slabs job run</code>.</li>
-              <li>Server-Sent Events, managed zero-spawn <code>ws_stream</code> WebSockets, and in-process <code>Presence</code> tracking.</li>
+              <li>HTMX event streams reconnect on Back and Forward. Slabs also manages <code>ws_stream</code> WebSockets and tracks in-process <code>Presence</code>.</li>
               <li>HMAC-SHA256 webhooks with SSRF blocking, streaming blobs, and SMTP or Resend mail.</li>
             </ul>
             <div class="cap-crates">

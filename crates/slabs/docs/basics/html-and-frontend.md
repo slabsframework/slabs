@@ -16,6 +16,8 @@ In Slabs, the server owns the database, validation, authorization, and HTML rend
 4. HTMX 2, SSE, and Idiomorph (`/_slabs/vendor/htmx.min.js`, `htmx-ext-sse.js`, `idiomorph-ext.min.js`) drive partial page updates (`hx-get`, `hx-post`, `hx-target`, `hx-push-url`), out-of-band updates (`htmx::oob`, `htmx::oob_replace`, `htmx::oob_delete`), live server pushes (`sse-connect`, `sse-swap`), and DOM diffing (`hx-swap="morph:innerHTML"`). `html::Page` emits `<meta name="htmx-config">` so HTTP `422 Unprocessable Entity` validation fragments swap automatically, enables `hx-ext="morph"` on `<body>`, and links `/_slabs/vendor/basecoat.min.css` in `<head>`.
 5. Alpine.js 3 (`/_slabs/vendor/alpine.min.js`) and native HTML elements handle transient browser-only state such as keyboard shortcuts (`@keydown.window`), dropdown toggles, and copy buttons. Modals and popovers use native `<dialog>` and the HTML `popover` attribute instead of custom focus-trap libraries.
 
+The bundled HTMX SSE extension manages streams across full-page navigation. See [Restore live updates after Back or Forward](realtime.md#restore-live-updates-after-back-or-forward) for refreshing data missed while the page was away.
+
 ## Build pages with `html::Page`, `slabs new slab --html`, and `slabs/_layout.rs`
 
 Scaffold a server-rendered HTML or HTMX fragment slab directly with `--html`:

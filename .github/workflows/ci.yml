@@ -58,3 +58,8 @@ jobs:
 
       - name: Test suite (cargo-nextest)
         run: cargo nextest run --workspace
+
+      - name: Check SSE history navigation in Chrome
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          cargo nextest run -p slabs-ui-eval --run-ignored only --no-tests fail -E 'test(sse_history::)'

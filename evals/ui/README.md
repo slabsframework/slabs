@@ -15,6 +15,15 @@ it is not an evaluation of complete Slabs applications or backend correctness.
 
 ## Run
 
+Run the bundled HTMX SSE history regression test separately on a machine with Chrome.
+It navigates Back and Forward through cached pages, checks that both nested streams
+close and reopen once, and verifies that a stream ended by `sse-close` stays closed.
+A full page reload fails this check.
+
+```sh
+cargo test -p slabs-ui-eval sse_history -- --ignored
+```
+
 First calibrate the grader against complete implementations and incomplete baselines:
 
 ```sh
