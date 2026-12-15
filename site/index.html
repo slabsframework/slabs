@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Slabs — Full-Stack Rust Web Framework for Humans &amp; AI Agents</title>
+  <title>Slabs: Full-stack Rust web framework for humans and AI agents</title>
   <meta name="description" content="MIT-licensed full-stack Rust web framework on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX. One file per endpoint, compile-time discovery, and zero Node.js.">
   <meta name="author" content="Sebastian Sogamoso">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
@@ -16,17 +16,17 @@
   <link rel="ai-catalog" type="application/json" href="https://slabsframework.github.io/slabs/.well-known/ai-catalog.json">
   <meta property="og:site_name" content="Slabs">
   <meta property="og:locale" content="en_US">
-  <meta property="og:title" content="Slabs — Full-Stack Rust Web Framework for Humans &amp; AI Agents">
-  <meta property="og:description" content="One file per endpoint. Raw SQL transactions, server-rendered HTML with Maud and HTMX, durable SQLite jobs, and compile-time discovery in a single Rust binary with zero Node.js.">
+  <meta property="og:title" content="Slabs: Full-stack Rust web framework for humans and AI agents">
+  <meta property="og:description" content="One file per endpoint. Raw SQL transactions, server-rendered HTML with Maud and HTMX, durable SQLite jobs, and compile-time discovery in one Rust binary with zero Node.js.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://slabsframework.github.io/slabs/">
   <meta property="og:image" content="https://slabsframework.github.io/slabs/assets/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Slabs — Full-stack Rust web framework for humans and AI agents built on Axum, SQLite WAL, raw SQL, Maud, HTMX, and Tailwind CSS with zero Node.js.">
+  <meta property="og:image:alt" content="Slabs, a full-stack Rust web framework for humans and AI agents built on Axum, SQLite WAL, raw SQL, Maud, HTMX, and Tailwind CSS with zero Node.js.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Slabs — Full-Stack Rust Web Framework for Humans &amp; AI Agents">
-  <meta name="twitter:description" content="One file per endpoint. Raw SQL, SQLite WAL, Maud + HTMX, durable background jobs, and compile-time discovery in a single Rust binary with zero Node.js.">
+  <meta name="twitter:title" content="Slabs: Full-stack Rust web framework for humans and AI agents">
+  <meta name="twitter:description" content="One file per endpoint. Raw SQL, SQLite WAL, Maud and HTMX, durable background jobs, and compile-time discovery in one Rust binary with zero Node.js.">
   <meta name="twitter:image" content="https://slabsframework.github.io/slabs/assets/og-card.png">
   <meta name="twitter:image:alt" content="Slabs full-stack Rust web framework overview card">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -119,7 +119,7 @@
         "@type": "WebPage",
         "@id": "https://slabsframework.github.io/slabs/#webpage",
         "url": "https://slabsframework.github.io/slabs/",
-        "name": "Slabs — Full-Stack Rust Web Framework for Humans & AI Agents",
+        "name": "Slabs: Full-stack Rust web framework for humans and AI agents",
         "description": "MIT-licensed full-stack Rust web framework on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX. One file per endpoint, compile-time discovery, and zero Node.js.",
         "isPartOf": {
           "@id": "https://slabsframework.github.io/slabs/#website"
@@ -159,8 +159,8 @@
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=7">
 </head>
 <body id="top">
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -174,8 +174,8 @@
       <nav class="nav-right" aria-label="Primary navigation">
         <ul class="nav-links">
           <li><a href="https://slabsframework.github.io/slabs/docs/">Docs</a></li>
+          <li><a href="#examples">Apps</a></li>
           <li><a href="https://docs.rs/slabs-framework/latest/slabs/" target="_blank" rel="noopener noreferrer">API</a></li>
-          <li><a href="https://github.com/slabsframework/slabs/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
           <li><a href="https://github.com/slabsframework/slabs" target="_blank" rel="noopener noreferrer">Source</a></li>
         </ul>
 
@@ -214,35 +214,16 @@
     <section class="hero">
       <div class="container">
         <div class="hero-inner">
-          <h1>The web framework where you and dozens of agents ship at once.</h1>
+          <h1>One file per endpoint. Built for humans and parallel agents.</h1>
 
           <p class="hero-lead">
-            Slabs is a full-stack Rust web framework where each endpoint lives in one file with its auth, raw SQL, and HTML or JSON response. Compile-time discovery registers every route and job into a single binary with no Node.js.
+            Slabs is an MIT-licensed Rust web framework that puts each HTTP route and background job in its own file, discovered at compile time. No <code>routes.rs</code>, no ORM, no <code>models/</code> directory, and no Node.js. Ship one native binary backed by SQLite WAL, raw SQL, Maud, and HTMX.
           </p>
 
           <div class="hero-actions">
             <a class="btn btn-primary" href="https://slabsframework.github.io/slabs/docs/">Read the docs</a>
+            <a class="btn" href="#examples">See four shipped apps</a>
           </div>
-
-          <nav class="hero-section-nav" aria-label="Page sections">
-            <a href="#principles">Principles</a>
-            <span class="jump-sep" aria-hidden="true">&middot;</span>
-            <a href="#batteries">Batteries included</a>
-            <span class="jump-sep" aria-hidden="true">&middot;</span>
-            <a href="#code">Quick example</a>
-            <span class="jump-sep" aria-hidden="true">&middot;</span>
-            <a href="#quickstart">Quickstart</a>
-            <span class="jump-sep" aria-hidden="true">&middot;</span>
-            <a href="#examples">Reference apps</a>
-            <span class="jump-sep" aria-hidden="true">&middot;</span>
-            <a href="#comparison">Comparison</a>
-            <span class="jump-sep" aria-hidden="true">&middot;</span>
-            <a href="#faq">FAQ</a>
-          </nav>
-
-          <p class="install-lead">
-            <strong>Try it in your terminal.</strong> Install the CLI and generate a working app in one command:
-          </p>
 
           <div class="install-bar">
             <div class="install-cmd">
@@ -266,204 +247,12 @@
       </div>
     </section>
 
-    <section id="principles" class="section" aria-labelledby="principles-heading">
-      <div class="container">
-        <div class="section-header">
-          <p class="section-kicker">Architectural Principles</p>
-          <h2 id="principles-heading">Eight principles behind Slabs</h2>
-          <p>
-            These engineering choices explain why Slabs is built this way, what you get out of them, and the conventions you follow when building with the framework.
-          </p>
-        </div>
-
-        <div class="principles-grid">
-          <article class="principle-card">
-            <span class="principle-num">01</span>
-            <h3>One file per use case</h3>
-            <p>
-              Route, types, auth guards, raw SQL, and tests sit in one slab file so any contributor reads the full request in one place.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">02</span>
-            <h3>Compile-time discovery</h3>
-            <p>
-              <code>slabs-build</code> registers every route, job, and schedule automatically with no <code>routes.rs</code>, so parallel branches merge with zero conflicts.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">03</span>
-            <h3>Raw SQL over ORMs</h3>
-            <p>
-              Read one domain <code>schema.sql</code>, write parameterized SQLx queries, and let <code>slabs check</code> verify syntax, binds, and indexes offline.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">04</span>
-            <h3>Explicit code over magic</h3>
-            <p>
-              Line-1 auth guards, <code>BEGIN IMMEDIATE</code> transactions, and SQL outbox jobs keep every side effect visible without model callbacks or replay engines.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">05</span>
-            <h3>Fail at compile or boot time</h3>
-            <p>
-              <code>unsafe_code = "forbid"</code>, compiled Maud templates, strict production boot checks, and static security scans catch mistakes before traffic hits.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">06</span>
-            <h3>Isolated co-located tests</h3>
-            <p>
-              Every slab tests itself in the same file against a fresh in-memory SQLite database so the entire suite runs in parallel in seconds.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">07</span>
-            <h3>Web platform, zero Node.js</h3>
-            <p>
-              Ship server-rendered HTML with Maud, standalone Tailwind v4, Basecoat, HTMX, Idiomorph, Alpine, SSE, and WebSockets with no npm build chain.
-            </p>
-          </article>
-
-          <article class="principle-card">
-            <span class="principle-num">08</span>
-            <h3>Single binary, fast rollbacks</h3>
-            <p>
-              Deploy one native binary with Litestream SQLite backups, active incident tracking, bounded <code>SIGTERM</code> drain with WAL checkpoints, and one-command rollbacks.
-            </p>
-          </article>
-        </div>
-
-        <a class="section-cta-link" href="https://slabsframework.github.io/slabs/docs/architecture/principles.html">
-          Read the architectural principles in detail
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M5 12h14"></path>
-            <path d="m12 5 7 7-7 7"></path>
-          </svg>
-        </a>
-      </div>
-    </section>
-
-    <section id="batteries" class="section section-alt" aria-labelledby="batteries-heading">
-      <div class="container">
-        <div class="section-header">
-          <p class="section-kicker">Full stack in Rust</p>
-          <h2 id="batteries-heading">Batteries included, zero MVC layers</h2>
-          <p>
-            Sixteen crates attach directly to <code>AppCtx</code>. Your application compiles into one native binary with embedded migrations and content-hashed assets.
-          </p>
-        </div>
-
-        <div class="cap-grid">
-          <article class="cap-card">
-            <p class="cap-kicker">Requests and HTML</p>
-            <h3>Server-rendered pages without Node.js</h3>
-            <ul class="cap-list">
-              <li>Axum 0.8 routing, compile-time <code>routes::*</code> URL builders, structured <code>SlabJson</code>/<code>SlabForm</code>/<code>SlabQuery</code> extractors, and <code>HtmlOrJson</code>.</li>
-              <li>Static browser error pages you replace by editing <code>public/404.html</code>, <code>public/422.html</code>, and <code>public/500.html</code>.</li>
-              <li>Compile-time <code>maud!</code> templates, <code>html::Page</code> automatic system light/dark themes, zero-vendor <code>Page::bare</code> with granular toggles, and safe <code>html::render_markdown</code>.</li>
-              <li>Vendored Basecoat UI, HTMX 2, Idiomorph, Alpine.js 3, and standalone Tailwind CSS v4 (or <code>--css plain</code>).</li>
-              <li>Canonical, robots (with automatic noindex/canonical conflict prevention), and icon tags on <code>html::Page</code>, <code>slabs::json_ld</code> structured data, and <code>slabs::Sitemap</code>.</li>
-            </ul>
-            <div class="cap-crates">
-              <span class="crate-tag">slabs-http</span>
-              <span class="crate-tag">slabs-html</span>
-              <span class="crate-tag">slabs-assets</span>
-            </div>
-          </article>
-
-          <article class="cap-card">
-            <p class="cap-kicker cap-kicker-blue">Data and raw SQL</p>
-            <h3>SQLite WAL pools behind a pluggable adapter</h3>
-            <ul class="cap-list">
-              <li>SQLite-first <code>DbAdapter</code> seam built for future PostgreSQL, MySQL, and other SQL adapters.</li>
-              <li>16-connection reader pool, 1-connection <code>BEGIN IMMEDIATE</code> writer pool, and an off-path background WAL checkpointer.</li>
-              <li>Offline <code>[sql]</code> bind checks, <code>--explain</code> gating, FTS5 search, cursor pagination, TTL cache, and UTC migrations.</li>
-            </ul>
-            <div class="cap-crates">
-              <span class="crate-tag">slabs-db</span>
-              <span class="crate-tag">slabs-cache</span>
-            </div>
-          </article>
-
-          <article class="cap-card">
-            <p class="cap-kicker">Security and auth</p>
-            <h3>Fail-closed defaults and explicit guards</h3>
-            <ul class="cap-list">
-              <li>Async Argon2id hashing, <code>__Host-slabs_session</code> cookies, 6-character magic links, and scoped transactional Bearer tokens.</li>
-              <li>Signed URLs and cookies, AES-256-GCM encryption, fail-closed Fetch Metadata CSRF with form &amp; HTMX header action tokens, opt-in CORS, and namespaced rate limiting.</li>
-              <li><code>unsafe_code = "forbid"</code>, SSRF-hardened <code>ctx.http_client()</code>, and static <code>possible-idor</code> route scans in <code>slabs check</code>.</li>
-            </ul>
-            <div class="cap-crates">
-              <span class="crate-tag">slabs-auth</span>
-              <span class="crate-tag">slabs-http</span>
-            </div>
-          </article>
-
-          <article class="cap-card">
-            <p class="cap-kicker cap-kicker-blue">Background work and real time</p>
-            <h3>Durable jobs, streams, and webhooks</h3>
-            <ul class="cap-list">
-              <li>Stateright-verified SQLite job queue with transactional <code>enqueue_in_tx</code>, attempt-fenced leases, auto-discovered schedules, and <code>slabs job run</code>.</li>
-              <li>HTMX event streams reconnect on Back and Forward. Slabs also manages <code>ws_stream</code> WebSockets and tracks in-process <code>Presence</code>.</li>
-              <li>HMAC-SHA256 webhooks with SSRF blocking, streaming blobs, and SMTP or Resend mail.</li>
-            </ul>
-            <div class="cap-crates">
-              <span class="crate-tag">slabs-jobs</span>
-              <span class="crate-tag">slabs-realtime</span>
-              <span class="crate-tag">slabs-webhooks</span>
-              <span class="crate-tag">slabs-storage</span>
-              <span class="crate-tag">slabs-mail</span>
-            </div>
-          </article>
-
-          <article class="cap-card">
-            <p class="cap-kicker">Operations and incidents</p>
-            <h3>Built-in observability and deploy templates</h3>
-            <ul class="cap-list">
-              <li><code>slabs_incidents</code> active failures inbox with <code>repro_test</code> skeletons, signed webhook alerts, automatic secret redaction, and <code>slabs incidents</code> CLI.</li>
-              <li><code>GET /_slabs/metrics</code> per-route latency histograms (<code>p50</code>, <code>p95</code>, <code>p99</code>, <code>max</code>) and <code>GET /health/ready</code>.</li>
-              <li>Hourly automatic housekeeping plus <code>cargo-chef</code>, Litestream, Kamal, Fly.io, and VPS templates, with a GitHub Actions workflow that builds Fly.io images in CI.</li>
-            </ul>
-            <div class="cap-crates">
-              <span class="crate-tag">slabs-http</span>
-              <span class="crate-tag">slabs-cli</span>
-            </div>
-          </article>
-
-          <article class="cap-card">
-            <p class="cap-kicker cap-kicker-blue">AI agent workflows</p>
-            <h3>First-class tooling for coding agents</h3>
-            <ul class="cap-list">
-              <li>Bundled <code>AGENTS.md</code> and eight skills in <code>.agents/skills/</code> with a <code>.claude/skills</code> symlink and <code>slabs skills sync</code>.</li>
-              <li>Offline UI recipes for accessible forms, dialogs, navigation, tables, and live updates, with explicit browser fallbacks and no npm installer.</li>
-              <li>Strict <code>clippy.toml</code> guardrails, <code>slabs check --changed</code>, <code>slabs manifest --diff</code>, Stateright models paired with SQLite tests, and offline <code>slabs docs read</code>.</li>
-              <li><code>slabs verify ui</code> runs Bombadil browser checks, flags driver timeouts, and saves failed runs for inspection.</li>
-            </ul>
-            <div class="cap-crates">
-              <span class="crate-tag">slabs-cli</span>
-              <span class="crate-tag">skills/</span>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
     <section id="code" class="section" aria-labelledby="code-heading">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker">One file per endpoint</p>
-          <h2 id="code-heading">Read an entire request in one file</h2>
+          <h2 id="code-heading">Read an entire request in one file.</h2>
           <p>
-            Slabs has no central routes file, no ORM, and no models or controllers directory. Add a Rust file under <code>slabs/</code> or <code>jobs/</code>, and <code>slabs-build</code> discovers it at compile time.
+            Drop a Rust file under <code>slabs/</code> or <code>jobs/</code>. <code>slabs-build</code> discovers it at compile time, and <code>rustc</code> checks your auth guard, SQL parameters, HTML markup, and tests together.
           </p>
         </div>
 
@@ -556,7 +345,7 @@
     v.<span class="hl-func">finish</span>()?;
 
     <span class="hl-keyword">let</span> card_id = id::<span class="hl-func">new</span>(<span class="hl-string">"crd"</span>);
-    <span class="hl-comment">// Opens BEGIN IMMEDIATE on the dedicated SQLite writer pool</span>
+    <span class="hl-comment">// Opens BEGIN IMMEDIATE on the single SQLite writer connection</span>
     <span class="hl-keyword">let mut</span> tx = ctx.db.<span class="hl-func">begin</span>().<span class="hl-keyword">await</span>?;
 
     sqlx::<span class="hl-func">query</span>(<span class="hl-string">"INSERT INTO cards (id, board_id, creator_id, title) VALUES (?, ?, ?, ?)"</span>)
@@ -579,7 +368,7 @@
 <span class="hl-keyword">mod</span> tests {
     <span class="hl-attr">#[tokio::test]</span>
     <span class="hl-keyword">async fn</span> <span class="hl-func">creates_card_and_uses_board_index</span>() {
-        <span class="hl-comment">// Ephemeral in-memory SQLite DB + temp storage dir per test</span>
+        <span class="hl-comment">// Isolated in-memory SQLite DB and temp storage dir per test</span>
         <span class="hl-keyword">let</span> app = <span class="hl-keyword">crate</span>::<span class="hl-func">test_app</span>().<span class="hl-keyword">await</span>;
         <span class="hl-keyword">let</span> cookie = app.<span class="hl-func">acting_as</span>(<span class="hl-string">"usr_ada"</span>, <span class="hl-string">"member"</span>).<span class="hl-keyword">await</span>;
 
@@ -603,7 +392,7 @@
     }
 }</code></pre>
             <div class="code-caption">
-              <span><strong>Transaction Script.</strong> Line-1 session guard, rate limit, <code>BEGIN IMMEDIATE</code> write, transactional job outbox, and co-located test live in one file.</span>
+              <span><strong>One vertical slice.</strong> Auth guard, rate limit, <code>BEGIN IMMEDIATE</code> write, transactional job outbox, and test in one file.</span>
               <span>POST /api/boards/{board_id}/cards</span>
             </div>
           </div>
@@ -674,7 +463,7 @@
         .<span class="hl-func">into_response</span>())
 }</code></pre>
             <div class="code-caption">
-              <span><strong>Server HTML.</strong> Compile-time escaped <code>maud!</code> templates render <code>html::Page</code> layouts, Basecoat UI classes, HTMX 2 partials, and Tailwind CSS v4.</span>
+              <span><strong>Server HTML.</strong> Compile-time escaped <code>maud!</code> templates serve full pages or HTMX partials with typed route URLs.</span>
               <span>GET /notes</span>
             </div>
           </div>
@@ -719,7 +508,7 @@
     <span class="hl-type">Ok</span>(())
 }</code></pre>
             <div class="code-caption">
-              <span><strong>Background job and schedule.</strong> SQLite stores durable jobs with exponential backoff, dead-lettering, and an auto-discovered <code>ScheduleDef</code>.</span>
+              <span><strong>Durable jobs and schedules.</strong> Backed by SQLite with exponential backoff, dead-lettering, and compile-time schedule discovery.</span>
               <span>jobs/archive_stale_cards.rs</span>
             </div>
           </div>
@@ -727,335 +516,283 @@
       </div>
     </section>
 
-    <section id="quickstart" class="section section-alt" aria-labelledby="quickstart-heading">
+    <section id="principles" class="section section-alt" aria-labelledby="principles-heading">
       <div class="container">
-        <div class="section-header">
-          <p class="section-kicker">Quickstart</p>
-          <h2 id="quickstart-heading">Start a new app in four commands</h2>
-          <p>
-            Install the CLI, generate a standalone application with bundled agent skills and deploy templates, run environment checks, and start the dev server.
+        <div class="manifesto">
+          <h2 id="principles-heading">Why Slabs breaks with MVC.</h2>
+          <p class="manifesto-lead">
+            Layered MVC splits one HTTP request across routes, controllers, models, services, and serializers. One developer can juggle those files in an IDE. Ten coding agents working in parallel collide on <code>routes.rs</code> and <code>models/</code> on every pull request.
+          </p>
+          <p class="manifesto-body">
+            Slabs organizes your app as Transaction Scripts instead. Each endpoint owns its route, auth guard, raw SQL, response markup, and co-located tests. Adding a feature touches zero existing files. Deleting a feature removes one file cleanly.
           </p>
         </div>
 
-        <div class="quickstart-steps">
-          <article class="step-card">
-            <div class="step-head">
-              <span class="step-label"><span class="step-index">1</span> Install the CLI</span>
-              <button class="copy-btn" type="button" data-copy-text="cargo install slabs-cli" aria-label="Copy cargo install command">
-                <span class="copy-label">Copy</span>
-              </button>
+        <ol class="principles-list">
+          <li>
+            <span class="principle-num">01</span>
+            <div>
+              <h3>One file per use case</h3>
+              <p>Route, input types, auth guard, raw SQL, and tests sit together in <code>slabs/&lt;feature&gt;/&lt;action&gt;.rs</code>.</p>
             </div>
-            <div class="step-code">
-              <span class="install-prompt" aria-hidden="true">$</span>
-              <span>cargo install slabs-cli</span>
+          </li>
+          <li>
+            <span class="principle-num">02</span>
+            <div>
+              <h3>Compile-time discovery</h3>
+              <p><code>slabs-build</code> registers every route, job, and schedule automatically with no central <code>routes.rs</code>.</p>
             </div>
-            <p class="step-desc">Cargo builds and installs the <code>slabs</code> binary for code generation, offline SQL checks, migrations, and incident triage.</p>
-          </article>
+          </li>
+          <li>
+            <span class="principle-num">03</span>
+            <div>
+              <h3>Raw SQL over ORMs</h3>
+              <p>Read one <code>schema.sql</code>, write parameterized SQLx queries, and check syntax, binds, and indexes offline.</p>
+            </div>
+          </li>
+          <li>
+            <span class="principle-num">04</span>
+            <div>
+              <h3>Explicit code over hidden callbacks</h3>
+              <p>Call auth guards on line 1, open <code>BEGIN IMMEDIATE</code> transactions, and enqueue jobs in the same SQL transaction.</p>
+            </div>
+          </li>
+          <li>
+            <span class="principle-num">05</span>
+            <div>
+              <h3>Fail at compile or boot time</h3>
+              <p><code>unsafe_code = "forbid"</code>, strict Clippy lints, static security scans, and production boot checks stop bad deploys early.</p>
+            </div>
+          </li>
+          <li>
+            <span class="principle-num">06</span>
+            <div>
+              <h3>Isolated co-located tests</h3>
+              <p>Every slab tests itself against a fresh in-memory SQLite database so <code>cargo nextest</code> finishes in seconds.</p>
+            </div>
+          </li>
+          <li>
+            <span class="principle-num">07</span>
+            <div>
+              <h3>Server HTML, zero Node.js</h3>
+              <p>Render with Maud, standalone Tailwind v4, Basecoat, HTMX, Idiomorph, Alpine, SSE, and WebSockets without npm.</p>
+            </div>
+          </li>
+          <li>
+            <span class="principle-num">08</span>
+            <div>
+              <h3>Single binary, fast rollbacks</h3>
+              <p>Deploy one binary with embedded migrations, Litestream backups, bounded <code>SIGTERM</code> drain, and one-command rollbacks.</p>
+            </div>
+          </li>
+        </ol>
 
-          <article class="step-card">
-            <div class="step-head">
-              <span class="step-label"><span class="step-index">2</span> Create an application</span>
-              <button class="copy-btn" type="button" data-copy-text="slabs new app my_app" aria-label="Copy slabs new app command">
-                <span class="copy-label">Copy</span>
-              </button>
-            </div>
-            <div class="step-code">
-              <span class="install-prompt" aria-hidden="true">$</span>
-              <span>slabs new app my_app</span>
-            </div>
-            <p class="step-desc">The generator writes a Rust project with SQLite migrations, Tailwind v4 config, a Litestream Dockerfile, <code>tests/bombadil/app.ts</code>, CI workflow, and <code>.agents/skills/</code>.</p>
-          </article>
+        <a class="section-cta-link" href="https://slabsframework.github.io/slabs/docs/architecture/principles.html">
+          Read all eight principles
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14"></path>
+            <path d="m12 5 7 7-7 7"></path>
+          </svg>
+        </a>
+      </div>
+    </section>
 
-          <article class="step-card">
-            <div class="step-head">
-              <span class="step-label"><span class="step-index">3</span> Check your environment</span>
-              <button class="copy-btn" type="button" data-copy-text="cd my_app && slabs doctor" aria-label="Copy slabs doctor command">
-                <span class="copy-label">Copy</span>
-              </button>
-            </div>
-            <div class="step-code">
-              <span class="install-prompt" aria-hidden="true">$</span>
-              <span>cd my_app &amp;&amp; slabs doctor</span>
-            </div>
-            <p class="step-desc"><code>slabs doctor</code> verifies the Rust toolchain, <code>unsafe_code = "forbid"</code>, <code>schema.sql</code>, secret key rules, and static security checks.</p>
-          </article>
-
-          <article class="step-card">
-            <div class="step-head">
-              <span class="step-label"><span class="step-index">4</span> Run the dev server</span>
-              <button class="copy-btn" type="button" data-copy-text="slabs dev" aria-label="Copy slabs dev command">
-                <span class="copy-label">Copy</span>
-              </button>
-            </div>
-            <div class="step-code">
-              <span class="install-prompt" aria-hidden="true">$</span>
-              <span>slabs dev</span>
-            </div>
-            <p class="step-desc"><code>slabs dev</code> watches standalone Tailwind CSS v4 beside your Rust application on localhost. Add <code>--ephemeral</code> for an isolated seeded sandbox.</p>
-          </article>
+    <section id="batteries" class="section" aria-labelledby="batteries-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="batteries-heading">Everything in the box.</h2>
+          <p>
+            One crate import, <code>use slabs::prelude::*;</code>, gives every slab access to the database, auth, HTML, jobs, storage, mail, real-time streams, and incident tracking through <code>AppCtx</code>.
+          </p>
         </div>
 
-        <div class="next-steps">
-          <div class="next-steps-header">
-            <h3>Next steps</h3>
+        <div class="cap-grid">
+          <article class="cap-item">
+            <h3>Server HTML and assets</h3>
             <p>
-              Pick a hands-on tutorial to see how slabs, migrations, authentication, and background jobs work in practice.
+              Axum 0.8 routing, typed <code>routes::*</code> URL builders, compile-time <code>maud!</code> templates, editable <code>public/404.html</code> and <code>public/500.html</code> error pages, safe Markdown rendering, sitemaps, standalone Tailwind CSS v4, and vendored Basecoat, HTMX 2, Idiomorph, and Alpine.js 3.
             </p>
-          </div>
+          </article>
 
-          <div class="tutorials-grid">
-            <a class="tutorial-card" href="https://slabsframework.github.io/slabs/docs/tutorials/create-a-store.html#2-add-the-products-migration">
-              <div class="tutorial-top">
-                <h4>Tutorial: Create a store</h4>
-                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M7 17 17 7"></path>
-                  <path d="M7 7h10v10"></path>
-                </svg>
-              </div>
-              <p>
-                Generate the app, add a SQLite migration and <code>schema.sql</code>, build product CRUD slabs with Maud and HTMX, and pass <code>slabs check</code>.
-              </p>
-            </a>
+          <article class="cap-item">
+            <h3>SQLite WAL split pools</h3>
+            <p>
+              Sixteen concurrent read connections, one serialized <code>BEGIN IMMEDIATE</code> writer, and an off-path background WAL checkpointer. Offline SQL bind validation, <code>--strict-explain</code> query-plan gates, FTS5 search, TTL cache, and UTC migrations ship ready to use.
+            </p>
+          </article>
 
-            <a class="tutorial-card" href="https://slabsframework.github.io/slabs/docs/tutorials/sign-up-and-settings.html#2-register-users-and-issue-a-session-atomically">
-              <div class="tutorial-top">
-                <h4>Tutorial: Sign up and settings</h4>
-                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M7 17 17 7"></path>
-                  <path d="M7 7h10v10"></path>
-                </svg>
-              </div>
-              <p>
-                Add Argon2id registration, session cookies, admin guards on writes, profile settings with signed flash banners, and manifest auth checks.
-              </p>
-            </a>
+          <article class="cap-item">
+            <h3>Explicit auth and security</h3>
+            <p>
+              Async Argon2id hashing, <code>__Host-slabs_session</code> cookies, 6-character magic links, scoped Bearer tokens, signed URLs and cookies, AES-256-GCM encryption, Fetch Metadata CSRF, action tokens, rate limiting, and static IDOR checks.
+            </p>
+          </article>
 
-            <a class="tutorial-card" href="https://slabsframework.github.io/slabs/docs/tutorials/user-wishlists.html#2-create-a-user-owned-wishlist">
-              <div class="tutorial-top">
-                <h4>Tutorial: User wishlists</h4>
-                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M7 17 17 7"></path>
-                  <path d="M7 7h10v10"></path>
-                </svg>
-              </div>
-              <p>
-                Add indexed wishlist tables, per-user ownership scoping, HTMX item toggles, shareable public wishlist URLs, and <code>--strict-explain</code> verification.
-              </p>
-            </a>
+          <article class="cap-item">
+            <h3>Durable jobs and real time</h3>
+            <p>
+              A Stateright-verified SQLite job queue with transactional <code>enqueue_in_tx</code>, dedicated queue workers, auto-discovered schedules, HTMX SSE streams that reconnect on Back and Forward, managed WebSockets with presence, HMAC webhooks, streaming blobs, and SMTP or Resend mail.
+            </p>
+          </article>
 
-            <a class="tutorial-card" href="https://slabsframework.github.io/slabs/docs/tutorials/product-reviews.html#2-create-the-background-notification-job">
-              <div class="tutorial-top">
-                <h4>Tutorial: Product reviews</h4>
-                <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M7 17 17 7"></path>
-                  <path d="M7 7h10v10"></path>
-                </svg>
-              </div>
-              <p>
-                Render safe Markdown reviews with FTS5 search, enqueue transactional notification jobs, stream live updates over SSE, and run <code>slabs dev --ephemeral</code>.
-              </p>
-            </a>
-          </div>
+          <article class="cap-item">
+            <h3>Built-in ops and deploys</h3>
+            <p>
+              Active <code>slabs_incidents</code> inbox with ready-to-paste regression test skeletons, per-route <code>p50</code>, <code>p95</code>, and <code>p99</code> latency metrics, automatic hourly housekeeping, and single-writer deploy templates for Kamal 2, Fly.io, and bare Linux VPS hosts.
+            </p>
+          </article>
+
+          <article class="cap-item">
+            <h3>Tooling for coding agents</h3>
+            <p>
+              Every generated app ships <code>AGENTS.md</code>, eight skills in <code>.agents/skills/</code>, offline version-matched docs via <code>slabs docs read</code>, targeted <code>slabs check --changed</code> loops, <code>slabs manifest --diff</code> auth checks, and Bombadil browser tests.
+            </p>
+          </article>
         </div>
       </div>
     </section>
 
-    <section id="examples" class="section" aria-labelledby="examples-heading">
+    <section id="examples" class="section section-alt" aria-labelledby="examples-heading">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker">Reference applications</p>
-          <h2 id="examples-heading">Built with Slabs</h2>
+          <h2 id="examples-heading">Built with Slabs.</h2>
           <p>
-            Four standalone full-stack web applications built in Rust and SQLite live in <code>slabsframework/reference-apps</code>. Try the live deployments of <a href="https://beaconprobes.com/">Beacon Probes</a>, <a href="https://slabs-campfire.fly.dev/">Campfire</a>, <a href="https://slabs-fizzy.fly.dev/">Fizzy</a>, and <a href="https://slabs-writebook.fly.dev/">Writebook</a> on Fly.io.
+            Four full-stack Rust and SQLite applications live in <a href="https://github.com/slabsframework/reference-apps"><code>slabsframework/reference-apps</code></a> and run live on Fly.io. Open any of them to see how Slabs scales past a starter app.
           </p>
         </div>
 
         <div class="examples-grid">
-          <a class="example-card" href="https://github.com/slabsframework/reference-apps/tree/main/beacon">
+          <article class="example-card">
             <div class="example-top">
+              <h3>Beacon Probes</h3>
               <span class="example-stats">76 slabs, 4 jobs</span>
-              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M7 17 17 7"></path>
-                <path d="M7 7h10v10"></path>
-              </svg>
             </div>
-            <h3>Beacon Probes</h3>
             <p>
-              Self-hosted uptime monitor and public status page with Light/Dark/System theme switching, scheduled HTTP checks, live SSE probe stream, AES-256-GCM encrypted credentials, signed URLs and cookies, optimistic locking, WebSocket responder presence, and incoming HMAC heartbeats.
+              Self-hosted uptime monitor and public status page with scheduled HTTP checks, live SSE probe streams, AES-256-GCM encrypted credentials, optimistic locking, WebSocket responder presence, and signed heartbeats.
             </p>
-            <span class="example-repo">slabsframework/reference-apps/beacon</span>
-          </a>
+            <div class="example-links">
+              <a href="https://beaconprobes.com/">Live app</a>
+              <a href="https://github.com/slabsframework/reference-apps/tree/main/beacon">Source</a>
+            </div>
+          </article>
 
-          <a class="example-card" href="https://github.com/slabsframework/reference-apps/tree/main/campfire">
+          <article class="example-card">
             <div class="example-top">
+              <h3>Campfire</h3>
               <span class="example-stats">32 slabs, 2 jobs</span>
-              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M7 17 17 7"></path>
-                <path d="M7 7h10v10"></path>
-              </svg>
             </div>
-            <h3>Campfire</h3>
             <p>
-              Group chat application with FTS5 message search, SSE live rooms, WebSockets, emoji boosts, streaming file uploads, and webhook bots.
+              Group chat with FTS5 message search, SSE live rooms, WebSockets, emoji boosts, streaming file uploads, and webhook bots.
             </p>
-            <span class="example-repo">slabsframework/reference-apps/campfire</span>
-          </a>
+            <div class="example-links">
+              <a href="https://slabs-campfire.fly.dev/">Live app</a>
+              <a href="https://github.com/slabsframework/reference-apps/tree/main/campfire">Source</a>
+            </div>
+          </article>
 
-          <a class="example-card" href="https://github.com/slabsframework/reference-apps/tree/main/fizzy">
+          <article class="example-card">
             <div class="example-top">
+              <h3>Fizzy</h3>
               <span class="example-stats">45 slabs, 2 jobs</span>
-              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M7 17 17 7"></path>
-                <path d="M7 7h10v10"></path>
-              </svg>
             </div>
-            <h3>Fizzy</h3>
             <p>
-              Kanban tracker with passwordless magic links, Bearer API tokens, multi-filter boards, native dialog modals with Idiomorph, signed webhooks, user bug reports, and an hourly entropy schedule.
+              Kanban tracker with passwordless magic links, Bearer API tokens, multi-filter boards, native dialog modals with Idiomorph, signed webhooks, bug reports, and an hourly cleanup schedule.
             </p>
-            <span class="example-repo">slabsframework/reference-apps/fizzy</span>
-          </a>
+            <div class="example-links">
+              <a href="https://slabs-fizzy.fly.dev/">Live app</a>
+              <a href="https://github.com/slabsframework/reference-apps/tree/main/fizzy">Source</a>
+            </div>
+          </article>
 
-          <a class="example-card" href="https://github.com/slabsframework/reference-apps/tree/main/writebook">
+          <article class="example-card">
             <div class="example-top">
+              <h3>Writebook</h3>
               <span class="example-stats">32 slabs, 1 job</span>
-              <svg class="example-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M7 17 17 7"></path>
-                <path d="M7 7h10v10"></path>
-              </svg>
             </div>
-            <h3>Writebook</h3>
             <p>
-              Book publishing application with safe Markdown pages, section dividers, streaming picture uploads, SHA-256 conflict detection, O(1) fractional leaf ordering, revision history, and FTS5 porter search.
+              Book publishing app with safe Markdown pages, section dividers, streaming picture uploads, SHA-256 conflict detection, O(1) fractional leaf ordering, revision history, and FTS5 search.
             </p>
-            <span class="example-repo">slabsframework/reference-apps/writebook</span>
-          </a>
+            <div class="example-links">
+              <a href="https://slabs-writebook.fly.dev/">Live app</a>
+              <a href="https://github.com/slabsframework/reference-apps/tree/main/writebook">Source</a>
+            </div>
+          </article>
         </div>
       </div>
     </section>
 
-    <section id="comparison" class="section section-alt" aria-labelledby="comparison-heading">
+    <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker">Architecture Comparison</p>
-          <h2 id="comparison-heading">How Slabs compares to other web stacks</h2>
+          <h2 id="quickstart-heading">Start in four commands.</h2>
           <p>
-            Slabs combines Axum 0.8 and SQLx with opinionated full-stack conventions so teams get Rails-style batteries without central MVC merge bottlenecks or a JavaScript build pipeline.
+            Requires Rust 1.94 or newer. No Node.js, no Docker daemon, and no external database required to run locally.
           </p>
         </div>
 
-        <div class="comparison-table-wrap">
-          <table class="comparison-table">
-            <thead>
-              <tr>
-                <th scope="col">Dimension</th>
-                <th scope="col">Slabs (Rust)</th>
-                <th scope="col">Minimal Rust routers (Axum / Actix)</th>
-                <th scope="col">Conventional MVC (Rails / Laravel)</th>
-                <th scope="col">JS SPA + API (Next.js / React)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row">Code layout</th>
-                <td>One self-contained slab file per endpoint (<code>slabs/&lt;feature&gt;/&lt;action&gt;.rs</code>)</td>
-                <td>Unopinionated; teams design modules and routers manually</td>
-                <td>Split across <code>routes</code>, <code>controllers/</code>, <code>models/</code>, <code>services/</code></td>
-                <td>Separate frontend components, API routes, and shared DTOs</td>
-              </tr>
-              <tr>
-                <th scope="row">Route &amp; job wiring</th>
-                <td>Compile-time discovery via <code>slabs-build</code>; zero central <code>routes.rs</code></td>
-                <td>Manual router registration in shared files</td>
-                <td>Central route table and manual worker registration</td>
-                <td>File-system routes plus separate job queue services</td>
-              </tr>
-              <tr>
-                <th scope="row">Database &amp; queries</th>
-                <td>Raw parameterized SQLx on SQLite WAL split pools; offline <code>[sql]</code> &amp; <code>--strict-explain</code> checks</td>
-                <td>Bring your own driver, pool tuning, and migrations</td>
-                <td>ActiveRecord / ORM abstractions with model callbacks</td>
-                <td>ORM (Prisma / Drizzle) with runtime migration tooling</td>
-              </tr>
-              <tr>
-                <th scope="row">Frontend &amp; assets</th>
-                <td>Compile-time Maud HTML, standalone Tailwind v4, Basecoat, HTMX 2, Idiomorph, Alpine 3; zero Node.js</td>
-                <td>Bring your own template engine and asset pipeline</td>
-                <td>Server templates plus npm/bundler or importmap tooling</td>
-                <td>Full Node.js / npm runtime, bundler, and client hydration</td>
-              </tr>
-              <tr>
-                <th scope="row">Parallel AI agents</th>
-                <td>Conflict-free parallel slabs, co-located tests, 8 bundled skills, offline <code>slabs docs read</code></td>
-                <td>No built-in agent guardrails or conventions</td>
-                <td>Frequent merge conflicts in shared models and routes</td>
-                <td>High context overhead across client/server layers</td>
-              </tr>
-              <tr>
-                <th scope="row">Deployment</th>
-                <td>Single native binary, embedded migrations, Litestream backups, Kamal/Fly/VPS templates</td>
-                <td>Single native binary; custom Docker and ops setup</td>
-                <td>Runtime interpreter, external Redis/worker services</td>
-                <td>Node runtime or serverless platform + separate DB/queue</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="faq" class="section" aria-labelledby="faq-heading">
-      <div class="container">
-        <div class="section-header">
-          <p class="section-kicker">Frequently Asked Questions</p>
-          <h2 id="faq-heading">Common questions about Slabs</h2>
-          <p>
-            Direct answers on how Slabs works, how it relates to other Rust crates, and when it is the right fit for your application.
-          </p>
+        <div class="terminal-box">
+          <div class="terminal-head">
+            <span>Terminal</span>
+            <button
+              class="copy-btn"
+              type="button"
+              data-copy-text="cargo install slabs-cli&#10;slabs new app my_app&#10;cd my_app &amp;&amp; slabs doctor&#10;slabs dev"
+              aria-label="Copy quickstart commands"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+          <pre><code><span class="install-prompt">$</span> cargo install slabs-cli
+<span class="install-prompt">$</span> slabs new app my_app
+<span class="install-prompt">$</span> cd my_app &amp;&amp; slabs doctor
+<span class="install-prompt">$</span> slabs dev</code></pre>
         </div>
 
-        <div class="faq-grid">
-          <article class="faq-item">
-            <h3>What is Slabs, and how is it different from Tokio&rsquo;s <code>slab</code> crate?</h3>
-            <p>
-              Slabs (published as <code>slabs-framework</code> and <code>slabs-cli</code> on crates.io) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, and HTMX. It is completely separate from Tokio&rsquo;s <code>slab</code> crate, which is a low-level pre-allocated memory data structure.
-            </p>
-          </article>
+        <div class="next-steps">
+          <h3>Follow the hands-on tutorials</h3>
+          <ol class="tutorial-list">
+            <li>
+              <a href="https://slabsframework.github.io/slabs/docs/tutorials/create-a-store.html">Create a store</a>
+              <span>Migrations, <code>schema.sql</code>, product CRUD slabs with Maud and HTMX, and <code>slabs check</code>.</span>
+            </li>
+            <li>
+              <a href="https://slabsframework.github.io/slabs/docs/tutorials/sign-up-and-settings.html">Sign up and settings</a>
+              <span>Argon2id passwords, session cookies, admin guards, and signed flash banners.</span>
+            </li>
+            <li>
+              <a href="https://slabsframework.github.io/slabs/docs/tutorials/user-wishlists.html">User wishlists</a>
+              <span>Per-user ownership scoping, HTMX toggles, public share links, and <code>--strict-explain</code>.</span>
+            </li>
+            <li>
+              <a href="https://slabsframework.github.io/slabs/docs/tutorials/product-reviews.html">Product reviews</a>
+              <span>Safe Markdown, FTS5 search, transactional background jobs, and live SSE updates.</span>
+            </li>
+          </ol>
+        </div>
 
-          <article class="faq-item">
-            <h3>Why does Slabs put each endpoint in one file instead of using MVC?</h3>
+        <div class="facts-strip">
+          <div>
+            <h3>Separate from Tokio's <code>slab</code></h3>
             <p>
-              Conventional MVC scatters one HTTP request across routes, controllers, models, and services, causing merge conflicts when multiple developers or AI coding agents ship in parallel. Each Slabs Transaction Script holds its route, auth guard, raw SQL, response, and co-located test in one file discovered at compile time.
+              Slabs (<code>slabs-framework</code> and <code>slabs-cli</code> on crates.io) is a full-stack web framework. It has no relation to Tokio's <code>slab</code> memory data structure crate.
             </p>
-          </article>
-
-          <article class="faq-item">
-            <h3>Does Slabs require Node.js or npm for Tailwind CSS and interactivity?</h3>
+          </div>
+          <div>
+            <h3>SQLite first, adapter ready</h3>
             <p>
-              No. Slabs renders HTML on the server with compile-time Maud templates, embeds vendored MIT copies of Basecoat UI, HTMX 2, Idiomorph, and Alpine.js 3 under <code>/_slabs/vendor/</code>, and compiles utility CSS with the standalone Tailwind CSS v4 binary via <code>slabs css</code> and <code>slabs dev</code>.
+              Slabs ships tuned SQLite WAL split pools and Litestream S3 replication today behind a <code>#[non_exhaustive]</code> <code>DbAdapter</code> boundary built so PostgreSQL and MySQL adapters can plug in later without changing slab handlers.
             </p>
-          </article>
-
-          <article class="faq-item">
-            <h3>Does Slabs only work with SQLite, or is PostgreSQL supported?</h3>
+          </div>
+          <div>
+            <h3>Free and MIT licensed</h3>
             <p>
-              Slabs is SQLite-first, shipping tuned WAL split pools (16 concurrent readers, 1 <code>BEGIN IMMEDIATE</code> writer, and a background WAL checkpointer) plus Litestream S3 backups. All database access sits behind a pluggable <code>#[non_exhaustive]</code> <code>DbAdapter</code> seam designed so PostgreSQL and MySQL adapters can plug in without changing slab handlers.
+              All 16 workspace crates, <code>slabs-cli</code>, eight bundled agent skills, and all four reference apps are MIT licensed with no paid tiers.
             </p>
-          </article>
-
-          <article class="faq-item">
-            <h3>How does Slabs support AI coding agents like Claude Code, Codex, and Cursor?</h3>
-            <p>
-              Every project generated by <code>slabs new app</code> ships root <code>AGENTS.md</code> rules, eight Agent Skills in <code>.agents/skills/</code> (symlinked to <code>.claude/skills</code>), strict Clippy and security guardrails in <code>slabs check</code>, offline version-matched docs via <code>slabs docs read</code>, and isolated parallel slab tests.
-            </p>
-          </article>
-
-          <article class="faq-item">
-            <h3>Is Slabs free and open source?</h3>
-            <p>
-              Yes. All 16 workspace crates, <code>slabs-cli</code>, the bundled agent skills, and the four reference applications (Beacon Probes, Campfire, Fizzy, and Writebook) are released under the permissive MIT License with no paid tiers or proprietary lock-in.
-            </p>
-          </article>
+          </div>
         </div>
       </div>
     </section>
@@ -1083,6 +820,7 @@
     </div>
   </footer>
 
-  <script src="app.js?v=2" defer></script>
+  <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+  <script src="app.js?v=3" defer></script>
 </body>
 </html>

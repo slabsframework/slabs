@@ -135,9 +135,14 @@
     function markCopied() {
       button.setAttribute("data-copied", "true");
       if (label) label.textContent = "Copied";
+      var status = document.getElementById("copy-status");
+      if (status) {
+        status.textContent = "Copied to clipboard.";
+      }
       window.setTimeout(function () {
         button.removeAttribute("data-copied");
         if (label) label.textContent = original;
+        if (status) status.textContent = "";
       }, 1800);
     }
 
