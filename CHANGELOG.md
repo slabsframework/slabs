@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-15
+
 ### Changed
 
 - The `verify-workflow` and `review-slab` skills now check for lost properties when replacing a workflow model. Rung 3 workflows keep both production-backed Stateright exploration and SQLite conformance.
