@@ -8,7 +8,7 @@
 //!   [`HOST_SESSION_COOKIE_NAME`] (`"__Host-slabs_session"`).
 //! - Framework SQLite tables created by `slabs_db::Db::init_system_tables`:
 //!   - `slabs_sessions`: SHA-256 hashed browser session tokens, `user_id`, `role`, and `expires_at`.
-//!   - `slabs_magic_links`: domain-separated HMAC-SHA256 hashed 6-character verification codes bound to
+//!   - `slabs_magic_links`: domain-separated HMAC-SHA256 hashed 6-digit verification codes bound to
 //!     normalized `email` and `purpose`, plus `expires_at`.
 //!   - `slabs_access_tokens`: SHA-256 hashed `Authorization: Bearer` tokens, `user_id`, `role`, `permission`, optional `scope`, `last_used_at`, and `expires_at`.
 //! - User accounts live in your application's own `users` table in your SQL migrations. This crate does not own a `users` table.
@@ -21,7 +21,7 @@
 //!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
 //! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and the 1024-byte [`MAX_PASSWORD_BYTES`] ceiling) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
-//! - Magic links generate 6-character alphanumeric codes without ambiguous characters (`0`, `O`, `1`, `I`) and with at least one digit, hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
+//! - Magic links generate cryptographically uniform 6-digit numeric codes (`000000`–`999999`), hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
 //! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction, and [`Auth::rotate_session`] on login or privilege escalation.
@@ -154,7 +154,7 @@ pub struct MagicLinkIssued {
     pub purpose: String,
     /// Plaintext one-time verification code to deliver to the user.
     ///
-    /// Always contains at least one digit.
+    /// Six ASCII digits (`000000`–`999999`).
     pub code: String,
     /// RFC 3339 UTC timestamp when the code expires.
     pub expires_at: String,
@@ -252,7 +252,7 @@ pub struct IssueAccessTokenOptions<'a> {
 
 /// Explicit authentication and session service backed by `slabs_sessions`, `slabs_magic_links`, and `slabs_access_tokens`.
 ///
-/// Supports async `Argon2id` password hashing, single-use 6-character magic links bound to
+/// Supports async `Argon2id` password hashing, single-use 6-digit magic links bound to
 /// `(email, purpose)`, `HttpOnly` browser session cookies, SHA-256 hashed `Authorization: Bearer`
 /// tokens, and domain-separated HMAC-SHA256 signing.
 #[derive(Clone)]
@@ -278,23 +278,6 @@ impl fmt::Debug for Auth {
             .field("cookie_secure", &self.cookie_secure)
             .finish_non_exhaustive()
     }
-}
-
-/// Replace one character with a digit from the short-code alphabet (`2`–`9`).
-///
-/// Used when redrawing a magic-link code still produced only letters. An empty
-/// input becomes a single digit so the result always contains one.
-fn force_short_code_digit(code: &str) -> String {
-    const DIGITS: &[u8] = b"23456789";
-    let mut chars: Vec<char> = code.chars().collect();
-    if chars.is_empty() {
-        return String::from("2");
-    }
-    let mut draw = [0u8; 2];
-    OsRng.fill_bytes(&mut draw);
-    let index = usize::from(draw[0]) % chars.len();
-    chars[index] = DIGITS[usize::from(draw[1]) % DIGITS.len()] as char;
-    chars.into_iter().collect()
 }
 
 impl Auth {
@@ -503,8 +486,6 @@ impl Auth {
     }
 
     /// Generate a random alphanumeric code of length `len`, omitting ambiguous `0`, `O`, `1`, and `I` characters.
-    ///
-    /// This draw can be all letters. [`Auth::issue_magic_link`] redraws until the code contains a digit.
     pub fn generate_short_code(&self, len: usize) -> String {
         const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
         let mut bytes = vec![0u8; len];
@@ -515,19 +496,21 @@ impl Auth {
             .collect()
     }
 
-    /// Draw a 6-character magic-link code that contains at least one digit.
+    /// Draw a cryptographically uniform 6-digit numeric verification code (`000000`–`999999`).
     ///
-    /// Mail clients skip an all-letter token. Redraw from [`Auth::generate_short_code`], then
-    /// splice one digit into a leftover all-letter code so the invariant does not depend on luck.
-    fn generate_magic_link_code(&self) -> String {
-        const ATTEMPTS: usize = 32;
-        for _ in 0..ATTEMPTS {
-            let code = self.generate_short_code(6);
-            if code.bytes().any(|byte| byte.is_ascii_digit()) {
-                return code;
+    /// Pure 6-digit codes match Gmail's "Copy code" summary card and mobile OTP autofill while
+    /// remaining protected by [`MAGIC_LINK_MAX_ATTEMPTS`] (5 failed attempts per 15 minutes).
+    fn generate_magic_link_code() -> String {
+        const RANGE: u32 = 1_000_000;
+        const LIMIT: u32 = (u32::MAX / RANGE) * RANGE;
+        let mut bytes = [0u8; 4];
+        loop {
+            OsRng.fill_bytes(&mut bytes);
+            let draw = u32::from_le_bytes(bytes);
+            if draw < LIMIT {
+                return format!("{:06}", draw % RANGE);
             }
         }
-        force_short_code_digit(&self.generate_short_code(6))
     }
 
     /// Compute a domain-separated hex-encoded HMAC-SHA256 signature over `"slabs:v1:{domain}\0{payload}"`.
@@ -1215,9 +1198,8 @@ impl Auth {
         Self::hash_magic_link_code_with_key(&self.secret_key, email_lower, purpose, code)
     }
 
-    /// Issue an expiring 6-character magic link code bound to `(email, purpose)` and store its keyed HMAC digest in `slabs_magic_links`.
+    /// Issue an expiring 6-digit numeric magic link code (`000000`–`999999`) bound to `(email, purpose)` and store its keyed HMAC digest in `slabs_magic_links`.
     ///
-    /// The code omits ambiguous `0`, `O`, `1`, and `I`, and always contains at least one digit.
     /// Deletes any prior pending codes for `(email, purpose)` in the same transaction.
     /// Rejects `ttl_minutes` outside `1..=1440`.
     pub async fn issue_magic_link(
@@ -1233,7 +1215,7 @@ impl Auth {
         }
 
         let link_id = id::new("mlk");
-        let code = self.generate_magic_link_code();
+        let code = Self::generate_magic_link_code();
         let email = email.trim().to_lowercase();
         let code_hash = self.hash_magic_link_code(&email, purpose, &code);
         let now = self.clock.now();
@@ -2416,33 +2398,18 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn force_short_code_digit_puts_one_digit_in_an_all_letter_code() {
-        let forced = force_short_code_digit("ABCDEF");
-        assert_eq!(forced.chars().count(), 6);
-        let digits: Vec<char> = forced.chars().filter(char::is_ascii_digit).collect();
-        assert_eq!(digits.len(), 1);
-        assert!(matches!(digits[0], '2'..='9'));
-        let unchanged = forced
-            .chars()
-            .zip("ABCDEF".chars())
-            .filter(|(left, right)| left == right)
-            .count();
-        assert_eq!(unchanged, 5);
-    }
-
     #[tokio::test]
-    async fn issued_magic_link_code_contains_a_digit() {
+    async fn issued_magic_link_code_is_six_ascii_digits() {
         let (_db, auth) = db_auth(false).await;
-        for n in 0..40 {
+        for n in 0..100 {
             let issued = auth
                 .issue_magic_link(&format!("digit-{n}@example.com"), "sign_in", 15)
                 .await
                 .unwrap();
-            assert_eq!(issued.code.chars().count(), 6);
+            assert_eq!(issued.code.len(), 6);
             assert!(
-                issued.code.chars().any(|c| c.is_ascii_digit()),
-                "issued code {} contains no digit",
+                issued.code.chars().all(|c| c.is_ascii_digit()),
+                "issued code {} is not 6 ASCII digits",
                 issued.code
             );
         }

@@ -78,9 +78,9 @@ async fn handle(
 
 During sign-in, use `ctx.auth.verify_password_constant_time(&input.password, stored_hash.as_deref()).await?` so unknown emails still hash against a dummy digest and prevent account enumeration. To sign out, return `jar.add(ctx.auth.destroy_session(&jar).await?)`.
 
-## Single-use 6-character magic links
+## Single-use 6-digit magic links
 
-`issue_magic_link(email, purpose, ttl_minutes)` creates a 6-character code from an unambiguous alphabet (no `0`, `O`, `1`, `I`, always at least one digit) and stores only a domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
+`issue_magic_link(email, purpose, ttl_minutes)` creates a cryptographically uniform 6-digit numeric code (`000000`–`999999`) for Gmail's copy-code summary card and mobile OTP autofill, and stores only a domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
 
 ```rust
 // Issue
