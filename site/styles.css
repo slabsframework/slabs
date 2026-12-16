@@ -755,13 +755,19 @@ html:not([data-theme-pref]) .icon-system,
   border-radius: var(--slabs-radius-lg);
   border: 1px solid var(--slabs-border);
   background-color: var(--bg);
+  transition: border-color 140ms ease;
+}
+
+.example-card:hover {
+  border-color: var(--slabs-muted);
 }
 
 .example-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px 12px;
   margin-bottom: 10px;
 }
 
@@ -1027,8 +1033,9 @@ html:not([data-theme-pref]) .icon-system,
   }
 
   .nav-links a {
-    padding: 6px 8px;
+    padding: 8px 10px;
     font-size: 13.5px;
+    min-height: 36px;
   }
 
   .hero {

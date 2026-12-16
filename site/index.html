@@ -160,7 +160,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=7">
+  <link rel="stylesheet" href="styles.css?v=8">
 </head>
 <body id="top">
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -316,7 +316,7 @@
 <span class="hl-keyword">pub fn</span> <span class="hl-func">slab</span>() -&gt; <span class="hl-type">SlabDef</span> {
     <span class="hl-type">SlabDef</span>::<span class="hl-func">post</span>(<span class="hl-string">"/api/boards/{board_id}/cards"</span>, handle)
         .<span class="hl-func">name</span>(<span class="hl-string">"cards.create_card"</span>)
-        .<span class="hl-func">summary</span>(<span class="hl-string">"Create a card and enqueue watcher notifications atomically"</span>)
+        .<span class="hl-func">summary</span>(<span class="hl-string">"Create a card and enqueue watcher notifications in one transaction"</span>)
 }
 
 <span class="hl-attr">#[derive(Debug, Deserialize)]</span>
@@ -524,7 +524,7 @@
             Layered MVC splits one HTTP request across routes, controllers, models, services, and serializers. One developer can juggle those files in an IDE. Ten coding agents working in parallel collide on <code>routes.rs</code> and <code>models/</code> on every pull request.
           </p>
           <p class="manifesto-body">
-            Slabs organizes your app as Transaction Scripts instead. Each endpoint owns its route, auth guard, raw SQL, response markup, and co-located tests. Adding a feature touches zero existing files. Deleting a feature removes one file cleanly.
+            Slabs organizes your app as Transaction Scripts instead. Each endpoint owns its route, auth guard, raw SQL, response markup, and co-located tests. Adding a feature touches zero existing files. Deleting a feature removes one file.
           </p>
         </div>
 
@@ -540,7 +540,7 @@
             <span class="principle-num">02</span>
             <div>
               <h3>Compile-time discovery</h3>
-              <p><code>slabs-build</code> registers every route, job, and schedule automatically with no central <code>routes.rs</code>.</p>
+              <p><code>slabs-build</code> registers every route, job, and schedule with no central <code>routes.rs</code>.</p>
             </div>
           </li>
           <li>
@@ -561,7 +561,7 @@
             <span class="principle-num">05</span>
             <div>
               <h3>Fail at compile or boot time</h3>
-              <p><code>unsafe_code = "forbid"</code>, strict Clippy lints, static security scans, and production boot checks stop bad deploys early.</p>
+              <p><code>unsafe_code = "forbid"</code>, strict Clippy lints, static security scans, and production boot checks stop bad deploys before traffic hits.</p>
             </div>
           </li>
           <li>
@@ -617,7 +617,7 @@
           <article class="cap-item">
             <h3>SQLite WAL split pools</h3>
             <p>
-              Sixteen concurrent read connections, one serialized <code>BEGIN IMMEDIATE</code> writer, and an off-path background WAL checkpointer. Offline SQL bind validation, <code>--strict-explain</code> query-plan gates, FTS5 search, TTL cache, and UTC migrations ship ready to use.
+              Sixteen concurrent read connections, one serialized <code>BEGIN IMMEDIATE</code> writer, and an off-path background WAL checkpointer. Offline SQL bind validation, <code>--strict-explain</code> query-plan gates, FTS5 search, TTL cache, and UTC migrations are built in.
             </p>
           </article>
 
@@ -638,7 +638,7 @@
           <article class="cap-item">
             <h3>Built-in ops and deploys</h3>
             <p>
-              Active <code>slabs_incidents</code> inbox with ready-to-paste regression test skeletons, per-route <code>p50</code>, <code>p95</code>, and <code>p99</code> latency metrics, automatic hourly housekeeping, and single-writer deploy templates for Kamal 2, Fly.io, and bare Linux VPS hosts.
+              Active <code>slabs_incidents</code> inbox with ready-to-paste regression test skeletons, per-route <code>p50</code>, <code>p95</code>, and <code>p99</code> latency metrics, hourly housekeeping, and single-writer deploy templates for Kamal 2, Fly.io, and bare Linux VPS hosts.
             </p>
           </article>
 
@@ -668,7 +668,7 @@
               <span class="example-stats">57 slabs, 3 jobs</span>
             </div>
             <p>
-              Single-tenant uptime monitor and public status page with HTTP, SMTP, and MCP probes, 30-day uptime rollups, RSS and Statuspage JSON feeds, recovery debounce, auto-advancing maintenance, multi-service incident timelines, and passwordless sign-in.
+              Single-tenant uptime monitor and status page with HTTP, SMTP, and MCP probes, 30-day uptime bars, RSS and Statuspage JSON feeds, recovery debounce, auto-advancing maintenance, and passwordless sign-in.
             </p>
             <div class="example-links">
               <a href="https://beaconprobes.com/">Live app</a>
@@ -778,7 +778,7 @@
           <div>
             <h3>Separate from Tokio's <code>slab</code></h3>
             <p>
-              Slabs (<code>slabs-framework</code> and <code>slabs-cli</code> on crates.io) is a full-stack web framework. It has no relation to Tokio's <code>slab</code> memory data structure crate.
+              Slabs, published as <code>slabs-framework</code> and <code>slabs-cli</code> on crates.io, is a full-stack web framework. It has no relation to Tokio's <code>slab</code> memory data structure crate.
             </p>
           </div>
           <div>
@@ -790,7 +790,7 @@
           <div>
             <h3>Free and MIT licensed</h3>
             <p>
-              All 16 workspace crates, <code>slabs-cli</code>, eight bundled agent skills, and all four reference apps are MIT licensed with no paid tiers.
+              All 16 workspace crates, <code>slabs-cli</code>, and eight bundled agent skills use the MIT license with no paid tiers. Each reference app carries its own license file.
             </p>
           </div>
         </div>
@@ -804,7 +804,7 @@
         <img class="footer-mark" src="assets/slabs-mark.svg" alt="Slabs mark" width="30" height="30">
         <div>
           <p class="footer-brand-title">Slabs</p>
-          <p class="footer-brand-meta">Full-stack Rust web framework (v0.21.5). Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
+          <p class="footer-brand-meta">Full-stack Rust web framework, v0.21.5. Released under the <a href="https://github.com/slabsframework/slabs/blob/main/LICENSE">MIT License</a>.</p>
         </div>
       </div>
 
