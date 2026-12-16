@@ -1,8 +1,8 @@
 # Introduction
 
-Slabs (`slabs-framework` on crates.io, CLI `slabs-cli`) is an MIT-licensed, full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4. Each HTTP endpoint and background job lives in one Transaction Script file discovered at compile time. Humans and parallel coding agents ship in the same repository without merge conflicts or Node.js.
+Slabs, published as `slabs-framework` and `slabs-cli` on crates.io, is an MIT-licensed full-stack Rust web framework built on Axum 0.8, SQLx, SQLite WAL, Maud, HTMX 2, and standalone Tailwind CSS v4. Each HTTP endpoint and background job lives in one Transaction Script file discovered at compile time. Humans and parallel coding agents ship in the same repository without merge conflicts or Node.js.
 
-This documentation covers Slabs `v0.21.5` (Rust MSRV `1.94`). Slabs (`slabsframework/slabs`) is a web framework and is separate from Tokio's low-level `slab` memory data structure crate.
+This documentation covers Slabs `v0.21.5` on Rust `1.94` and newer. Slabs at `slabsframework/slabs` is a web framework and is separate from Tokio's low-level `slab` memory data structure crate.
 
 ## Install and start
 
@@ -23,7 +23,7 @@ slabs dev
 - Read [Anatomy of a Slabs application](getting-started/anatomy.md) to see what `slabs new app` generates.
 - Read [Architectural principles](architecture/principles.md) for the eight engineering rules behind the framework.
 - Follow [Create a store](tutorials/create-a-store.md) to build a complete app with auth, wishlists, reviews, and background jobs.
-- Browse the four standalone reference apps (Beacon Probes, Campfire, Fizzy, and Writebook) at [slabsframework/reference-apps](https://github.com/slabsframework/reference-apps).
+- Browse the four standalone reference apps, Beacon Probes, Campfire, Fizzy, and Writebook, at [slabsframework/reference-apps](https://github.com/slabsframework/reference-apps).
 
 ## Version, source, and offline docs
 

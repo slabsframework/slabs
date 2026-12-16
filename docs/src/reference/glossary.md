@@ -13,7 +13,7 @@ Core Slabs terms.
 | Housekeeping | Automatic hourly background loop spawned by `SlabsApp::serve` sweeping expired sessions, magic links, cache rows, idempotency keys, old completed jobs, stale incidents, and stale `bug_report` blobs. |
 | Idiomorph | HTMX DOM-morphing extension (`hx-swap="morph:innerHTML"`) that patches changed nodes without losing focus or scroll position. |
 | Job | Background file at `jobs/<name>.rs` exporting `pub fn job() -> JobDef` (and optional `pub fn schedule() -> ScheduleDef`), stored in `slabs_jobs`. |
-| Magic link | Single-use 6-digit numeric sign-in code (`000000`–`999999`) stored as a keyed HMAC bound to `(email, purpose)` in `slabs_magic_links` and consumed via `DELETE ... RETURNING`. |
+| Magic link | Single-use 6-digit numeric sign-in code from `000000` to `999999`, stored as a keyed HMAC bound to `(email, purpose)` in `slabs_magic_links` and consumed via `DELETE ... RETURNING`. |
 | Manifest | Deterministic JSON summary of registered routes and jobs (`GET /_slabs/manifest` in dev/test, `slabs manifest` on CLI). |
 | Outbox | `slabs_mail_outbox` and `slabs_webhook_deliveries` SQLite tables storing emails and signed webhooks for inspection in dev (`GET /_slabs/mail`) and tests. |
 | Prefixed ULID | Lowercase 26-character Crockford Base32 ULID prefixed with a short entity tag (such as `usr_01j...`, `job_01j...`, `req_01j...`) from `slabs::id::new(prefix)`. |

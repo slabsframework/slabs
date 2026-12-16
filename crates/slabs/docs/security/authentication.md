@@ -80,7 +80,7 @@ During sign-in, use `ctx.auth.verify_password_constant_time(&input.password, sto
 
 ## Single-use 6-digit magic links
 
-`issue_magic_link(email, purpose, ttl_minutes)` creates a cryptographically uniform 6-digit numeric code (`000000`–`999999`) for Gmail's copy-code summary card and mobile OTP autofill, and stores only a domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
+`issue_magic_link(email, purpose, ttl_minutes)` creates a cryptographically uniform 6-digit numeric code from `000000` to `999999` for Gmail's copy-code summary card and mobile OTP autofill, and stores only a domain-separated HMAC bound to `(email, purpose)` in `slabs_magic_links`:
 
 ```rust
 // Issue

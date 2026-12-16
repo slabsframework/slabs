@@ -40,7 +40,7 @@ slabs deploy init --target fly     # writes fly.toml and .github/workflows/deplo
 slabs deploy init --target vps     # writes deploy/Caddyfile and systemd unit
 ```
 
-Pass `--force` to overwrite existing files, or `--app <name>` to override the `Cargo.toml` package name. For `--target fly`, underscores convert to dashes (for example `demo_app` becomes `demo-app`), and `--app` values containing underscores are rejected.
+Pass `--force` to overwrite existing files, or `--app <name>` to override the `Cargo.toml` package name. For `--target fly`, underscores convert to dashes, so `demo_app` becomes `demo-app`, and `--app` values containing underscores are rejected.
 
 Each template sets `SLABS_ENV=production`, `SLABS_TRUST_PROXY=true`, `/health/ready` checks, a 20-second `SIGTERM` drain, and single-writer SQLite rollout rules:
 
