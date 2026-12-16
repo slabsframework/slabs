@@ -1,6 +1,6 @@
 # CLI commands and environment variables
 
-Reference for every `slabs` CLI subcommand, flag, and `SLABS_*` environment variable in Slabs `v0.21.5`.
+Reference for every `slabs` CLI subcommand, flag, and `SLABS_*` environment variable in Slabs `v0.22.0`.
 
 Pass `--app-dir <PATH>` before any subcommand to target another directory (defaults to `.`), or run directly from the workspace with `mise exec -- cargo run -p slabs-cli -- <subcommand>`.
 

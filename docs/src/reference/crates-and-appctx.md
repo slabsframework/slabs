@@ -1,6 +1,6 @@
 # Workspace crates and `AppCtx` fields
 
-Reference for all 16 crates in Slabs `v0.21.5`, every field on `AppCtx`, and every export in `slabs::prelude::*`.
+Reference for all 16 crates in Slabs `v0.22.0`, every field on `AppCtx`, and every export in `slabs::prelude::*`.
 
 ## Rustdoc API reference
 
@@ -83,7 +83,7 @@ Enable image resizing with the `images` feature:
 
 ```toml
 [dependencies]
-slabs = { package = "slabs-framework", version = "0.21", features = ["images"] }
+slabs = { package = "slabs-framework", version = "0.22", features = ["images"] }
 ```
 
 This adds `ctx.storage.put_resized_image(filename, data, max_width, max_height)` and `put_resized_image_scoped`, decoding on a blocking thread and storing a PNG.

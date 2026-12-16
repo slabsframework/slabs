@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-16
+
+### Added
+
+- **Markdown plain-text helpers and OOB upserts (`slabs-html`):** Added `html::markdown_to_plain_text`, `html::markdown_excerpt`, and `htmx::oob_upsert` so apps can strip Markdown into plain text or word-boundary excerpts (for RSS feeds, meta descriptions, and FTS5 snippets) and emit idempotent HTMX out-of-band upserts across HTTP and SSE responses without duplicating DOM nodes.
+- **Streaming passive image magic-byte validation (`slabs-storage`):** Added `sniff_image_content_type`, `verify_image_magic_bytes`, `Storage::put_image_stream`, `Storage::put_scoped_image_stream`, and `ScopedStorage::put_image_stream` to validate PNG, JPEG, WebP, and GIF magic bytes while streaming uploads and reject active or spoofed content types.
+- **Unknown `SLABS_*` static scanner rule and Tailwind v4 layer check (`slabs-cli`):** Added `[security]` rule `unknown-slabs-env` to catch references to unregistered `SLABS_*` environment variables at `slabs check` time, and added a `slabs doctor` warning when unlayered component class rules appear alongside `@import "tailwindcss"` in `assets/input.css`.
+
+### Changed
+
+- **Hardened CLI scaffolds and skills (`slabs-cli`, `skills/`):** Updated the `slabs new app` service worker template to await `clients.claim()` inside `waitUntil`, handle offline vendor revalidation without unhandled rejections, render a light/dark offline page, and guard push JSON parsing against arrays. Updated `slabs new bug-report` to delegate image validation to `slabs::storage::verify_image_magic_bytes` and include a referer sanitization regression test. Refreshed bundled `review-slab` and `build-ui/references/forms.md` skills.
+- **Documentation and homepage polish (`docs/`, `site/`, `README.md`):** Clarified `slabs_db::fts5_query` handling for empty vs. quote-only search input, tightened README and guide prose, and updated homepage layout and Beacon Probes example counts (`57 slabs, 4 jobs`).
+
 ## [0.21.5] - 2026-12-16
 
 ### Changed
