@@ -76,6 +76,11 @@ jobs:
 
       - uses: {CI_USES_SETUP_BUILDX}
         if: steps.guard.outputs.skip != 'true'
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Build and push the image
         if: steps.guard.outputs.skip != 'true'
         timeout-minutes: 30

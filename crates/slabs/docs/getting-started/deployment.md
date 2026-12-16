@@ -60,7 +60,7 @@ Measured on 2026-12-07 building Beacon Probes after a `Cargo.lock` change:
 | Fly.io Depot builder | Cancelled while still compiling dependencies at 28 minutes. |
 | GitHub runner + Buildx + GHA cache | About 4 minutes cold, 2 to 7 seconds warm, about 5 minutes end to end. |
 
-`.github/workflows/deploy.yml` runs after `CI` succeeds on `main` (or via manual dispatch), refuses to roll production back to an older commit by checking both `main` HEAD and `flyctl image show` (`git merge-base --is-ancestor`), caches Buildx layers in GHA (~490 MB), tags `registry.fly.io/<app>:<sha>`, passes `SLABS_GIT_SHA`, releases with `--strategy immediate`, and verifies `/health/ready`.
+`.github/workflows/deploy.yml` runs after `CI` succeeds on `main` (or via manual dispatch), refuses to roll production back to an older commit by checking both `main` HEAD and `flyctl image show` (`git merge-base --is-ancestor`), pulls BuildKit and Docker Hub base images through `mirror.gcr.io` to avoid anonymous Docker Hub rate limits on shared GitHub runners, caches Buildx layers in GHA (~490 MB), tags `registry.fly.io/<app>:<sha>`, passes `SLABS_GIT_SHA`, releases with `--strategy immediate`, and verifies `/health/ready`.
 
 Set up the Fly.io app once and save the token as the `FLY_API_TOKEN` repository secret:
 

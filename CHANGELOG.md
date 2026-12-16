@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 
 - **Hardened CLI scaffolds and skills (`slabs-cli`, `skills/`):** Updated the `slabs new app` service worker template to await `clients.claim()` inside `waitUntil`, handle offline vendor revalidation without unhandled rejections, render a light/dark offline page, and guard push JSON parsing against arrays. Updated `slabs new bug-report` to delegate image validation to `slabs::storage::verify_image_magic_bytes` and include a referer sanitization regression test. Refreshed bundled `review-slab` and `build-ui/references/forms.md` skills.
-- **Documentation and homepage polish (`docs/`, `site/`, `README.md`):** Clarified `slabs_db::fts5_query` handling for empty vs. quote-only search input, tightened README and guide prose, and updated homepage layout and Beacon Probes example counts (`57 slabs, 4 jobs`).
+- **Documentation and homepage polish (`docs/`, `site/`, `README.md`):** Clarified `slabs_db::fts5_query` handling for empty vs. quote-only search input, tightened README and guide prose, and updated homepage layout and Beacon Probes example counts (`57 slabs, 3 jobs`).
 
 ## [0.21.5] - 2026-12-16
 

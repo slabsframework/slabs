@@ -9687,47 +9687,85 @@ fn infer_package_name(app_dir: &Path) -> Result<String, Box<dyn std::error::Erro
     Ok(name)
 }
 
-fn list_dir(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Slabs in {}:", app_dir.display());
+struct ListedEntries {
+    slabs: Vec<(String, String, PathBuf)>,
+    jobs: Vec<(String, PathBuf)>,
+}
+
+fn collect_listed_entries(app_dir: &Path) -> Result<ListedEntries, Box<dyn std::error::Error>> {
+    let mut slabs = Vec::new();
     let slabs_dir = app_dir.join("slabs");
     if slabs_dir.is_dir() {
         let mut features: Vec<_> = fs::read_dir(&slabs_dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
+            .filter(|p| {
+                p.is_dir()
+                    && !p.is_symlink()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| !name.starts_with('.') && !name.starts_with('_'))
+            })
             .collect();
         features.sort();
 
         for feat in features {
-            let Some(feat_name) = feat.file_name().map(|n| n.to_string_lossy()) else {
+            let Some(feat_name) = feat.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             let mut files: Vec<_> = fs::read_dir(&feat)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+                .filter(|p| {
+                    p.is_file()
+                        && !p.is_symlink()
+                        && p.extension().and_then(|s| s.to_str()) == Some("rs")
+                })
                 .collect();
             files.sort();
             for file in files {
-                let Some(stem) = file.file_stem().map(|n| n.to_string_lossy()) else {
+                let Some(stem) = file.file_stem().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                println!("  slab  {feat_name}.{stem}  ({})", file.display());
+                if stem == "mod" || stem.starts_with('_') {
+                    continue;
+                }
+                slabs.push((feat_name.to_string(), stem.to_string(), file));
             }
         }
     }
 
+    let mut jobs = Vec::new();
     let jobs_dir = app_dir.join("jobs");
     if jobs_dir.is_dir() {
         let mut files: Vec<_> = fs::read_dir(&jobs_dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+            .filter(|p| {
+                p.is_file()
+                    && !p.is_symlink()
+                    && p.extension().and_then(|s| s.to_str()) == Some("rs")
+            })
             .collect();
         files.sort();
         for file in files {
-            let Some(stem) = file.file_stem().map(|n| n.to_string_lossy()) else {
+            let Some(stem) = file.file_stem().and_then(|n| n.to_str()) else {
                 continue;
             };
-            println!("  job   {stem}  ({})", file.display());
+            if stem == "mod" || stem.starts_with('_') {
+                continue;
+            }
+            jobs.push((stem.to_string(), file));
         }
+    }
+    Ok(ListedEntries { slabs, jobs })
+}
+
+fn list_dir(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Slabs in {}:", app_dir.display());
+    let listed = collect_listed_entries(app_dir)?;
+    for (feat_name, stem, file) in listed.slabs {
+        println!("  slab  {feat_name}.{stem}  ({})", file.display());
+    }
+    for (stem, file) in listed.jobs {
+        println!("  job   {stem}  ({})", file.display());
     }
     Ok(())
 }
@@ -12768,6 +12806,8 @@ ENV SLABS_ENV=development
         assert!(workflow.contains("provenance: false"));
         assert!(workflow.contains("sbom: false"));
         assert!(workflow.contains("run: flyctl auth docker"));
+        assert!(workflow.contains("driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1"));
+        assert!(workflow.contains("mirrors = [\"mirror.gcr.io\"]"));
         assert!(workflow.contains(
             "IMAGE: registry.fly.io/demo-app:${{ github.event.workflow_run.head_sha || github.sha }}"
         ));
@@ -16559,5 +16599,44 @@ unsafe_code = "forbid"
             find_unlayered_tailwind_selectors(no_tailwind),
             Vec::<usize>::new()
         );
+    }
+
+    #[test]
+    fn collect_listed_entries_skips_helpers_mod_and_hidden_dirs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "slabs_list_skips_helpers_{}",
+            slabs_core::id::new("tmp")
+        ));
+        fs::create_dir_all(tmp.join("slabs/rooms")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/_shared")).unwrap();
+        fs::create_dir_all(tmp.join("slabs/.hidden")).unwrap();
+        fs::create_dir_all(tmp.join("jobs")).unwrap();
+
+        fs::write(tmp.join("slabs/_layout.rs"), "").unwrap();
+        fs::write(tmp.join("slabs/rooms/create_room.rs"), "").unwrap();
+        fs::write(tmp.join("slabs/rooms/_helpers.rs"), "").unwrap();
+        fs::write(tmp.join("slabs/rooms/_state.rs"), "").unwrap();
+        fs::write(tmp.join("slabs/rooms/mod.rs"), "").unwrap();
+        fs::write(tmp.join("slabs/_shared/ignored.rs"), "").unwrap();
+        fs::write(tmp.join("slabs/.hidden/ignored.rs"), "").unwrap();
+        fs::write(tmp.join("jobs/cleanup.rs"), "").unwrap();
+        fs::write(tmp.join("jobs/_helpers.rs"), "").unwrap();
+        fs::write(tmp.join("jobs/mod.rs"), "").unwrap();
+
+        let listed = collect_listed_entries(&tmp).unwrap();
+        let slab_keys: Vec<(String, String)> = listed
+            .slabs
+            .into_iter()
+            .map(|(feat, stem, _)| (feat, stem))
+            .collect();
+        let job_names: Vec<String> = listed.jobs.into_iter().map(|(stem, _)| stem).collect();
+
+        assert_eq!(
+            slab_keys,
+            vec![("rooms".to_string(), "create_room".to_string())]
+        );
+        assert_eq!(job_names, vec!["cleanup".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
