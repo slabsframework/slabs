@@ -105,6 +105,63 @@ type HmacSha256 = Hmac<Sha256>;
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 10 * 1024 * 1024;
 
 const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
+const IMAGE_MAGIC_HEADER_BYTES: usize = 12;
+
+/// Detect a passive raster image MIME type from leading magic bytes.
+///
+/// Recognizes PNG, JPEG, GIF (`GIF87a` / `GIF89a`), and WebP (`RIFF....WEBP`) from the first 12
+/// bytes of a payload. Returns `None` for active formats (such as SVG or HTML) and unknown bytes.
+#[must_use]
+pub fn sniff_image_content_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= IMAGE_MAGIC_HEADER_BYTES
+        && bytes.starts_with(b"RIFF")
+        && bytes.get(8..12) == Some(b"WEBP")
+    {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Verify that `bytes` match a passive raster image `content_type` (`image/png`, `image/jpeg`,
+/// `image/gif`, or `image/webp`) by inspecting its leading magic bytes.
+///
+/// Returns the canonical MIME type on success, or [`SlabError::BadRequest`] when `content_type` is
+/// not a supported raster image type or the payload header does not match.
+pub fn verify_image_magic_bytes(content_type: &str, bytes: &[u8]) -> SlabResult<&'static str> {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let expected = match essence.as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        _ => {
+            return Err(SlabError::bad_request(
+                "unsupported image type; allowed formats are PNG, JPEG, GIF, and WebP",
+            ));
+        }
+    };
+    let sniffed = sniff_image_content_type(bytes).ok_or_else(|| {
+        SlabError::bad_request("upload contents do not match a valid PNG, JPEG, GIF, or WebP image")
+    })?;
+    if sniffed != expected {
+        return Err(SlabError::bad_request(format!(
+            "upload contents ({sniffed}) do not match declared content type ({expected})"
+        )));
+    }
+    Ok(expected)
+}
 
 #[cfg(feature = "images")]
 const IMAGE_DECODE_CONCURRENCY: usize = 4;
@@ -545,7 +602,7 @@ impl Storage {
         S: Stream<Item = Result<Bytes, E>> + Unpin,
         E: fmt::Display,
     {
-        self.put_stream_with_scope(None, filename, content_type, stream)
+        self.put_stream_with_scope(None, filename, content_type, false, stream)
             .await
     }
 
@@ -566,7 +623,46 @@ impl Storage {
         E: fmt::Display,
     {
         let trimmed = validate_scope(scope)?;
-        self.put_stream_with_scope(Some(trimmed), filename, content_type, stream)
+        self.put_stream_with_scope(Some(trimmed), filename, content_type, false, stream)
+            .await
+    }
+
+    /// Stream a passive raster image (`image/png`, `image/jpeg`, `image/gif`, or `image/webp`) into
+    /// the configured backend with `scope = None`, verifying the leading magic bytes while
+    /// streaming.
+    ///
+    /// Rejects active formats (such as SVG or HTML) and spoofed `Content-Type` headers before
+    /// inserting a `slabs_blobs` row, cleaning up any temporary file on mismatch. When
+    /// `content_type` is `None`, persists the sniffed canonical MIME type.
+    pub async fn put_image_stream<S, E>(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        self.put_stream_with_scope(None, filename, content_type, true, stream)
+            .await
+    }
+
+    /// Stream a passive raster image tagged with an explicit isolation `scope`, verifying its
+    /// leading magic bytes identically to [`Storage::put_image_stream`].
+    pub async fn put_scoped_image_stream<S, E>(
+        &self,
+        scope: &str,
+        filename: &str,
+        content_type: Option<&str>,
+        stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        let trimmed = validate_scope(scope)?;
+        self.put_stream_with_scope(Some(trimmed), filename, content_type, true, stream)
             .await
     }
 
@@ -575,6 +671,7 @@ impl Storage {
         scope: Option<&str>,
         filename: &str,
         content_type: Option<&str>,
+        verify_image: bool,
         mut stream: S,
     ) -> SlabResult<BlobMeta>
     where
@@ -584,11 +681,12 @@ impl Storage {
         let blob_id = id::new("blb");
         let clean_name = clean_filename(filename);
 
-        if let Some(ct) = content_type {
+        let declared_ct = content_type.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(ct) = declared_ct {
             validate_content_type(ct)?;
         }
 
-        let resolved_ct = content_type.filter(|s| !s.is_empty()).map_or_else(
+        let mut resolved_ct = declared_ct.map_or_else(
             || {
                 mime_guess::from_path(&clean_name)
                     .first_or_octet_stream()
@@ -598,7 +696,21 @@ impl Storage {
         );
         validate_content_type(&resolved_ct)?;
 
+        let mut header_buf = [0u8; IMAGE_MAGIC_HEADER_BYTES];
+        let mut header_len: usize = 0;
+        let mut image_verified = !verify_image;
         let mut local_written_path: Option<PathBuf> = None;
+
+        let check_image_header = |buf: &[u8]| -> SlabResult<&'static str> {
+            match declared_ct {
+                Some(ct) => verify_image_magic_bytes(ct, buf),
+                None => sniff_image_content_type(buf).ok_or_else(|| {
+                    SlabError::bad_request(
+                        "upload contents do not match a valid PNG, JPEG, GIF, or WebP image",
+                    )
+                }),
+            }
+        };
 
         let (total_bytes, checksum_sha256, storage_key) = match &self.backend {
             StorageBackend::Local { root_dir } => {
@@ -645,6 +757,26 @@ impl Storage {
                     }
 
                     if !chunk.is_empty() {
+                        if !image_verified && header_len < IMAGE_MAGIC_HEADER_BYTES {
+                            let take = (IMAGE_MAGIC_HEADER_BYTES - header_len).min(chunk.len());
+                            header_buf[header_len..header_len + take]
+                                .copy_from_slice(&chunk[..take]);
+                            header_len += take;
+                            if header_len == IMAGE_MAGIC_HEADER_BYTES {
+                                match check_image_header(&header_buf[..header_len]) {
+                                    Ok(canonical) => {
+                                        resolved_ct = canonical.to_string();
+                                        image_verified = true;
+                                    }
+                                    Err(err) => {
+                                        drop(file);
+                                        let _ = fs::remove_file(&tmp_path).await;
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        }
+
                         if let Err(e) = file.write_all(&chunk).await {
                             drop(file);
                             let _ = fs::remove_file(&tmp_path).await;
@@ -652,6 +784,19 @@ impl Storage {
                         }
                         hasher.update(&chunk);
                         total_bytes = next_total;
+                    }
+                }
+
+                if !image_verified {
+                    match check_image_header(&header_buf[..header_len]) {
+                        Ok(canonical) => {
+                            resolved_ct = canonical.to_string();
+                        }
+                        Err(err) => {
+                            drop(file);
+                            let _ = fs::remove_file(&tmp_path).await;
+                            return Err(err);
+                        }
                     }
                 }
 
@@ -715,10 +860,25 @@ impl Storage {
                         )));
                     }
                     if !chunk.is_empty() {
+                        if !image_verified && header_len < IMAGE_MAGIC_HEADER_BYTES {
+                            let take = (IMAGE_MAGIC_HEADER_BYTES - header_len).min(chunk.len());
+                            header_buf[header_len..header_len + take]
+                                .copy_from_slice(&chunk[..take]);
+                            header_len += take;
+                            if header_len == IMAGE_MAGIC_HEADER_BYTES {
+                                resolved_ct =
+                                    check_image_header(&header_buf[..header_len])?.to_string();
+                                image_verified = true;
+                            }
+                        }
                         buf.extend_from_slice(&chunk);
                         hasher.update(&chunk);
                         total_bytes = next_total;
                     }
+                }
+
+                if !image_verified {
+                    resolved_ct = check_image_header(&header_buf[..header_len])?.to_string();
                 }
 
                 let checksum_sha256 = hex::encode(hasher.finalize());
@@ -1464,6 +1624,23 @@ impl ScopedStorage {
             .await
     }
 
+    /// Stream a passive raster image into the backend tagged with this handle's `scope`, verifying
+    /// its leading magic bytes while streaming.
+    pub async fn put_image_stream<S, E>(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        stream: S,
+    ) -> SlabResult<BlobMeta>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: fmt::Display,
+    {
+        self.storage
+            .put_scoped_image_stream(&self.scope, filename, content_type, stream)
+            .await
+    }
+
     /// Decode, resize, and store an uploaded image tagged with this handle's `scope`.
     #[cfg(feature = "images")]
     pub async fn put_resized_image(
@@ -1623,6 +1800,82 @@ mod tests {
         assert!(validate_storage_key("AB/blb_01j9xyz123").is_err());
         assert!(validate_storage_key("ab/not_a_blob").is_err());
         assert!(validate_storage_key("ab/blb_").is_err());
+    }
+
+    #[test]
+    fn sniff_and_verify_image_magic_bytes_accepts_raster_and_rejects_spoofed_payloads() {
+        assert_eq!(
+            sniff_image_content_type(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_content_type(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_content_type(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(
+            sniff_image_content_type(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_image_content_type(b"<svg><script/></svg>"), None);
+
+        assert_eq!(
+            verify_image_magic_bytes("image/jpg", &[0xFF, 0xD8, 0xFF, 0xE1]).unwrap(),
+            "image/jpeg"
+        );
+        assert!(verify_image_magic_bytes("image/png", b"<svg>bad</svg>").is_err());
+        assert!(verify_image_magic_bytes("image/svg+xml", b"<svg/>").is_err());
+        assert!(verify_image_magic_bytes("image/png", &[0xFF, 0xD8, 0xFF, 0xE0]).is_err());
+    }
+
+    #[tokio::test]
+    async fn put_image_stream_verifies_magic_bytes_across_chunks_and_cleans_up_on_spoof() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+
+        let root_dir = std::env::temp_dir().join(format!("slabs_img_stream_{}", id::new("tst")));
+        let storage = Storage::new(db.clone(), root_dir.clone());
+
+        // Valid WebP split into small 3-byte chunks succeeds and sniffs canonical MIME when omitted.
+        let webp_chunks = stream::iter(
+            b"RIFF\x24\x00\x00\x00WEBPVP8 "
+                .chunks(3)
+                .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+                .collect::<Vec<_>>(),
+        );
+        let meta = storage
+            .put_image_stream("photo.bin", None, webp_chunks)
+            .await
+            .unwrap();
+        assert_eq!(meta.content_type, "image/webp");
+
+        // Spoofed SVG declared as image/png is rejected without inserting a DB row or leaving temp files.
+        let spoof_chunks = stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(
+                b"<svg xmlns='http://www.w3.org/2000/svg'>",
+            )),
+            Ok::<_, std::io::Error>(Bytes::from_static(b"<script>alert(1)</script></svg>")),
+        ]);
+        let err = storage
+            .put_scoped_image_stream("pictures", "evil.png", Some("image/png"), spoof_chunks)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM slabs_blobs")
+            .fetch_one(db.reader())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp_"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 
     #[tokio::test]

@@ -274,7 +274,10 @@ CREATE INDEX IF NOT EXISTS idx_slabs_incidents_last_seen
 /// Splits on whitespace, strips `"` and ASCII control characters (including `\0`), caps
 /// each token to 64 characters, keeps at most 16 tokens, wraps each remaining token as
 /// `"token"*`, and joins them with `AND`.
-/// Returns `None` when the input contains no non-empty tokens after sanitization.
+/// Returns `None` when the input contains no non-empty tokens after sanitization (for example
+/// blank strings or quote-only strings like `"""`). Callers should branch on `!raw.trim().is_empty()`
+/// first so non-empty inputs that yield `None` return zero matches instead of falling back to an
+/// unfiltered query.
 #[must_use]
 pub fn fts5_query(raw: &str) -> Option<String> {
     let terms: Vec<String> = raw

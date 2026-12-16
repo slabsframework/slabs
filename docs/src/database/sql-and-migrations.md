@@ -105,7 +105,7 @@ if let Some(expr) = slabs::db::fts5_query(user_input) {
 }
 ```
 
-`fts5_query` strips quotes and control characters, splits on whitespace, caps at 16 tokens of 64 chars, quotes each as `"token"*`, and joins them with `AND`. Blank input returns `None`.
+`fts5_query` strips quotes and control characters, splits on whitespace, caps at 16 tokens of 64 chars, quotes each as `"token"*`, and joins them with `AND`. Blank input and quote-only input such as `"""` return `None`. Branch on `!user_input.trim().is_empty()` first so a non-empty query that produces `None` returns zero rows instead of falling back to an unfiltered list.
 
 ## Multi-database adapter boundary
 

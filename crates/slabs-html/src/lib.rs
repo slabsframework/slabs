@@ -23,7 +23,7 @@
 //! - [`redirect_external`] emits an explicit `303 See Other` redirect (with `X-Robots-Tag: noindex, nofollow`) to an `http://` or `https://` URL.
 //! - [`htmx::with_trigger`] attaches an `HX-Trigger` client event header to a fragment.
 //! - [`htmx::action_token_headers`] formats an `hx-headers` JSON object carrying [`ACTION_TOKEN_HEADER`] (`"x-csrf-token"`) for `hx-delete` / `hx-put` / `hx-patch` requests.
-//! - [`htmx::oob`], [`htmx::oob_replace`], and [`htmx::oob_delete`] wrap sanitized out-of-band DOM swaps.
+//! - [`htmx::oob`], [`htmx::oob_replace`], [`htmx::oob_delete`], and [`htmx::oob_upsert`] wrap sanitized out-of-band DOM swaps.
 //! - [`htmx::is_htmx`] and [`htmx::wants_json`] inspect `HX-Request` and `Accept` headers.
 //!
 //! # CSRF protection
@@ -504,6 +504,21 @@ pub mod htmx {
         let clean_id = sanitize_dom_id(target_id);
         html! {
             div hx-swap-oob=(format!("outerHTML:#{clean_id}")) { (PreEscaped(inner.into_string())) }
+        }
+    }
+
+    /// Emit an idempotent HTMX out-of-band insert that deletes any existing `item_id` element
+    /// before inserting `inner` into `container_id` using `swap`.
+    ///
+    /// Use this when the same item fragment can arrive from both an HTTP form response and an
+    /// SSE broadcast (for example `htmx::oob_upsert("col-triage-cards", &card_dom_id, "afterbegin", card_html)`),
+    /// preventing duplicate DOM nodes with identical IDs.
+    pub fn oob_upsert(container_id: &str, item_id: &str, swap: &str, inner: Markup) -> Markup {
+        let delete = oob_delete(item_id);
+        let insert = oob(container_id, swap, inner);
+        html! {
+            (delete)
+            (insert)
         }
     }
 
@@ -1495,6 +1510,114 @@ pub fn render_markdown(input: &str) -> Markup {
     PreEscaped(html_out)
 }
 
+/// Convert `CommonMark` and GitHub-flavored Markdown into collapsed plain text.
+///
+/// Drops raw HTML blocks and inline HTML tags, preserves visible text, inline code, and image alt
+/// text, separates adjacent blocks and table cells with single spaces, and collapses runs of
+/// whitespace. Use this for RSS item descriptions, `<meta name="description">` tags, and search
+/// snippets so raw Markdown syntax does not leak into plain-text surfaces.
+#[must_use]
+pub fn markdown_to_plain_text(input: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, TagEnd};
+
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+
+    let mut out = String::with_capacity(input.len());
+    let mut needs_space = false;
+
+    let push_collapsed = |out: &mut String, needs_space: &mut bool, text: &str| {
+        for ch in text.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                if !out.is_empty() {
+                    *needs_space = true;
+                }
+            } else {
+                if *needs_space && !out.is_empty() {
+                    out.push(' ');
+                    *needs_space = false;
+                }
+                out.push(ch);
+            }
+        }
+    };
+
+    for event in Parser::new_ext(input, options) {
+        match event {
+            Event::Text(text) | Event::Code(text) => {
+                push_collapsed(&mut out, &mut needs_space, &text);
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::CodeBlock
+                | TagEnd::Item
+                | TagEnd::TableRow
+                | TagEnd::TableCell,
+            ) => {
+                if !out.is_empty() {
+                    needs_space = true;
+                }
+            }
+            Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::Start(_)
+            | Event::End(_)
+            | Event::FootnoteReference(_)
+            | Event::TaskListMarker(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_) => {}
+        }
+    }
+
+    out
+}
+
+/// Convert Markdown into a plain-text excerpt truncated to at most `max_chars` Unicode scalar values.
+///
+/// Truncates on a word boundary when possible and appends `"..."` when shortened. Returns an empty
+/// string when `max_chars == 0` or the input has no visible text.
+#[must_use]
+pub fn markdown_excerpt(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let plain = markdown_to_plain_text(input);
+    if plain.chars().count() <= max_chars {
+        return plain;
+    }
+    if max_chars <= 3 {
+        return plain.chars().take(max_chars).collect();
+    }
+    let budget = max_chars - 3;
+    let slice: String = plain.chars().take(budget).collect();
+    let ends_on_boundary = plain.chars().nth(budget).is_none_or(char::is_whitespace);
+    let trimmed = if ends_on_boundary {
+        slice.as_str()
+    } else if let Some(last_space) = slice.rfind(' ') {
+        if last_space >= budget / 2 {
+            &slice[..last_space]
+        } else {
+            slice.as_str()
+        }
+    } else {
+        slice.as_str()
+    };
+    let clean =
+        trimmed.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
+    if clean.is_empty() {
+        format!("{}...", slice.trim_end())
+    } else {
+        format!("{clean}...")
+    }
+}
+
 fn sanitize_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1549,6 +1672,46 @@ mod tests {
         let rendered = render_markdown("# Hi {x-init=alert(1)}").into_string();
         assert!(rendered.contains("<h1>Hi {x-init=alert(1)}</h1>"));
         assert!(!rendered.contains("<h1 "));
+    }
+
+    #[test]
+    fn markdown_to_plain_text_strips_syntax_and_html_while_preserving_identifiers() {
+        let md = "# **Checkout** outage\n\n<script>alert(1)</script>\n\nAPI returned `HTTP 502` on `check_monitors`.\n\nSee [status](https://example.com) and ![diagram](https://example.com/a.png).";
+        let plain = markdown_to_plain_text(md);
+        assert_eq!(
+            plain,
+            "Checkout outage API returned HTTP 502 on check_monitors. See status and diagram."
+        );
+        assert!(!plain.contains("**"));
+        assert!(!plain.contains('`'));
+        assert!(!plain.contains("<script>"));
+    }
+
+    #[test]
+    fn markdown_excerpt_truncates_on_word_boundary() {
+        let md = "**Database** failover finished in 42 seconds across all regions.";
+        assert_eq!(markdown_excerpt(md, 32), "Database failover finished in...");
+        assert_eq!(markdown_excerpt(md, 200), markdown_to_plain_text(md));
+        assert_eq!(markdown_excerpt(md, 0), "");
+        assert_eq!(markdown_excerpt(md, 3), "Dat");
+    }
+
+    #[test]
+    fn oob_upsert_emits_delete_before_insert() {
+        let markup = htmx::oob_upsert(
+            "col-triage-cards",
+            "card-42",
+            "afterbegin",
+            html! { article id="card-42" { "Ship" } },
+        )
+        .into_string();
+        let delete_pos = markup
+            .find(r#"<div id="card-42" hx-swap-oob="delete"></div>"#)
+            .expect("delete instruction");
+        let insert_pos = markup
+            .find(r#"hx-swap-oob="afterbegin:#col-triage-cards""#)
+            .expect("insert instruction");
+        assert!(delete_pos < insert_pos);
     }
 
     #[test]
