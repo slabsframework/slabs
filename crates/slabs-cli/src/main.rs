@@ -2178,7 +2178,7 @@ const CI_USES_CHECKOUT: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181
 const CI_USES_RUST_TOOLCHAIN: &str =
     "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable";
 const CI_USES_INSTALL_ACTION: &str =
-    "taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2";
+    "taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3";
 const CI_USES_UPLOAD_ARTIFACT: &str =
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2";
 // The Fly.io deploy workflow that `slabs deploy init --target fly` writes uses

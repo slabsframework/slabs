@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.21.5] - 2026-12-16
+
+### Changed
+
+- `Auth::issue_magic_link` now generates six numeric digits to improve code recognition in Gmail and mobile autofill. Keep codes as strings to preserve leading zeros. The five-attempt limit per 15 minutes is unchanged.
+
 ## [0.21.4] - 2026-12-15
 
 ### Added
