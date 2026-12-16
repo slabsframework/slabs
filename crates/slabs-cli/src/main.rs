@@ -1455,22 +1455,15 @@ fn resolve_attachment_content_type(
 }}
 
 fn verify_attachment_magic_bytes(content_type: &str, bytes: &[u8]) -> SlabResult<()> {{
-    let matches = match content_type {{
-        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "image/webp" => {{
-            bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+    if content_type == "text/plain" {{
+        if std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0) {{
+            return Ok(());
         }}
-        "text/plain" => std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0),
-        _ => false,
-    }};
-    if !matches {{
-        return Err(SlabError::bad_request(format!(
-            "attachment contents do not match declared type {{content_type}}"
-        )));
+        return Err(SlabError::bad_request(
+            "attachment contents do not match declared type text/plain",
+        ));
     }}
-    Ok(())
+    slabs::storage::verify_image_magic_bytes(content_type, bytes).map(|_| ())
 }}
 
 fn sanitize_referer_path(headers: &HeaderMap) -> Option<String> {{
@@ -1840,6 +1833,33 @@ mod tests {{
         assert!(verify_attachment_magic_bytes("text/plain", b"error log line\n").is_ok());
         assert!(verify_attachment_magic_bytes("text/plain", b"nul\x00byte").is_err());
         assert!(verify_attachment_magic_bytes("text/plain", &[0xFF, 0xFE]).is_err());
+    }}
+
+    #[test]
+    fn verifies_referer_path_sanitization() {{
+        for unsafe_referer in [
+            "javascript:alert(1)",
+            "//evil.example/phish",
+            "https://evil.example//evil.example/phish",
+            "/settings\\evil",
+            "data:text/html,<script>alert(1)</script>",
+        ] {{
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(header::REFERER, unsafe_referer.parse().unwrap());
+            assert_eq!(sanitize_referer_path(&headers), None);
+        }}
+
+        let mut ok_headers = axum::http::HeaderMap::new();
+        ok_headers.insert(
+            header::REFERER,
+            "https://app.example.com/settings/profile?token=secret"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            sanitize_referer_path(&ok_headers).as_deref(),
+            Some("/settings/profile")
+        );
     }}
 
     #[tokio::test]
@@ -2579,11 +2599,13 @@ self.addEventListener("install", () => {{
 
 self.addEventListener("activate", (event) => {{
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 }});
 
 self.addEventListener("fetch", (event) => {{
@@ -2597,10 +2619,12 @@ self.addEventListener("fetch", (event) => {{
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(req).then((cached) =>
           cached ||
-          fetch(req).then((res) => {{
-            if (res.ok) cache.put(req, res.clone());
-            return res;
-          }})
+          fetch(req)
+            .then((res) => {{
+              if (res.ok) cache.put(req, res.clone());
+              return res;
+            }})
+            .catch(() => new Response("", {{ status: 503 }}))
         )
       )
     );
@@ -2615,7 +2639,11 @@ self.addEventListener("fetch", (event) => {{
             if (res.ok) cache.put(req, res.clone());
             return res;
           }});
-          return cached || network;
+          if (cached) {{
+            event.waitUntil(network.catch(() => {{}}));
+            return cached;
+          }}
+          return network.catch(() => new Response("", {{ status: 503 }}));
         }})
       )
     );
@@ -2625,29 +2653,33 @@ self.addEventListener("fetch", (event) => {{
   if (req.mode === "navigate") {{
     event.respondWith(
       fetch(req).catch(() =>
-        new Response("<h1>Offline</h1><p>Reconnect to continue using {name}.</p>", {{
-          status: 503,
-          headers: {{ "Content-Type": "text/html; charset=utf-8" }},
-        }})
+        new Response(
+          "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Offline · {name}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1.25rem;line-height:1.5\"><h1>You are offline</h1><p>Reconnect to continue using {name}.</p></body></html>",
+          {{
+            status: 503,
+            headers: {{ "Content-Type": "text/html; charset=utf-8" }},
+          }}
+        )
       )
     );
   }}
 }});
 
 self.addEventListener("push", (event) => {{
-  let data = {{ title: "{name}", body: "New update", url: "/" }};
+  const defaults = {{ title: "{name}", body: "New update", url: "/" }};
+  let data = defaults;
   if (event.data) {{
     try {{
       const parsed = event.data.json();
-      if (parsed && typeof parsed === "object") {{
-        data = parsed;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {{
+        data = Object.assign({{}}, defaults, parsed);
       }}
     }} catch (_err) {{
-      data = {{ title: "{name}", body: event.data.text() || "New update", url: "/" }};
+      data = Object.assign({{}}, defaults, {{ body: event.data.text() || defaults.body }});
     }}
   }}
   event.waitUntil(
-    self.registration.showNotification(data.title || "{name}", {{
+    self.registration.showNotification(data.title || defaults.title, {{
       body: data.body || "",
       data: {{ url: data.url || "/" }},
     }})
@@ -6074,6 +6106,32 @@ async fn run_doctor(app_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 &format!("found {}", bombadil_specs.join(", ")),
             );
         }
+
+        // 5h. Tailwind v4 unlayered CSS class rules check
+        let input_css_path = app_dir.join("assets/input.css");
+        if input_css_path.is_file() {
+            let css = fs::read_to_string(&input_css_path).unwrap_or_default();
+            let unlayered = find_unlayered_tailwind_selectors(&css);
+            if unlayered.is_empty() {
+                record(
+                    "PASS",
+                    "tailwind CSS layers",
+                    "no unlayered class rules overriding Tailwind v4 utilities in assets/input.css",
+                );
+            } else {
+                let sample: Vec<String> =
+                    unlayered.iter().take(5).map(|n| format!("L{n}")).collect();
+                record(
+                    "WARN",
+                    "tailwind CSS layers",
+                    &format!(
+                        "assets/input.css has {} unlayered class rule(s) ({}) alongside `@import \"tailwindcss\"`; wrap component rules in `@layer components {{ ... }}` so Tailwind utility classes keep priority",
+                        unlayered.len(),
+                        sample.join(", ")
+                    ),
+                );
+            }
+        }
     }
 
     // 5g. Standalone Bombadil binary availability (optional; used by `slabs verify ui`)
@@ -7174,6 +7232,19 @@ fn scan_rust_file_with_tenancy(
         }
 
         if !in_cfg_test {
+            // Rule 25: Unknown `SLABS_*` env var read in Rust source (`unknown-slabs-env`)
+            for unknown_var in detect_unknown_slabs_env_vars(code_no_comment) {
+                report.findings.push(SecurityFinding {
+                    severity: Severity::Error,
+                    rule: "unknown-slabs-env",
+                    file: path.to_path_buf(),
+                    line: line_no,
+                    message: format!(
+                        "unrecognized `SLABS_*` environment variable `{unknown_var}` will fail production boot; rename app-specific variables with your app prefix or register framework variables in `AppConfig::KNOWN_SLABS_ENV_VARS`"
+                    ),
+                });
+            }
+
             // Rule 7: Master key reuse in inbound webhook HMAC verification
             for hmac_call in [
                 "verify_incoming_hmac_sha256(",
@@ -7676,6 +7747,116 @@ fn scan_junk_drawer_modules(crate_dir: &Path, report: &mut SecurityReport) {
             }
         }
     }
+}
+
+fn detect_unknown_slabs_env_vars(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for needle in ["env::var(", "env::var_os(", "option_env!("] {
+        let mut search = line;
+        while let Some(pos) = search.find(needle) {
+            let after = search[pos + needle.len()..].trim_start();
+            if let Some(rest) = after.strip_prefix('"') {
+                if let Some(end_quote) = rest.find('"') {
+                    let var_name = &rest[..end_quote];
+                    if var_name.starts_with("SLABS_")
+                        && !slabs_core::AppConfig::KNOWN_SLABS_ENV_VARS.contains(&var_name)
+                        && !found.iter().any(|existing| existing == var_name)
+                    {
+                        found.push(var_name.to_string());
+                    }
+                }
+            }
+            search = &search[pos + needle.len()..];
+        }
+    }
+    found
+}
+
+fn find_unlayered_tailwind_selectors(css: &str) -> Vec<usize> {
+    if !css.contains("@import \"tailwindcss\"") && !css.contains("@import 'tailwindcss'") {
+        return Vec::new();
+    }
+
+    let mut flagged = Vec::new();
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    let mut selector_buf = String::new();
+    let mut selector_start_line: Option<usize> = None;
+
+    for (idx, raw_line) in css.lines().enumerate() {
+        let line_no = idx + 1;
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+
+            let ch = raw_line[i..].chars().next().unwrap_or(' ');
+            let ch_len = ch.len_utf8();
+            match ch {
+                '{' => {
+                    if depth == 0 {
+                        let sel = selector_buf.trim();
+                        let is_at_rule = sel.starts_with('@');
+                        let is_theme_root = sel == ".dark"
+                            || sel == "html.dark"
+                            || sel.starts_with("html.dark,")
+                            || sel.starts_with(":root");
+                        let has_class = sel.split(',').any(|part| {
+                            let trimmed = part.trim();
+                            trimmed.as_bytes().windows(2).any(|w| {
+                                w[0] == b'.'
+                                    && (w[1].is_ascii_alphabetic() || w[1] == b'_' || w[1] == b'-')
+                            })
+                        });
+                        if !is_at_rule && !is_theme_root && has_class {
+                            flagged.push(selector_start_line.unwrap_or(line_no));
+                        }
+                        selector_buf.clear();
+                        selector_start_line = None;
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth = (depth - 1).max(0);
+                    if depth == 0 {
+                        selector_buf.clear();
+                        selector_start_line = None;
+                    }
+                }
+                ';' if depth == 0 => {
+                    selector_buf.clear();
+                    selector_start_line = None;
+                }
+                _ => {
+                    if depth == 0 {
+                        if !ch.is_whitespace() && selector_start_line.is_none() {
+                            selector_start_line = Some(line_no);
+                        }
+                        selector_buf.push(ch);
+                    }
+                }
+            }
+            i += ch_len;
+        }
+        if depth == 0 && !selector_buf.is_empty() {
+            selector_buf.push(' ');
+        }
+    }
+
+    flagged
 }
 
 fn normalize_route_for_collision(path: &str) -> String {
@@ -11633,7 +11814,7 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 - Multi-step writes and domain writes paired with jobs or webhooks use `let mut tx = ctx.db.begin().await?;` (`BEGIN IMMEDIATE`), never `ctx.db.pool()` across multiple statements.
 - All SQL uses parameterized binds (`.bind(...)`) with 1:1 `?` placeholder counts and zero `format!(` or `+` concatenation inside `sqlx::query(`, `sqlx::query_as(`, or `sqlx::raw_sql(` (`[sql]` verifies schema, syntax, and `?`/`.bind(...)` counts).
 - Every `sqlx::AssertSqlSafe(` outside `#[cfg(test)]` wraps SQL that the code assembles from fixed fragments, never request data, and carries a `// slabs:allow-dynamic-sql: <reason>` comment on the same or preceding line (`slabs check` reports a missing one as `assert-sql-safe`).
-- FTS5 search queries sanitize user input through `slabs::db::fts5_query`.
+- FTS5 search queries sanitize user input through `slabs::db::fts5_query` and branch on `!q.trim().is_empty()` first so quote-only input (`"""`) returning `None` yields zero hits instead of an unfiltered list.
 - `ctx.mail.send(...)` is not called inside a `tx` block with the expectation of rollback; atomic mail delivery enqueues a job via `ctx.jobs.enqueue_in_tx(&mut tx, ...)`.
 - Static read queries avoid unindexed full-table scans (`slabs check --explain` or `--strict-explain`), and any intentional table scan carries `// slabs:allow-scan: <reason>` on the same or preceding line.
 - Domain-only `schema.sql` matches the latest SQL in `migrations/` (zero `[SCHEMA]` drift errors).
@@ -11642,7 +11823,8 @@ Inspect every added or modified file in `slabs/` and `jobs/` against this checkl
 
 - Every slab either calls `ctx.auth.require_session`, `require_admin`, `require_auth`, or `require_write_auth` on line 1 of `handle` or explicitly declares `.public()` on `SlabDef` (enforced as a hard `missing-auth-guard` error by `slabs check`). Protected slabs verify resource ownership or tenant scoping against `session.user_id`; review every `possible-idor` warning from `[security]` and add `// slabs:allow-unscoped: <reason>` only for genuinely public or shared resources.
 - Auth, magic-link, and expensive endpoints call `ctx.rate_limit.check_in(namespace, key, max, window_secs)?` with isolated namespaces per route family.
-- Upload and webhook slabs set explicit `.max_body_bytes(...)` limits and stream large blobs via `ctx.storage.put_stream(...)` / `get_stream(...)` instead of buffering entire payloads in RAM.
+- Upload and webhook slabs set explicit `.max_body_bytes(...)` limits and stream large blobs via `ctx.storage.put_stream(...)` / `get_stream(...)` instead of buffering entire payloads in RAM. Raster image upload slabs use `ctx.storage.put_image_stream(...)` / `put_scoped_image_stream(...)` or `slabs::storage::verify_image_magic_bytes(...)` so spoofed SVGs and HTML files cannot pass as images.
+- App-specific environment variables use an app prefix (`MYAPP_*`), never `SLABS_*` (enforced by `unknown-slabs-env` in `[security]` and boot validation).
 - State-changing endpoints rely on the Slabs Fetch Metadata and `Origin` CSRF checks. Only endpoints that authenticate a non-browser caller another way, such as signed inbound webhooks, declare `.skip_csrf()`.
 - Slabs that delete data or change permissions verify an action token. Examples are account or organization deletion, member removal, role changes, and ownership transfer. Confirming POST forms render `html::action_token(&ctx.auth, &session.id, &Method::POST, path)` in a hidden `csrf_token` field and verify with `html::verify_action_token(&ctx.auth, &session.id, &Method::POST, uri.path(), &input.csrf_token)?`; `hx-delete` / `hx-put` / `hx-patch` buttons pass `htmx::action_token_headers(&ctx.auth, &session.id, &Method::DELETE, path)` in `hx-headers` and verify with `html::verify_action_token_header(&ctx.auth, &session.id, &Method::DELETE, uri.path(), &headers)?`. In `slabs manifest`, each of these slabs shows `(csrf_token)` next to its auth guard.
 - User-authored Markdown is rendered with `html::render_markdown(&text)` rather than `PreEscaped(`. Any legitimate `PreEscaped(` outside `#[cfg(test)]` has a justifying `// slabs:allow-raw-html: <reason>` comment on the same or preceding line.
@@ -12737,7 +12919,7 @@ ENV SLABS_ENV=development
         assert!(bug_slab.contains("const RATE_LIMIT_WINDOW_SECS: u64 = 900;"));
         assert!(bug_slab.contains("const MAX_BUG_STORAGE_BYTES: i64 = 250 * 1024 * 1024;"));
         assert!(bug_slab.contains("fn verify_attachment_magic_bytes("));
-        assert!(bug_slab.contains("bytes.get(8..12) == Some(b\"WEBP\")"));
+        assert!(bug_slab.contains("slabs::storage::verify_image_magic_bytes(content_type, bytes)"));
         let bug_slab_prod = bug_slab.split("#[cfg(test)]").next().unwrap_or("");
         assert!(!bug_slab_prod.contains("video/mp4"));
         assert!(!bug_slab_prod.contains("video/webm"));
@@ -12753,6 +12935,7 @@ ENV SLABS_ENV=development
         assert!(bug_slab.contains("user_bug_report"));
         assert!(bug_slab.contains("pub fn bug_report_form(source_file: &str) -> Markup"));
         assert!(bug_slab.contains("fn verifies_attachment_magic_bytes()"));
+        assert!(bug_slab.contains("fn verifies_referer_path_sanitization()"));
         assert!(bug_slab.contains("async fn rejects_spoofed_magic_bytes_and_video_attachments()"));
         assert!(bug_slab.contains("async fn enforces_attachment_size_caps()"));
         assert!(bug_slab.contains("async fn enforces_rate_limit()"));
@@ -12829,6 +13012,9 @@ ENV SLABS_ENV=development
         assert!(sw.contains("url.origin !== self.location.origin"));
         assert!(sw.contains("try {"));
         assert!(sw.contains("resolved.origin === self.location.origin"));
+        assert!(sw.contains(".then(() => self.clients.claim())"));
+        assert!(sw.contains("event.waitUntil(network.catch(() => {}))"));
+        assert!(sw.contains("!Array.isArray(parsed)"));
 
         let png_icon = fs::read(app_dir.join("assets/icon-512.png")).unwrap();
         assert!(png_icon.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -16315,5 +16501,63 @@ unsafe_code = "forbid"
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_unknown_slabs_env_vars_flags_unregistered_names_and_allows_known() {
+        assert_eq!(
+            detect_unknown_slabs_env_vars(r#"std::env::var("SLABS_INBOUND_WEBHOOK_SECRET")"#),
+            vec!["SLABS_INBOUND_WEBHOOK_SECRET".to_string()]
+        );
+        assert_eq!(
+            detect_unknown_slabs_env_vars(r#"env::var_os("SLABS_TYPO_FLAG")"#),
+            vec!["SLABS_TYPO_FLAG".to_string()]
+        );
+        assert_eq!(
+            detect_unknown_slabs_env_vars(r#"option_env!("SLABS_UNKNOWN_BUILD")"#),
+            vec!["SLABS_UNKNOWN_BUILD".to_string()]
+        );
+        assert_eq!(
+            detect_unknown_slabs_env_vars(r#"std::env::var("SLABS_PUBLIC_URL")"#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            detect_unknown_slabs_env_vars(r#"std::env::var("FIZZY_INBOUND_WEBHOOK_SECRET")"#),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn find_unlayered_tailwind_selectors_flags_only_unlayered_class_rules() {
+        let layered = r#"
+@import "tailwindcss";
+:root { --accent: #000; }
+[x-cloak] { display: none !important; }
+@layer components {
+  .wb-panel { padding: 1rem; }
+}
+"#;
+        assert_eq!(
+            find_unlayered_tailwind_selectors(layered),
+            Vec::<usize>::new()
+        );
+
+        let unlayered = r#"
+@import "tailwindcss";
+/* .commented-out { color: red; } */
+.wb-panel {
+  max-width: 40ch;
+}
+@layer components {
+  .wb-ok { color: green; }
+}
+"#;
+        assert_eq!(find_unlayered_tailwind_selectors(unlayered), vec![4]);
+
+        let no_tailwind = ".plain-css { color: blue; }";
+        assert_eq!(
+            find_unlayered_tailwind_selectors(no_tailwind),
+            Vec::<usize>::new()
+        );
     }
 }

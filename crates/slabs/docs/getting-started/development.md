@@ -49,6 +49,7 @@ Every finding prints `file:line`, a concrete `fix:`, and a `Run: slabs docs read
 | `missing-test` | Slab without `#[cfg(test)]` (warning in full run, error in targeted mode). | Add co-located tests. |
 | `possible-idor` | Non-admin `{param}` slab querying domain tables without visible ownership filter (warning). | Scope by `user_id`/`account_id` or `// slabs:allow-unscoped: <reason>`. |
 | `sqlite-add-column-fk` | `ALTER TABLE ... ADD COLUMN` combining `REFERENCES` with a non-NULL `DEFAULT`. | Drop `REFERENCES` or make the column nullable. |
+| `unknown-slabs-env` | `env::var("SLABS_...")`, `env::var_os("SLABS_...")`, or `option_env!("SLABS_...")` referencing a variable outside `AppConfig::KNOWN_SLABS_ENV_VARS`. | Rename app-specific variables with your app prefix. |
 
 ### Offline `[sql]` schema and bind validation
 
@@ -148,7 +149,7 @@ In production containers, run the compiled binary with `SLABS_RUN_JOB=<name>` an
 
 ## Environment checks (`slabs doctor`) and formatting (`slabs fmt`)
 
-Run `slabs doctor` before opening a PR or deploying. It checks the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, Dockerfile hardening, `SLABS_ENV`, secret keys, unknown `SLABS_*` env vars, `AGENTS.md`, `clippy.toml`, bundled skills, Bombadil availability, and the `[security]` scan summary.
+Run `slabs doctor` before opening a PR or deploying. It checks the Rust toolchain, `unsafe_code = "forbid"`, `schema.sql`, `.dockerignore`, Dockerfile hardening, `SLABS_ENV`, secret keys, unknown `SLABS_*` env vars, `AGENTS.md`, `clippy.toml`, bundled skills, Bombadil availability, Tailwind v4 `@layer` hygiene in `assets/input.css`, and the `[security]` scan summary.
 
 Because `cargo fmt` skips files included from `OUT_DIR`, always format with `slabs fmt` (or `slabs fmt --check` in CI):
 

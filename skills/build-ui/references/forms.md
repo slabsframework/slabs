@@ -59,7 +59,15 @@ representation and HTTP 422. `Page::new` and `Page::bare().with_htmx(true)` conf
 On success, return `html::htmx::flash_redirect(&ctx.auth, &headers, jar, path, &flash)`
 or an updated fragment. It sends `303 See Other` to browser requests and `200 OK` with
 `HX-Redirect` to HTMX requests. Do not return a `303` to HTMX: the browser follows it
-inside the request and HTMX swaps the destination page into the form.
+inside the request and HTMX swaps the destination page into the form. When an insert
+fragment is returned over HTTP and also broadcast over SSE, emit `htmx::oob_upsert`
+(delete + insert) so the browser does not render duplicate DOM nodes. Guard form reset
+handlers with `if (event.detail.successful) this.reset()` so failed submits keep user
+drafts.
+
+Because HTMX 2 does not swap `401`, `403`, or `429` error responses by default, return
+`422` for validation failures or handle those codes explicitly on auth forms via a
+`htmx:beforeSwap` listener if you want inline error markup swapped.
 
 Render non-field errors such as a concurrent-edit conflict in the summary too. Every
 listed error must have a visible explanation and, where applicable, a link to its
@@ -102,6 +110,9 @@ If adding blur-time validation, synchronize the visible message and ARIA state a
 clear obsolete server errors only when the relevant input changes.
 
 ## Authored CSS
+
+Wrap custom component selectors in `@layer components { ... }` when using Tailwind CSS v4
+so they do not override Tailwind `@layer utilities` classes.
 
 ```css
 [data-validated-form] { display: grid; gap: 0.75rem; max-inline-size: 32rem; }
