@@ -1,4 +1,4 @@
-// Unified Light/Dark theme toggle, responsive Slabs logo, versioned GitHub source link,
+// Unified Light/Dark theme toggle, responsive Slabs logo, GitHub repository link,
 // Version Picker, Phoenix-style bottom prev/next cards, and page footer.
 (function () {
   var DEFAULT_VERSIONS = {
@@ -11,20 +11,6 @@
   var API_DOCS_BASE_URL = "https://docs.rs/slabs-framework";
   var MDBOOK_VERSION = "v0.5.4";
   var DOCS_SITE_PREFIX = "/slabs/docs";
-  var LEGACY_DOCS_TAGS = {
-    "v0.6.0": true,
-    "v0.7.0": true,
-    "v0.7.1": true,
-    "v0.7.2": true,
-    "v0.8.0": true,
-    "v0.9.0": true,
-    "v0.10.0": true,
-    "v0.11.0": true,
-    "v0.12.0": true,
-    "v0.13.0": true,
-    "v0.14.0": true,
-    "v0.14.1": true,
-  };
 
   function getSavedPreference() {
     try {
@@ -128,17 +114,6 @@
     return clean;
   }
 
-  function resolveDocSourceTarget(pagePath, tag) {
-    var rel = resolveDocRelativePath(pagePath);
-    if (LEGACY_DOCS_TAGS[tag]) {
-      return { gitRef: "docs-" + tag, docPath: "docs/" + rel };
-    }
-    if (tag === "v0.15.0") {
-      return { gitRef: "docs-v0.15.0", docPath: "docs/src/" + rel };
-    }
-    return { gitRef: tag, docPath: "docs/src/" + rel };
-  }
-
   function resolveApiDocsUrl(loc, latest) {
     var ver = loc.currentVersion || latest || DEFAULT_VERSIONS.latest;
     if (!ver || ver === "main") {
@@ -154,18 +129,16 @@
     }
   }
 
-  function updateGithubSourceLink(loc, latest) {
+  function updateGithubSourceLink() {
     var gitEl =
       document.getElementById("git-repository-button") ||
       document.querySelector('.right-buttons a[href*="github.com/slabsframework/slabs"]');
     var gitBtn = gitEl ? gitEl.closest("a") || gitEl : null;
     if (!gitBtn) return;
 
-    var tag = loc.currentVersion || latest || DEFAULT_VERSIONS.latest;
-    var target = resolveDocSourceTarget(loc.pagePath, tag);
-    gitBtn.href = DOCS_REPO_URL + "/blob/" + target.gitRef + "/" + target.docPath;
-    gitBtn.setAttribute("title", "View source on GitHub (" + tag + ": " + target.docPath + ")");
-    gitBtn.setAttribute("aria-label", "View source on GitHub (" + tag + ": " + target.docPath + ")");
+    gitBtn.href = DOCS_REPO_URL;
+    gitBtn.setAttribute("title", "GitHub repository");
+    gitBtn.setAttribute("aria-label", "GitHub repository");
   }
 
   function mountBrandLogo(loc) {
@@ -262,7 +235,7 @@
       }
     };
 
-    updateGithubSourceLink(loc, latest);
+    updateGithubSourceLink();
     updateApiDocsLink(loc, latest);
     renderOutdatedBanner(loc, latest);
   }
@@ -674,7 +647,7 @@
           .catch(function () {});
       }
     } else {
-      updateGithubSourceLink(loc, DEFAULT_VERSIONS.latest);
+      updateGithubSourceLink();
     }
 
     setupCollapsibleSidebar();
