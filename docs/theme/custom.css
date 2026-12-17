@@ -526,34 +526,6 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
   padding: 6px 10px;
 }
 
-.chapter li.slabs-top-link {
-  margin: 0 0 4px 0 !important;
-  line-height: 1.45;
-}
-
-.chapter li.slabs-top-link > .chapter-link-wrapper > a {
-  display: block;
-  flex: 1;
-  padding: 9px 10px;
-  border-radius: var(--slabs-radius);
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--slabs-heading);
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.chapter li.slabs-top-link > .chapter-link-wrapper > a:hover {
-  background-color: var(--slabs-surface-hover);
-  color: var(--slabs-heading);
-}
-
-.chapter li.slabs-top-link > .chapter-link-wrapper > a.active {
-  background-color: var(--slabs-accent-soft);
-  color: var(--sidebar-active);
-  font-weight: 600;
-}
-
 .chapter li.slabs-sidebar-section {
   list-style: none;
   margin: 2px 0;

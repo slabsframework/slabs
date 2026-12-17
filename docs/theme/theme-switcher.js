@@ -453,6 +453,7 @@
     }
 
     var children = Array.prototype.slice.call(chapterList.children);
+    var leadingItems = [];
     var groups = [];
     var currentGroup = null;
 
@@ -475,9 +476,22 @@
         if (currentGroup) {
           currentGroup.items.push(el);
         } else {
-          el.classList.add("slabs-top-link");
+          leadingItems.push(el);
         }
       }
+    }
+
+    if (leadingItems.length > 0) {
+      var firstLink = leadingItems[0].querySelector(".chapter-link-wrapper > a, a");
+      var leadingTitle = firstLink ? (firstLink.textContent || "").trim() : "Introduction";
+      if (leadingItems.length === 1 && firstLink && leadingTitle === "Introduction") {
+        firstLink.textContent = "Overview";
+      }
+      groups.unshift({
+        partLi: null,
+        title: leadingTitle || "Introduction",
+        items: leadingItems,
+      });
     }
 
     if (groups.length === 0) return;
@@ -540,7 +554,11 @@
       sectionLi.appendChild(toggleBtn);
       sectionLi.appendChild(listEl);
 
-      group.partLi.parentNode.replaceChild(sectionLi, group.partLi);
+      if (group.partLi && group.partLi.parentNode) {
+        group.partLi.parentNode.replaceChild(sectionLi, group.partLi);
+      } else {
+        chapterList.insertBefore(sectionLi, chapterList.firstChild);
+      }
     });
 
     chapterList.setAttribute("data-slabs-collapsible", "true");
