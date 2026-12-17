@@ -1,23 +1,16 @@
-/* Native multi-page view transitions (opt out under reduced motion) */
 @media (prefers-reduced-motion: no-preference) {
-  @view-transition {
-    navigation: auto;
-  }
+  @view-transition { navigation: auto; }
 }
 
-/* ==========================================================================
-   Rust Foundation Brand Guide Theme (Light & Dark)
-   Core:      Rust Dark Blue #1E2650, Rust Orange #D34516
-   Secondary: Rust Blue #28607F, Rust Silver #67737A
-   Specialty: Rust Green #61784D
-   Explicit px typography everywhere (mdBook sets html { font-size: 62.5% })
-   ========================================================================== */
+/* mdBook sets 1rem to 10px. Keep type aligned with the homepage. */
 :root {
+  --slabs-display: "Space Grotesk", "Helvetica Neue", Arial, sans-serif;
   --slabs-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --slabs-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --slabs-radius: 8px;
-  --content-max-width: 820px;
-  --sidebar-width: 300px;
+  --slabs-radius: 5px;
+  --content-max-width: 780px;
+  --menu-bar-height: 64px;
+  --page-padding: clamp(15px, 4vw, 60px);
 }
 
 /* Permanently hide mdBook's built-in theme picker (replaced by Light/Dark toggle) */
@@ -26,123 +19,111 @@
   display: none !important;
 }
 
-/* ==========================================================================
-   Dark Theme (deep Rust Dark Blue #121730 + Rust Orange #D34516 / #E86436)
-   ========================================================================== */
 .coal,
 .navy,
 .ayu,
 html[data-theme="dark"] {
-  --bg: #121730;
-  --fg: #E9ECF5;
-  --sidebar-bg: #0D1126;
-  --sidebar-fg: #B8C0D9;
-  --sidebar-non-existant: #8492A6;
-  --sidebar-active: #E86436;
-  --sidebar-spacer: #26305E;
-  --scrollbar: #2E3A6E;
-  --icons: #98A4AE;
+  --bg: #191b1a;
+  --fg: #e4e5de;
+  --sidebar-bg: #151715;
+  --sidebar-fg: #c6c7c1;
+  --sidebar-non-existant: #a6aaa5;
+  --sidebar-active: #ff885c;
+  --sidebar-spacer: #3d403b;
+  --scrollbar: #565952;
+  --icons: #b1b5ac;
   --icons-hover: #FFFFFF;
-  --links: #EB6E42;
-  --inline-code-color: #E9ECF5;
-  --theme-popup-bg: #0D1126;
-  --theme-popup-border: #26305E;
-  --theme-hover: #212B57;
-  --quote-bg: #182042;
-  --quote-border: #D34516;
-  --table-border-color: #26305E;
-  --table-header-bg: #0D1126;
-  --table-alternate-bg: #151C3B;
-  --searchbar-border-color: #26305E;
-  --searchbar-bg: #0D1126;
-  --searchbar-fg: #E9ECF5;
+  --links: #ff9165;
+  --inline-code-color: #e4e5de;
+  --theme-popup-bg: #151715;
+  --theme-popup-border: #3d403b;
+  --theme-hover: #353832;
+  --quote-bg: #252824;
+  --quote-border: #ca3e0c;
+  --table-border-color: #3d403b;
+  --table-header-bg: #151715;
+  --table-alternate-bg: #20221f;
+  --searchbar-border-color: #3d403b;
+  --searchbar-bg: #151715;
+  --searchbar-fg: #e4e5de;
   --searchbar-shadow-color: rgba(0, 0, 0, 0.55);
-  --searchresults-header-fg: #B8C0D9;
-  --searchresults-border-color: #26305E;
-  --searchresults-li-bg: #182042;
+  --searchresults-header-fg: #c6c7c1;
+  --searchresults-border-color: #3d403b;
+  --searchresults-li-bg: #252824;
   --search-mark-bg: rgba(211, 69, 22, 0.30);
 
   --slabs-heading: #FFFFFF;
-  --slabs-muted: #9FAAC4;
-  --slabs-border: #26305E;
-  --slabs-surface: #182042;
-  --slabs-surface-hover: #212B57;
-  --slabs-accent: #D34516;
-  --slabs-accent-fg: #FFFFFF;
+  --slabs-muted: #b8bbb4;
+  --slabs-border: #3d403b;
+  --slabs-surface: #252824;
+  --slabs-surface-hover: #353832;
+  --slabs-accent: #ca3e0c;
   --slabs-accent-soft: rgba(211, 69, 22, 0.18);
   --slabs-selection-bg: rgba(235, 110, 66, 0.28);
-  --slabs-blue: #6BB0D6;
-  --slabs-blue-soft: rgba(107, 176, 214, 0.16);
-  --slabs-code-bg: #0E1329;
+  --slabs-code-bg: #111310;
 
-  /* Rust Foundation syntax tokens (Dark) */
-  --hl-comment: #8594A3;
-  --hl-keyword: #EB6E42;
+  /* Syntax (Dark) */
+  --hl-comment: #9a9f97;
+  --hl-keyword: #ff9165;
   --hl-string: #9CC280;
   --hl-func: #7FB8D6;
   --hl-type: #A3C48A;
   --hl-number: #F08A60;
   --hl-attr: #7FB8D6;
-  --hl-var: #EB6E42;
+  --hl-var: #ff9165;
 }
 
-/* ==========================================================================
-   Light Theme (Pure White #FFFFFF + Rust Dark Blue #1E2650 + Rust Orange #D34516)
-   ========================================================================== */
 .light,
 .rust,
 html[data-theme="light"] {
-  --bg: #FFFFFF;
-  --fg: #1E2650;
-  --sidebar-bg: #F6F7FA;
-  --sidebar-fg: #343E6B;
-  --sidebar-non-existant: #5B6778;
-  --sidebar-active: #C23B10;
-  --sidebar-spacer: #DCE0E8;
-  --scrollbar: #C5CBD8;
-  --icons: #4B5675;
-  --icons-hover: #1E2650;
-  --links: #C23B10;
-  --inline-code-color: #1E2650;
+  --bg: #fafaf7;
+  --fg: #30322f;
+  --sidebar-bg: #f3f3ef;
+  --sidebar-fg: #474944;
+  --sidebar-non-existant: #60635e;
+  --sidebar-active: #b6380c;
+  --sidebar-spacer: #d8d9d2;
+  --scrollbar: #c0c2bc;
+  --icons: #565954;
+  --icons-hover: #30322f;
+  --links: #b6380c;
+  --inline-code-color: #30322f;
   --theme-popup-bg: #FFFFFF;
-  --theme-popup-border: #DCE0E8;
-  --theme-hover: #EEF0F6;
-  --quote-bg: #F7F8FB;
-  --quote-border: #D34516;
-  --table-border-color: #DCE0E8;
-  --table-header-bg: #F6F7FA;
-  --table-alternate-bg: #F9FAFC;
-  --searchbar-border-color: #DCE0E8;
-  --searchbar-bg: #F7F8FB;
-  --searchbar-fg: #1E2650;
+  --theme-popup-border: #d8d9d2;
+  --theme-hover: #e9eae4;
+  --quote-bg: #f2f3ee;
+  --quote-border: #ca3e0c;
+  --table-border-color: #d8d9d2;
+  --table-header-bg: #f3f3ef;
+  --table-alternate-bg: #f7f7f3;
+  --searchbar-border-color: #d8d9d2;
+  --searchbar-bg: #f2f3ee;
+  --searchbar-fg: #30322f;
   --searchbar-shadow-color: rgba(30, 38, 80, 0.10);
-  --searchresults-header-fg: #343E6B;
-  --searchresults-border-color: #DCE0E8;
-  --searchresults-li-bg: #F7F8FB;
+  --searchresults-header-fg: #474944;
+  --searchresults-border-color: #d8d9d2;
+  --searchresults-li-bg: #f2f3ee;
   --search-mark-bg: rgba(211, 69, 22, 0.18);
 
-  --slabs-heading: #151B3A;
-  --slabs-muted: #4B5675;
-  --slabs-border: #DCE0E8;
-  --slabs-surface: #F7F8FB;
-  --slabs-surface-hover: #EEF0F6;
-  --slabs-accent: #D34516;
-  --slabs-accent-fg: #FFFFFF;
+  --slabs-heading: #181a18;
+  --slabs-muted: #565954;
+  --slabs-border: #d8d9d2;
+  --slabs-surface: #f2f3ee;
+  --slabs-surface-hover: #e9eae4;
+  --slabs-accent: #ca3e0c;
   --slabs-accent-soft: rgba(211, 69, 22, 0.10);
   --slabs-selection-bg: rgba(211, 69, 22, 0.18);
-  --slabs-blue: #28607F;
-  --slabs-blue-soft: rgba(40, 96, 127, 0.10);
-  --slabs-code-bg: #F4F5F9;
+  --slabs-code-bg: #efefe9;
 
-  /* Rust Foundation syntax tokens (Light) */
-  --hl-comment: #5B676E;
-  --hl-keyword: #C23B10;
+  /* Syntax (Light) */
+  --hl-comment: #5b615a;
+  --hl-keyword: #b6380c;
   --hl-string: #425732;
-  --hl-func: #1E2650;
+  --hl-func: #30322f;
   --hl-type: #28607F;
   --hl-number: #B0360E;
   --hl-attr: #28607F;
-  --hl-var: #C23B10;
+  --hl-var: #b6380c;
 }
 
 /* ==========================================================================
@@ -178,7 +159,7 @@ pre,
 .content main {
   font-size: 16px;
   line-height: 1.72;
-  padding-top: 24px;
+  padding-top: clamp(20px, 4vw, 54px);
   padding-bottom: 24px;
 }
 
@@ -192,7 +173,7 @@ pre,
 .content main > ul,
 .content main > ol,
 .content main > blockquote {
-  max-width: 68ch;
+  max-width: 72ch;
 }
 
 .content main > p {
@@ -204,29 +185,45 @@ pre,
 .content h3,
 .content h4 {
   color: var(--slabs-heading);
-  font-weight: 650;
-  letter-spacing: -0.025em;
+  font-family: var(--slabs-display);
+  font-weight: 700;
+  letter-spacing: -0.035em;
   text-wrap: balance;
 }
 
 .content h1 {
-  font-size: 32px;
-  line-height: 1.2;
+  font-size: clamp(34px, 4vw, 50px);
+  line-height: 1.08;
+  letter-spacing: -0.05em;
   margin-top: 8px;
-  margin-bottom: 18px;
+  margin-bottom: 0;
+}
+
+/* Carry the drawing's three registration marks into the chapter rule. */
+.content h1::after {
+  content: "";
+  display: block;
+  height: 10px;
+  margin-block: 22px;
+  background:
+    repeating-linear-gradient(-60deg, transparent 0 4px, var(--links) 4px 7px) left center / 27px 10px no-repeat,
+    linear-gradient(var(--slabs-border), var(--slabs-border)) right center / calc(100% - 40px) 1px no-repeat;
+}
+
+.content :is(h1, h2, h3, h4) a.header:link,
+.content :is(h1, h2, h3, h4) a.header:visited {
+  color: var(--slabs-heading);
 }
 
 .content h2 {
-  font-size: 23px;
+  font-size: clamp(24px, 2.3vw, 30px);
   line-height: 1.3;
   margin-top: 40px;
   margin-bottom: 14px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--slabs-border);
 }
 
 .content h3 {
-  font-size: 18.5px;
+  font-size: 21px;
   line-height: 1.35;
   margin-top: 28px;
   margin-bottom: 10px;
@@ -240,13 +237,26 @@ pre,
 /* ==========================================================================
    Top Navigation Bar, Homepage Link, Version Picker & Light/Dark Toggle
    ========================================================================== */
-.menu-bar {
-  border-bottom: 1px solid var(--slabs-border);
-  backdrop-filter: blur(10px);
+#mdbook-menu-bar {
+  align-items: center;
+  border-bottom-color: var(--slabs-border);
+  padding: 0 12px;
+  gap: 8px;
+}
+
+.menu-bar .left-buttons,
+.menu-bar .right-buttons {
+  margin: 0;
+}
+
+.menu-bar .right-buttons {
+  margin-left: auto;
 }
 
 .menu-title {
-  font-weight: 650;
+  font-family: var(--slabs-display);
+  color: var(--slabs-heading);
+  font-weight: 700;
   letter-spacing: -0.02em;
   font-size: 16px;
 }
@@ -282,15 +292,19 @@ pre,
   flex-shrink: 0;
 }
 
+[data-theme="dark"] .slabs-brand-link {
+  filter: brightness(1.35);
+}
+
 .slabs-brand-full {
   display: block;
-  height: 20px;
+  height: 24px;
   width: auto;
 }
 
 .slabs-brand-mark {
   display: none;
-  height: 20px;
+  height: 24px;
   width: auto;
 }
 
@@ -303,7 +317,6 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin: 0 12px 0 0;
 }
 
 .slabs-topbar-controls .slabs-search-toggle,
@@ -315,7 +328,7 @@ pre,
   height: 34px;
   padding: 0 !important;
   margin: 0 !important;
-  border-radius: 6px;
+  border-radius: var(--slabs-radius);
   border: 1px solid var(--slabs-border);
   background: var(--slabs-surface);
   color: var(--fg);
@@ -365,7 +378,7 @@ pre,
   align-items: center;
   height: 30px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: var(--slabs-radius);
   border: 1px solid var(--slabs-border);
   background: var(--slabs-surface);
   color: var(--fg) !important;
@@ -388,7 +401,7 @@ pre,
   -webkit-appearance: none;
   height: 34px;
   padding: 0 26px 0 10px;
-  border-radius: 6px;
+  border-radius: var(--slabs-radius);
   border: 1px solid var(--slabs-border);
   background-color: var(--slabs-surface);
   background-image: linear-gradient(45deg, transparent 50%, var(--icons) 50%),
@@ -424,7 +437,7 @@ pre,
   width: 34px;
   height: 34px;
   padding: 0;
-  border-radius: 6px;
+  border-radius: var(--slabs-radius);
   border: 1px solid var(--slabs-border);
   background: var(--slabs-surface);
   color: var(--fg);
@@ -500,12 +513,12 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
 }
 
 .sidebar .sidebar-scrollbox {
-  padding: 18px 14px;
+  padding: 22px 16px;
 }
 
 .chapter li.part-title {
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--slabs-heading);
   margin-top: 14px;
@@ -521,10 +534,10 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
 .chapter li.slabs-top-link > .chapter-link-wrapper > a {
   display: block;
   flex: 1;
-  padding: 7px 10px;
-  border-radius: 6px;
+  padding: 9px 10px;
+  border-radius: var(--slabs-radius);
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--slabs-heading);
   transition: background-color 120ms ease, color 120ms ease;
@@ -553,15 +566,15 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 7px 10px;
+  padding: 9px 10px;
   margin: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--slabs-radius);
   background: transparent;
   color: var(--slabs-heading);
   font-family: var(--slabs-font-sans);
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.4;
   text-align: left;
@@ -620,7 +633,7 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
   margin-left: -1px;
   padding: 5px 10px 5px 14px;
   border-left: 2px solid transparent;
-  border-radius: 0 6px 6px 0;
+  border-radius: 0 4px 4px 0;
   font-size: 14px;
   font-weight: 450;
   color: var(--sidebar-fg);
@@ -638,7 +651,7 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
   border-left-color: var(--sidebar-active);
   color: var(--sidebar-active);
   font-weight: 600;
-  background: transparent;
+  background: var(--slabs-accent-soft);
 }
 
 /* On-page headings list in sidebar */
@@ -663,7 +676,7 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
 
 .chapter .on-this-page ol.section li.header-item a.current-header {
   color: var(--sidebar-active);
-  font-weight: 550;
+  font-weight: 600;
 }
 
 /* Hide numeric chapter prefixes (1., 2.) */
@@ -672,7 +685,7 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
 }
 
 /* ==========================================================================
-   Code Blocks, Rust Foundation Syntax Highlighting, Tables & Callouts
+   Code Blocks, Syntax Highlighting, Tables & Callouts
    ========================================================================== */
 :not(pre) > code {
   background-color: var(--slabs-code-bg);
@@ -687,21 +700,21 @@ html[data-theme-pref="dark"] .slabs-theme-toggle .slabs-icon-moon {
   font-size: 0.9em;
   font-weight: inherit;
   padding: 0.08em 0.28em;
-  border-radius: 6px;
+  border-radius: var(--slabs-radius);
 }
 
 pre {
   background-color: var(--slabs-code-bg);
   border: 1px solid var(--slabs-border);
   border-radius: var(--slabs-radius);
-  overflow: hidden;
+  overflow: auto;
   margin: 20px 0;
 }
 
 pre > code {
   background-color: var(--slabs-code-bg) !important;
   color: var(--fg) !important;
-  padding: 16px 20px !important;
+  padding: 20px !important;
   font-size: 14px !important;
   line-height: 1.62 !important;
 }
@@ -768,8 +781,7 @@ table thead th {
   text-align: left;
   font-size: 12px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  font-family: var(--slabs-font-mono);
   color: var(--slabs-muted);
   padding: 10px 14px;
   border-bottom: 1px solid var(--slabs-border);
@@ -788,7 +800,8 @@ table tbody tr:last-child td {
 
 blockquote {
   background: var(--quote-bg);
-  border: 1px solid var(--slabs-border);
+  border: 0;
+  border-inline-start: 3px solid var(--quote-border);
   border-radius: var(--slabs-radius);
   padding: 14px 18px;
   margin: 20px 0;
@@ -814,7 +827,7 @@ nav.nav-wrapper {
   flex-direction: column;
   gap: 6px;
   padding: 18px 22px;
-  border-radius: 10px;
+  border-radius: var(--slabs-radius);
   border: 1px solid var(--slabs-border);
   background: var(--slabs-surface);
   text-decoration: none !important;
@@ -917,6 +930,40 @@ nav.nav-wrapper {
   text-align: center;
 }
 
+/* Leave room for the sidebar at tablet widths and the version selector on phones. */
+@media (max-width: 980px) {
+  :root {
+    --menu-bar-height: 90px;
+  }
+
+  #mdbook-menu-bar {
+    gap: 0;
+    padding-inline: 10px;
+  }
+
+  .menu-title {
+    line-height: 46px;
+    text-align: left;
+    padding-left: 8px;
+  }
+
+  .menu-bar .right-buttons {
+    flex-basis: 100%;
+    justify-content: center;
+    padding-bottom: 10px;
+  }
+
+  .slabs-topbar-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .slabs-version-select {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
 @media (max-width: 640px) {
   .slabs-screenshot-grid {
     grid-template-columns: 1fr;
@@ -953,8 +1000,9 @@ nav.nav-wrapper {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html.js .page-wrapper,
   .slabs-section-chevron {
-    transition: none;
+    transition: none !important;
   }
 }
 

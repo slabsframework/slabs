@@ -84,12 +84,19 @@
     var tablist = document.querySelector('[role="tablist"]');
     if (!tablist) return;
 
+    var workbench = tablist.closest(".code-workbench");
+    var header = document.querySelector(".site-header");
     var tabs = Array.prototype.slice.call(tablist.querySelectorAll('[role="tab"]'));
     var panels = tabs.map(function (tab) {
       return document.getElementById(tab.getAttribute("aria-controls"));
     });
 
     function selectTab(index, moveFocus) {
+      // A shorter file can otherwise leave the toolbar above the viewport.
+      if (panels[index] && panels[index].hidden && workbench && header &&
+          workbench.getBoundingClientRect().top < header.getBoundingClientRect().bottom) {
+        workbench.scrollIntoView({ block: "start", behavior: "instant" });
+      }
       tabs.forEach(function (tab, i) {
         var selected = i === index;
         tab.setAttribute("aria-selected", String(selected));
