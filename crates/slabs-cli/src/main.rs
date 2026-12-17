@@ -6277,7 +6277,7 @@ fn rule_guidance(rule: &str) -> (&'static str, &'static str) {
         ),
         "master-key-reuse" => (
             "pass a per-endpoint webhook signing secret from config/DB instead of `ctx.config.secret_key`",
-            "authentication",
+            "csrf-and-rate-limits",
         ),
         "ws-missing-origin-check" => (
             "call `validate_ws_origin(&headers, &ctx.config)?` before upgrading the WebSocket",
@@ -10938,7 +10938,7 @@ fn run_manifest(
                 .sum();
             if security_warnings > 0 {
                 return Err(format!(
-                    "manifest diff failed: {security_warnings} [SECURITY] auth or CSRF downgrade(s) detected (hint: run `slabs docs read authentication`)"
+                    "manifest diff failed: {security_warnings} [SECURITY] auth or CSRF downgrade(s) detected (hint: run `slabs docs read authentication` or `slabs docs read csrf-and-rate-limits`)"
                 )
                 .into());
             }

@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-17
+
+### Fixed
+
+- **Helper file filtering in `slabs list` and Fly BuildKit mirror (`slabs-cli`):** Skipped `_`-prefixed helper files in `slabs list` to match compile-time discovery, and configured `slabs deploy init --target fly` to mirror BuildKit base pulls cleanly.
+- **Security guidance topic pointers (`slabs-cli`):** Pointed the `master-key-reuse` scanner hint and CSRF downgrade manifest diff hint at the new `csrf-and-rate-limits` bundled docs topic.
+
+### Changed
+
+- **Homepage, documentation redesign, and sidebar IA (`site/`, `docs/`, `crates/slabs/docs/`):** Redesigned the homepage and mdBook theme with a unified visual identity, folded `Introduction` into `Getting Started`, split `Security` into `Authentication` and `CSRF, signing, and rate limits` so every collapsible sidebar section groups multiple focused pages, and synced bundled offline docs and `llms.txt` exports.
+
 ## [0.22.0] - 2026-12-16
 
 ### Added
