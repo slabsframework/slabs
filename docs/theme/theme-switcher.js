@@ -562,7 +562,49 @@
       }
     });
 
+    setupCollapsibleOnThisPage(chapterList);
     chapterList.setAttribute("data-slabs-collapsible", "true");
+  }
+
+  function setupCollapsibleOnThisPage(chapterList) {
+    var lists = chapterList.querySelectorAll(".on-this-page");
+    for (var i = 0; i < lists.length; i++) {
+      (function (onThisPage, idx) {
+        if (onThisPage.getAttribute("data-slabs-collapsible") === "true") return;
+        var chapterItem = onThisPage.parentElement;
+        if (!chapterItem || chapterItem.tagName !== "LI") return;
+        var wrapper = chapterItem.querySelector(":scope > .chapter-link-wrapper");
+        if (!wrapper || wrapper.querySelector(".slabs-page-toggle")) return;
+
+        var listId = "slabs-on-this-page-" + idx;
+        onThisPage.id = listId;
+
+        var toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "slabs-page-toggle";
+        toggleBtn.setAttribute("aria-controls", listId);
+        toggleBtn.setAttribute("aria-expanded", "true");
+        toggleBtn.setAttribute("aria-label", "Toggle page headings");
+        toggleBtn.setAttribute("title", "Toggle page headings");
+        toggleBtn.innerHTML =
+          '<svg class="slabs-section-chevron" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+          '<path d="M6.25 11L9.25 8L6.25 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>' +
+          "</svg>";
+
+        chapterItem.classList.add("slabs-page-collapsible", "is-open");
+
+        toggleBtn.addEventListener("click", function () {
+          var isOpen = toggleBtn.getAttribute("aria-expanded") === "true";
+          var nextOpen = !isOpen;
+          chapterItem.classList.toggle("is-open", nextOpen);
+          toggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+          onThisPage.hidden = !nextOpen;
+        });
+
+        wrapper.appendChild(toggleBtn);
+        onThisPage.setAttribute("data-slabs-collapsible", "true");
+      })(lists[i], i);
+    }
   }
 
   function init() {
