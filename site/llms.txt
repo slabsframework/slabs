@@ -36,7 +36,8 @@ Disambiguation: Slabs is a full-stack Rust web framework at `slabsframework/slab
 - [Raw SQL, migrations, and schema](https://slabsframework.github.io/slabs/docs/raw/database/sql-and-migrations.md): Parameterized SQLx queries, `schema.sql`, UTC migrations, and `--strict-explain`.
 - [SQLite WAL split pools](https://slabsframework.github.io/slabs/docs/raw/database/sqlite-wal.md): Reader and writer pool separation, `BEGIN IMMEDIATE`, and background WAL checkpointing.
 - [Server HTML and frontend](https://slabsframework.github.io/slabs/docs/raw/basics/html-and-frontend.md): Maud templates, `html::Page`, Tailwind CSS v4, Basecoat UI, HTMX 2, Idiomorph, and Alpine.js 3.
-- [Authentication, CSRF, and rate limits](https://slabsframework.github.io/slabs/docs/raw/security/authentication.md): Line-1 guards, Argon2id, sessions, magic links, Bearer tokens, and security headers.
+- [Authentication](https://slabsframework.github.io/slabs/docs/raw/security/authentication.md): Line-1 guards, Argon2id, sessions, magic links, Bearer tokens, and transactional revocation.
+- [CSRF, signing, and rate limits](https://slabsframework.github.io/slabs/docs/raw/security/csrf-and-rate-limits.md): Fetch Metadata CSRF, action tokens, signed URLs and cookies, AES-256-GCM encryption, flash banners, and rate limits.
 - [Transactions, jobs, and blobs](https://slabsframework.github.io/slabs/docs/raw/digging-deeper/transactions-and-jobs.md): Atomic `enqueue_in_tx`, Stateright-verified job queue, schedules, and streaming storage.
 - [Verify stateful workflows with Stateright](https://slabsframework.github.io/slabs/docs/raw/digging-deeper/workflow-verification.md): Verification ladder, pure Rust transition cores, bounded Stateright models, and live SQLite conformance tests.
 - [Multi-tenancy scoping](https://slabsframework.github.io/slabs/docs/raw/digging-deeper/multi-tenancy.md): Opt-in `ctx.scoped(id)` helpers, signed tenant cookies, and row-level tenancy checks.

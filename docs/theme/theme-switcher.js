@@ -482,16 +482,17 @@
     }
 
     if (leadingItems.length > 0) {
-      var firstLink = leadingItems[0].querySelector(".chapter-link-wrapper > a, a");
-      var leadingTitle = firstLink ? (firstLink.textContent || "").trim() : "Introduction";
-      if (leadingItems.length === 1 && firstLink && leadingTitle === "Introduction") {
-        firstLink.textContent = "Overview";
+      if (groups.length > 0 && groups[0].title === "Getting Started") {
+        groups[0].items = leadingItems.concat(groups[0].items);
+      } else {
+        var firstLink = leadingItems[0].querySelector(".chapter-link-wrapper > a, a");
+        var leadingTitle = firstLink ? (firstLink.textContent || "").trim() : "Introduction";
+        groups.unshift({
+          partLi: null,
+          title: leadingTitle || "Introduction",
+          items: leadingItems,
+        });
       }
-      groups.unshift({
-        partLi: null,
-        title: leadingTitle || "Introduction",
-        items: leadingItems,
-      });
     }
 
     if (groups.length === 0) return;

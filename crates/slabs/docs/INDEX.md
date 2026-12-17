@@ -3,12 +3,9 @@
 Bundled Markdown guides matching the exact `slabs-framework` version pinned in `Cargo.lock`.
 Read any topic directly with `slabs docs read <topic>` or open the files below.
 
-## Introduction
-
-- `introduction.md`: Introduction
-
 ## Getting Started
 
+- `introduction.md`: Introduction
 - `getting-started/anatomy.md`: Anatomy of a Slabs application
 - `getting-started/configuration.md`: Configuration
 - `getting-started/agent-skills.md`: Use Slabs agent skills in your workflow
@@ -42,6 +39,7 @@ Read any topic directly with `slabs docs read <topic>` or open the files below.
 ## Security
 
 - `security/authentication.md`: Authenticate with sessions, magic links, and Bearer tokens
+- `security/csrf-and-rate-limits.md`: CSRF, signing, and rate limits
 
 ## Tutorials
 

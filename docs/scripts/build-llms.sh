@@ -149,7 +149,8 @@ emit_section "Digging Deeper" \
     "digging-deeper/incidents-and-performance.md"
 
 emit_section "Security" \
-    "security/authentication.md"
+    "security/authentication.md" \
+    "security/csrf-and-rate-limits.md"
 
 emit_section "Reference" \
     "reference/crates-and-appctx.md" \

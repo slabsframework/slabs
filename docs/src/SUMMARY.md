@@ -1,11 +1,8 @@
 # Summary
 
-# Introduction
-
-- [Overview](introduction.md)
-
 # Getting Started
 
+- [Introduction](introduction.md)
 - [Anatomy of a Slabs application](getting-started/anatomy.md)
 - [Configuration](getting-started/configuration.md)
 - [Agentic development](getting-started/agent-skills.md)
@@ -38,7 +35,8 @@
 
 # Security
 
-- [Authentication, CSRF, and rate limits](security/authentication.md)
+- [Authentication](security/authentication.md)
+- [CSRF, signing, and rate limits](security/csrf-and-rate-limits.md)
 
 # Tutorials
 
