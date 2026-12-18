@@ -1,0 +1,15 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Check",
+      "command": "mise exec -- cargo run -q -p slabs-cli -- check",
+      "icon": "test"
+    },
+    {
+      "name": "Check Changed",
+      "command": "mise exec -- cargo run -q -p slabs-cli -- check --changed --base origin/main --strict-explain",
+      "icon": "lint"
+    }
+  ]
+}
