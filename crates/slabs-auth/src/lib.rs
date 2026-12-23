@@ -1140,22 +1140,40 @@ impl Auth {
         Ok(sessions.saturating_add(tokens))
     }
 
-    /// Delete all pending magic links (`slabs_magic_links`) for `email` across all purposes
+    /// Invalidate all pending magic links (`slabs_magic_links`) for `email` across all purposes
     /// inside an open `SQLite` transaction.
     ///
     /// Normalizes `email` with `trim().to_lowercase()` to match [`Auth::issue_magic_link`] and
-    /// returns the number of removed magic-link rows.
+    /// returns the number of codes that stopped working. Rows inside an open failure window are
+    /// expired instead of deleted, so revoking never clears a wrong-code lockout.
     pub async fn revoke_magic_links_in_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         email: &str,
     ) -> SlabResult<u64> {
         let email_lower = email.trim().to_lowercase();
-        let res = sqlx::query("DELETE FROM slabs_magic_links WHERE email = ?")
-            .bind(&email_lower)
-            .execute(&mut **tx)
-            .await?;
-        Ok(res.rows_affected())
+        let now_str = self.clock.now_rfc3339();
+        let expired = sqlx::query(
+            "UPDATE slabs_magic_links SET expires_at = ?
+             WHERE email = ? AND failures_reset_at > ? AND expires_at > ?",
+        )
+        .bind(&now_str)
+        .bind(&email_lower)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&mut **tx)
+        .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM slabs_magic_links
+             WHERE email = ? AND (failures_reset_at IS NULL OR failures_reset_at <= ?)",
+        )
+        .bind(&email_lower)
+        .bind(&now_str)
+        .execute(&mut **tx)
+        .await?;
+        Ok(expired
+            .rows_affected()
+            .saturating_add(deleted.rows_affected()))
     }
 
     /// Delete all expired session rows from `slabs_sessions` and return the number of rows removed.
@@ -2917,6 +2935,68 @@ mod tests {
         clock.advance(StdDuration::from_mins(16));
         assert!(after
             .consume_magic_link("dana@example.com", "sign_in", &during_lockout.code)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn revoking_magic_links_keeps_the_failure_count_and_lockout() {
+        let clock = Clock::system();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let auth = Auth::new(
+            db.clone(),
+            "revoke-secret-key-at-least-thirty-two-bytes",
+            false,
+        )
+        .with_clock(clock.clone());
+
+        let first = auth
+            .issue_magic_link("erin@example.com", "sign_in", 15)
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            assert!(auth
+                .consume_magic_link("erin@example.com", "sign_in", "000000")
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        // Revoking stops the pending code but keeps the count of four failures.
+        let mut tx = db.begin().await.unwrap();
+        let revoked = auth
+            .revoke_magic_links_in_tx(&mut tx, "erin@example.com")
+            .await
+            .unwrap();
+        assert_eq!(revoked, 1);
+        tx.commit().await.unwrap();
+        assert!(auth
+            .consume_magic_link("erin@example.com", "sign_in", &first.code)
+            .await
+            .unwrap()
+            .is_none());
+
+        // That miss was the fifth failure, so revoking and reissuing cannot unlock the pair.
+        let mut tx = db.begin().await.unwrap();
+        auth.revoke_magic_links_in_tx(&mut tx, "erin@example.com")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let reissued = auth
+            .issue_magic_link("erin@example.com", "sign_in", 30)
+            .await
+            .unwrap();
+        assert!(auth
+            .consume_magic_link("erin@example.com", "sign_in", &reissued.code)
+            .await
+            .unwrap()
+            .is_none());
+
+        clock.advance(StdDuration::from_mins(16));
+        assert!(auth
+            .consume_magic_link("erin@example.com", "sign_in", &reissued.code)
             .await
             .unwrap()
             .is_some());
