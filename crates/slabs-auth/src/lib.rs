@@ -139,6 +139,9 @@ pub struct Principal {
     pub scope: Option<String>,
 }
 
+/// `expires_at` written by [`Auth::revoke_magic_links_in_tx`] on rows it keeps for an open lockout.
+const REVOKED_MAGIC_LINK_EXPIRES_AT: &str = "1970-01-01T00:00:00.000000Z";
+
 /// Expiry and lockout settings for [`Auth::issue_magic_link_with`].
 ///
 /// Wrong codes are counted on the `slabs_magic_links` row, so the lockout survives restarts and
@@ -1153,11 +1156,12 @@ impl Auth {
     ) -> SlabResult<u64> {
         let email_lower = email.trim().to_lowercase();
         let now_str = self.clock.now_rfc3339();
+        // A fixed past instant, not `now`, so no consumer clock reading can still accept the code.
         let expired = sqlx::query(
             "UPDATE slabs_magic_links SET expires_at = ?
              WHERE email = ? AND failures_reset_at > ? AND expires_at > ?",
         )
-        .bind(&now_str)
+        .bind(REVOKED_MAGIC_LINK_EXPIRES_AT)
         .bind(&email_lower)
         .bind(&now_str)
         .bind(&now_str)
@@ -1422,10 +1426,11 @@ impl Auth {
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_uppercase())
             .collect();
+        // Read the clock only after BEGIN IMMEDIATE holds the write lock, so a revoke or failure
+        // that committed while this call waited is judged against a time after it.
+        let mut tx = self.db()?.begin().await?;
         let now = self.clock.now();
         let now_str = format_rfc3339(now);
-
-        let mut tx = self.db()?.begin().await?;
         let locked: Option<(i64,)> = sqlx::query_as(
             "SELECT 1 FROM slabs_magic_links
              WHERE email = ? AND purpose = ?
@@ -2972,6 +2977,13 @@ mod tests {
             .unwrap();
         assert_eq!(revoked, 1);
         tx.commit().await.unwrap();
+        let (expires_at,): (String,) = sqlx::query_as(
+            "SELECT expires_at FROM slabs_magic_links WHERE email = 'erin@example.com'",
+        )
+        .fetch_one(db.reader())
+        .await
+        .unwrap();
+        assert_eq!(expires_at, REVOKED_MAGIC_LINK_EXPIRES_AT);
         assert!(auth
             .consume_magic_link("erin@example.com", "sign_in", &first.code)
             .await
