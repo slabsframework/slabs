@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **Per-purpose magic link settings (`slabs-auth`):** Added `Auth::issue_magic_link_with` and `slabs::MagicLinkOptions` (`ttl_minutes`, `max_attempts`, `lockout_minutes`) so apps can give each purpose its own expiry, attempt budget, and lockout window. `issue_magic_link` keeps its signature and uses the defaults (15 minutes, 5 attempts, 15 minutes).
+
+### Fixed
+
+- **Magic link lockout survives restarts (`slabs-auth`, `slabs-db`):** Moved the failed-attempt count from process memory onto `slabs_magic_links` rows (`failed_attempts`, `max_attempts`, `lockout_secs`, `failures_reset_at`, added in place on boot). The 5-per-15-minutes lockout now holds across deploys, restarts, and machines that share the database, counts parallel guesses inside one `BEGIN IMMEDIATE` transaction, and carries over when a new code is issued. Wrong codes for an email with no pending code are no longer counted, since there is nothing to guess. Hourly housekeeping keeps a locked row until its window ends.
+
 ## [0.22.1] - 2026-12-17
 
 ### Fixed

@@ -9,7 +9,7 @@ Reference for the 12 framework-owned SQLite tables, automatic hourly housekeepin
 | Table | Primary key and key columns | Indexes | Owned by |
 | --- | --- | --- | --- |
 | `slabs_sessions` | `id` (`ses_...`), `user_id`, `role`, `token_hash` (UNIQUE), `expires_at`, `created_at` | `(user_id)`, `(expires_at)` | `slabs-auth` |
-| `slabs_magic_links` | `id` (`mlk_...`), `email`, `purpose`, `code_hash` (UNIQUE), `expires_at`, `created_at` | `(expires_at)`, `(email, purpose)` | `slabs-auth` |
+| `slabs_magic_links` | `id` (`mlk_...`), `email`, `purpose`, `code_hash` (UNIQUE), `expires_at`, `created_at`, `failed_attempts`, `max_attempts`, `lockout_secs`, `failures_reset_at` | `(expires_at)`, `(email, purpose)` | `slabs-auth` |
 | `slabs_access_tokens` | `id` (`pat_...`), `user_id`, `role`, `description`, `permission`, `scope`, `token_hash` (UNIQUE), `last_used_at`, `expires_at`, `created_at` | `(user_id)`, `(scope, user_id)` | `slabs-auth` |
 | `slabs_jobs` | `id` (`job_...`), `job_name`, `queue`, `payload_json`, `status`, `attempts`, `max_attempts`, `run_at`, `locked_until`, `last_error`, `created_at`, `updated_at` | `(status, run_at, created_at)`, `(status, locked_until)`, `(status, updated_at)`, `(created_at DESC)` | `slabs-jobs` |
 | `slabs_cache` | `cache_key` (PK), `value_text`, `expires_at`, `updated_at` | `(expires_at)` | `slabs-cache` |
@@ -28,7 +28,7 @@ Reference for the 12 framework-owned SQLite tables, automatic hourly housekeepin
 | Table | Sweep action | Configuration |
 | --- | --- | --- |
 | `slabs_sessions` | Delete expired rows. | Always active. |
-| `slabs_magic_links` | Delete expired rows. | Always active. |
+| `slabs_magic_links` | Delete expired rows once any lockout window (`failures_reset_at`) has also ended. | Always active. |
 | `slabs_cache` | Purge expired entries. | Always active. |
 | `slabs_idempotency_keys` | Purge expired keys. | Always active. |
 | `slabs_jobs` | Purge `status = 'done'` rows past retention (keeps pending, running, dead). | `SLABS_JOB_RETENTION_DAYS` (default `7`; `0` disables). |

@@ -3,13 +3,14 @@
 //! # What this crate owns
 //!
 //! - Types: [`Auth`], [`ScopedAuth`], [`Session`], [`Principal`], [`MagicLinkIssued`],
-//!   [`MagicLinkConsumed`], [`AccessTokenIssued`], [`AccessTokenRecord`],
+//!   [`MagicLinkConsumed`], [`MagicLinkOptions`], [`AccessTokenIssued`], [`AccessTokenRecord`],
 //!   [`IssueAccessTokenOptions`], [`SESSION_COOKIE_NAME`] (`"slabs_session"`), and
 //!   [`HOST_SESSION_COOKIE_NAME`] (`"__Host-slabs_session"`).
 //! - Framework SQLite tables created by `slabs_db::Db::init_system_tables`:
 //!   - `slabs_sessions`: SHA-256 hashed browser session tokens, `user_id`, `role`, and `expires_at`.
 //!   - `slabs_magic_links`: domain-separated HMAC-SHA256 hashed 6-digit verification codes bound to
-//!     normalized `email` and `purpose`, plus `expires_at`.
+//!     normalized `email` and `purpose`, plus `expires_at` and the durable failed-attempt lockout
+//!     (`failed_attempts`, `max_attempts`, `lockout_secs`, `failures_reset_at`).
 //!   - `slabs_access_tokens`: SHA-256 hashed `Authorization: Bearer` tokens, `user_id`, `role`, `permission`, optional `scope`, `last_used_at`, and `expires_at`.
 //! - User accounts live in your application's own `users` table in your SQL migrations. This crate does not own a `users` table.
 //!
@@ -21,7 +22,7 @@
 //!   - [`Auth::require_auth`]: accepts either `Authorization: Bearer <token>` or a session cookie (HTTP 401).
 //!   - [`Auth::require_write_auth`]: requires [`Auth::require_auth`] with `permission == "write"` (HTTP 403 for `"read"` tokens).
 //! - Hash passwords asynchronously with [`Auth::hash_password`] (`Argon2id` offloaded to `spawn_blocking` with a concurrency semaphore and the 1024-byte [`MAX_PASSWORD_BYTES`] ceiling) and verify with [`Auth::verify_password`] or [`Auth::verify_password_constant_time`].
-//! - Magic links generate cryptographically uniform 6-digit numeric codes (`000000`–`999999`), hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, locks out after 5 failed attempts in 15 minutes, and runs `DELETE ... RETURNING` so every code is single-use.
+//! - Magic links generate cryptographically uniform 6-digit numeric codes (`000000`–`999999`), hashed with a keyed domain-separated HMAC bound to `(email, purpose)`. [`Auth::consume_magic_link`] requires matching `email`, `purpose`, and code, and runs `DELETE ... RETURNING` so every code is single-use. Wrong codes are counted on the `slabs_magic_links` row, so the lockout (5 wrong codes per 15 minutes by default, tunable per purpose with [`Auth::issue_magic_link_with`] and [`MagicLinkOptions`]) survives restarts and holds across processes.
 //! - Personal access tokens start with `slb_` and are stored only as SHA-256 hex digests. Return [`AccessTokenIssued::token`] once at issuance because plaintext tokens cannot be recovered later.
 //! - If an `Authorization: Bearer` header is present, [`Auth::optional_auth`] checks only the bearer token, does not fall back to a session cookie, and returns HTTP 401 (`Unauthorized`) if the token is invalid, expired, or revoked.
 //! - Use [`Auth::create_session_in_tx`] when creating a user and a browser session inside one SQLite transaction, and [`Auth::rotate_session`] on login or privilege escalation.
@@ -62,21 +63,16 @@ use sha2::{Digest, Sha256};
 use slabs_core::{format_rfc3339, id, Clock, SlabError, SlabResult, MAX_PASSWORD_BYTES};
 use slabs_db::Db;
 use sqlx::{Sqlite, Transaction};
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
-type MagicLinkFailureMap = Arc<Mutex<HashMap<String, (u32, OffsetDateTime)>>>;
 
 const DEFAULT_SESSION_TTL_DAYS: i64 = 30;
-const MAGIC_LINK_MAX_ATTEMPTS: u32 = 5;
-const MAGIC_LINK_LOCKOUT_WINDOW_SECS: i64 = 15 * 60;
-const MAX_MAGIC_LINK_FAILURE_ENTRIES: usize = 10_000;
 const ACCESS_TOKEN_LAST_USED_DEBOUNCE_SECS: i64 = 5 * 60;
 
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
@@ -141,6 +137,33 @@ pub struct Principal {
     /// or unscoped tokens).
     #[serde(default)]
     pub scope: Option<String>,
+}
+
+/// Expiry and lockout settings for [`Auth::issue_magic_link_with`].
+///
+/// Wrong codes are counted on the `slabs_magic_links` row, so the lockout survives restarts and
+/// holds across every process that shares the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MagicLinkOptions {
+    /// Minutes until the code expires (`1..=1440`, default `15`).
+    pub ttl_minutes: i64,
+    /// Wrong codes allowed for `(email, purpose)` within one lockout window (`1..=100`, default `5`).
+    pub max_attempts: u32,
+    /// Minutes the failure count lasts, measured from the first wrong code (`1..=1440`, default `15`).
+    ///
+    /// Reaching `max_attempts` inside the window expires the pending code and rejects every code
+    /// for `(email, purpose)`, including codes issued later, until the window ends.
+    pub lockout_minutes: i64,
+}
+
+impl Default for MagicLinkOptions {
+    fn default() -> Self {
+        Self {
+            ttl_minutes: 15,
+            max_attempts: 5,
+            lockout_minutes: 15,
+        }
+    }
 }
 
 /// Result returned when a new one-time magic link code is issued.
@@ -263,7 +286,6 @@ pub struct Auth {
     previous_secret_keys: Vec<String>,
     cookie_secure: bool,
     password_permits: Arc<Semaphore>,
-    magic_link_failures: MagicLinkFailureMap,
 }
 
 impl fmt::Debug for Auth {
@@ -296,7 +318,6 @@ impl Auth {
             previous_secret_keys: Vec::new(),
             cookie_secure,
             password_permits: Self::default_password_permits(),
-            magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -310,7 +331,6 @@ impl Auth {
             previous_secret_keys: Vec::new(),
             cookie_secure,
             password_permits: Self::default_password_permits(),
-            magic_link_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -499,7 +519,7 @@ impl Auth {
     /// Draw a cryptographically uniform 6-digit numeric verification code (`000000`–`999999`).
     ///
     /// Pure 6-digit codes match Gmail's "Copy code" summary card and mobile OTP autofill while
-    /// remaining protected by [`MAGIC_LINK_MAX_ATTEMPTS`] (5 failed attempts per 15 minutes).
+    /// remaining protected by the stored [`MagicLinkOptions`] lockout (5 wrong codes per 15 minutes by default).
     fn generate_magic_link_code() -> String {
         const RANGE: u32 = 1_000_000;
         const LIMIT: u32 = (u32::MAX / RANGE) * RANGE;
@@ -1200,7 +1220,8 @@ impl Auth {
 
     /// Issue an expiring 6-digit numeric magic link code (`000000`–`999999`) bound to `(email, purpose)` and store its keyed HMAC digest in `slabs_magic_links`.
     ///
-    /// Deletes any prior pending codes for `(email, purpose)` in the same transaction.
+    /// Uses the default [`MagicLinkOptions`] lockout (5 wrong codes per 15 minutes). Call
+    /// [`Auth::issue_magic_link_with`] to tune the attempt budget or lockout window per purpose.
     /// Rejects `ttl_minutes` outside `1..=1440`.
     pub async fn issue_magic_link(
         &self,
@@ -1208,9 +1229,46 @@ impl Auth {
         purpose: &str,
         ttl_minutes: i64,
     ) -> SlabResult<MagicLinkIssued> {
+        self.issue_magic_link_with(
+            email,
+            purpose,
+            MagicLinkOptions {
+                ttl_minutes,
+                ..MagicLinkOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Issue a 6-digit magic link code with an explicit expiry, attempt budget, and lockout window.
+    ///
+    /// Replaces any prior pending code for `(email, purpose)` in one transaction. An active failure
+    /// count carries over to the new row, so requesting a fresh code neither resets nor lifts a
+    /// lockout. Rejects values outside the ranges documented on [`MagicLinkOptions`].
+    pub async fn issue_magic_link_with(
+        &self,
+        email: &str,
+        purpose: &str,
+        options: MagicLinkOptions,
+    ) -> SlabResult<MagicLinkIssued> {
+        let MagicLinkOptions {
+            ttl_minutes,
+            max_attempts,
+            lockout_minutes,
+        } = options;
         if !(1..=1440).contains(&ttl_minutes) {
             return Err(SlabError::bad_request(
                 "magic link ttl_minutes must be between 1 and 1440",
+            ));
+        }
+        if !(1..=100).contains(&max_attempts) {
+            return Err(SlabError::bad_request(
+                "magic link max_attempts must be between 1 and 100",
+            ));
+        }
+        if !(1..=1440).contains(&lockout_minutes) {
+            return Err(SlabError::bad_request(
+                "magic link lockout_minutes must be between 1 and 1440",
             ));
         }
 
@@ -1226,6 +1284,20 @@ impl Auth {
         let created_at = format_rfc3339(now);
 
         let mut tx = self.db()?.begin().await?;
+        let carried: Option<(i64, String)> = sqlx::query_as(
+            "SELECT failed_attempts, failures_reset_at FROM slabs_magic_links
+             WHERE email = ? AND purpose = ? AND failures_reset_at > ?
+             ORDER BY failed_attempts DESC
+             LIMIT 1",
+        )
+        .bind(&email)
+        .bind(purpose)
+        .bind(&created_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (failed_attempts, failures_reset_at) =
+            carried.map_or((0, None), |(count, reset_at)| (count, Some(reset_at)));
+
         sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
             .bind(&email)
             .bind(purpose)
@@ -1233,8 +1305,10 @@ impl Auth {
             .await?;
 
         sqlx::query(
-            "INSERT INTO slabs_magic_links (id, email, purpose, code_hash, expires_at, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO slabs_magic_links
+                (id, email, purpose, code_hash, expires_at, created_at,
+                 failed_attempts, max_attempts, lockout_secs, failures_reset_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&link_id)
         .bind(&email)
@@ -1242,6 +1316,10 @@ impl Auth {
         .bind(&code_hash)
         .bind(&expires_at)
         .bind(&created_at)
+        .bind(failed_attempts)
+        .bind(i64::from(max_attempts))
+        .bind(lockout_minutes * 60)
+        .bind(failures_reset_at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1255,64 +1333,65 @@ impl Auth {
         })
     }
 
-    fn record_magic_link_failure(&self, fail_key: &str) -> u32 {
-        let now = self.clock.now();
-        let mut guard = self
-            .magic_link_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !guard.contains_key(fail_key) && guard.len() >= MAX_MAGIC_LINK_FAILURE_ENTRIES {
-            guard.retain(|_, (_, first_failed)| {
-                (now - *first_failed).whole_seconds() < MAGIC_LINK_LOCKOUT_WINDOW_SECS
-            });
-            if guard.len() >= MAX_MAGIC_LINK_FAILURE_ENTRIES {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
-            }
-        }
-        let entry = guard.entry(fail_key.to_string()).or_insert((0, now));
-        if (now - entry.1).whole_seconds() >= MAGIC_LINK_LOCKOUT_WINDOW_SECS {
-            entry.0 = 0;
-            entry.1 = now;
-        }
-        entry.0 = entry.0.saturating_add(1);
-        entry.0
-    }
+    /// Count one wrong code against every row for `(email, purpose)` inside `tx`.
+    ///
+    /// Starts a new window when the previous one has ended. Reaching `max_attempts` expires the
+    /// pending code immediately; the row stays until `failures_reset_at` so the lockout holds.
+    async fn record_magic_link_failure(
+        tx: &mut Transaction<'_, Sqlite>,
+        email_lower: &str,
+        purpose: &str,
+        now: OffsetDateTime,
+    ) -> SlabResult<()> {
+        let now_str = format_rfc3339(now);
+        let rows: Vec<(String, String, i64, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, expires_at, failed_attempts, max_attempts, lockout_secs, failures_reset_at
+             FROM slabs_magic_links
+             WHERE email = ? AND purpose = ?",
+        )
+        .bind(email_lower)
+        .bind(purpose)
+        .fetch_all(&mut **tx)
+        .await?;
 
-    fn is_magic_link_locked_out(&self, fail_key: &str) -> bool {
-        let now = self.clock.now();
-        let mut guard = self
-            .magic_link_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some((count, first_failed)) = guard.get(fail_key).copied() {
-            if (now - first_failed).whole_seconds() >= MAGIC_LINK_LOCKOUT_WINDOW_SECS {
-                guard.remove(fail_key);
-                return false;
-            }
-            return count >= MAGIC_LINK_MAX_ATTEMPTS;
+        for (id, expires_at, failed_attempts, max_attempts, lockout_secs, reset_at) in rows {
+            let window_open = reset_at.as_deref().is_some_and(|at| at > now_str.as_str());
+            let (failed_attempts, reset_at) = if window_open {
+                (failed_attempts.saturating_add(1), reset_at)
+            } else {
+                let reset = now
+                    .checked_add(Duration::seconds(lockout_secs))
+                    .ok_or_else(|| SlabError::internal("magic link lockout timestamp overflow"))?;
+                (1, Some(format_rfc3339(reset)))
+            };
+            let expires_at = if failed_attempts >= max_attempts && expires_at > now_str {
+                now_str.clone()
+            } else {
+                expires_at
+            };
+            sqlx::query(
+                "UPDATE slabs_magic_links
+                 SET failed_attempts = ?, failures_reset_at = ?, expires_at = ?
+                 WHERE id = ?",
+            )
+            .bind(failed_attempts)
+            .bind(reset_at)
+            .bind(expires_at)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         }
-        false
-    }
-
-    fn clear_magic_link_failures(&self, fail_key: &str) {
-        let mut guard = self
-            .magic_link_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.remove(fail_key);
+        Ok(())
     }
 
     /// Atomically consume a valid, unexpired magic link code bound to `email` and `purpose`.
     ///
     /// Returns `Ok(Some(MagicLinkConsumed))` on success, or `Ok(None)` if the code is invalid,
-    /// expired, mismatched, or locked out. After 5 failed attempts within 15 minutes for a given
-    /// `(email, purpose)`, any pending magic links for that pair are deleted.
+    /// expired, mismatched, or locked out. Wrong codes are counted on the `slabs_magic_links` row
+    /// inside a `BEGIN IMMEDIATE` transaction, so the lockout from [`MagicLinkOptions`] survives
+    /// restarts, holds across processes, and cannot be raced by parallel guesses. A locked-out
+    /// pair returns `Ok(None)` like any wrong code, so responses never reveal whether an account
+    /// exists.
     pub async fn consume_magic_link(
         &self,
         email: &str,
@@ -1320,84 +1399,76 @@ impl Auth {
         raw_code: &str,
     ) -> SlabResult<Option<MagicLinkConsumed>> {
         let email_lower = email.trim().to_lowercase();
-        let fail_key = format!("{email_lower}\0{purpose}");
-
-        if self.is_magic_link_locked_out(&fail_key) {
-            sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
-                .bind(&email_lower)
-                .bind(purpose)
-                .execute(self.db()?.pool())
-                .await?;
-            return Ok(None);
-        }
-
         let sanitized: String = raw_code
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_uppercase())
             .collect();
+        let now = self.clock.now();
+        let now_str = format_rfc3339(now);
 
-        if sanitized.is_empty() {
-            if self.record_magic_link_failure(&fail_key) >= MAGIC_LINK_MAX_ATTEMPTS {
-                sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
-                    .bind(&email_lower)
-                    .bind(purpose)
-                    .execute(self.db()?.pool())
-                    .await?;
-            }
+        let mut tx = self.db()?.begin().await?;
+        let locked: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM slabs_magic_links
+             WHERE email = ? AND purpose = ?
+               AND failures_reset_at > ? AND failed_attempts >= max_attempts
+             LIMIT 1",
+        )
+        .bind(&email_lower)
+        .bind(purpose)
+        .bind(&now_str)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_some() {
+            tx.rollback().await?;
             return Ok(None);
         }
 
-        let now_str = self.clock.now_rfc3339();
-        let mut consumed: Option<(String, String, String)> = None;
-        for candidate_key in std::iter::once(self.secret_key.as_str())
-            .chain(self.previous_secret_keys.iter().map(String::as_str))
-            .filter(|k| !k.is_empty())
-        {
-            let code_hash = Self::hash_magic_link_code_with_key(
-                candidate_key,
-                &email_lower,
-                purpose,
-                &sanitized,
-            );
-            consumed = sqlx::query_as(
-                "DELETE FROM slabs_magic_links
-                 WHERE email = ? AND purpose = ? AND code_hash = ? AND expires_at > ?
-                 RETURNING id, email, purpose",
-            )
-            .bind(&email_lower)
-            .bind(purpose)
-            .bind(&code_hash)
-            .bind(&now_str)
-            .fetch_optional(self.db()?.pool())
-            .await?;
-            if consumed.is_some() {
-                break;
+        if !sanitized.is_empty() {
+            for candidate_key in std::iter::once(self.secret_key.as_str())
+                .chain(self.previous_secret_keys.iter().map(String::as_str))
+                .filter(|k| !k.is_empty())
+            {
+                let code_hash = Self::hash_magic_link_code_with_key(
+                    candidate_key,
+                    &email_lower,
+                    purpose,
+                    &sanitized,
+                );
+                let consumed: Option<(String, String, String)> = sqlx::query_as(
+                    "DELETE FROM slabs_magic_links
+                     WHERE email = ? AND purpose = ? AND code_hash = ? AND expires_at > ?
+                     RETURNING id, email, purpose",
+                )
+                .bind(&email_lower)
+                .bind(purpose)
+                .bind(&code_hash)
+                .bind(&now_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((id, email, purpose)) = consumed {
+                    tx.commit().await?;
+                    return Ok(Some(MagicLinkConsumed { id, email, purpose }));
+                }
             }
         }
 
-        let Some((id, email, purpose)) = consumed else {
-            if self.record_magic_link_failure(&fail_key) >= MAGIC_LINK_MAX_ATTEMPTS {
-                sqlx::query("DELETE FROM slabs_magic_links WHERE email = ? AND purpose = ?")
-                    .bind(&email_lower)
-                    .bind(purpose)
-                    .execute(self.db()?.pool())
-                    .await?;
-            }
-            return Ok(None);
-        };
-
-        self.clear_magic_link_failures(&fail_key);
-        Ok(Some(MagicLinkConsumed { id, email, purpose }))
+        Self::record_magic_link_failure(&mut tx, &email_lower, purpose, now).await?;
+        tx.commit().await?;
+        Ok(None)
     }
 
-    /// Delete all expired magic link rows and return the number of rows removed.
+    /// Delete expired magic link rows whose lockout window has also ended, and return the number of rows removed.
     pub async fn cleanup_expired_magic_links(&self) -> SlabResult<u64> {
         let now_str = self.clock.now_rfc3339();
-        let res = sqlx::query("DELETE FROM slabs_magic_links WHERE expires_at <= ?")
-            .bind(&now_str)
-            .execute(self.db()?.pool())
-            .await?;
+        let res = sqlx::query(
+            "DELETE FROM slabs_magic_links
+             WHERE expires_at <= ? AND (failures_reset_at IS NULL OR failures_reset_at <= ?)",
+        )
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(self.db()?.pool())
+        .await?;
         Ok(res.rows_affected())
     }
 
@@ -2765,6 +2836,10 @@ mod tests {
         assert!(consumed.is_some());
 
         // Lockout expires deterministically when injectable clock advances past 15 minutes.
+        rotated
+            .issue_magic_link("lock@example.com", "sign_in", 30)
+            .await
+            .unwrap();
         for _ in 0..5 {
             assert!(rotated
                 .consume_magic_link("lock@example.com", "sign_in", "BAD000")
@@ -2776,12 +2851,149 @@ mod tests {
             .issue_magic_link("lock@example.com", "sign_in", 30)
             .await
             .unwrap();
+        assert!(rotated
+            .consume_magic_link("lock@example.com", "sign_in", &fresh.code)
+            .await
+            .unwrap()
+            .is_none());
         clock.advance(StdDuration::from_mins(16));
         let ok = rotated
             .consume_magic_link("lock@example.com", "sign_in", &fresh.code)
             .await
             .unwrap();
         assert!(ok.is_some());
+    }
+
+    #[tokio::test]
+    async fn magic_link_lockout_survives_restart_and_reissue() {
+        let clock = Clock::system();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let key = "restart-secret-key-at-least-thirty-two-bytes";
+
+        let before = Auth::new(db.clone(), key, false).with_clock(clock.clone());
+        before
+            .issue_magic_link("dana@example.com", "sign_in", 15)
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            assert!(before
+                .consume_magic_link("dana@example.com", "sign_in", "000000")
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        // A fresh code does not reset the count: one more wrong code locks the pair.
+        let reissued = before
+            .issue_magic_link("dana@example.com", "sign_in", 15)
+            .await
+            .unwrap();
+        assert!(before
+            .consume_magic_link("dana@example.com", "sign_in", "000000")
+            .await
+            .unwrap()
+            .is_none());
+
+        // A new Auth on the same database (a restart or a second machine) still sees the lockout.
+        let after = Auth::new(db.clone(), key, false).with_clock(clock.clone());
+        let during_lockout = after
+            .issue_magic_link("dana@example.com", "sign_in", 30)
+            .await
+            .unwrap();
+        assert!(after
+            .consume_magic_link("dana@example.com", "sign_in", &reissued.code)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(after
+            .consume_magic_link("dana@example.com", "sign_in", &during_lockout.code)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Cleanup keeps the locked row until the window ends, then the code issued during the
+        // lockout works.
+        clock.advance(StdDuration::from_mins(16));
+        assert!(after
+            .consume_magic_link("dana@example.com", "sign_in", &during_lockout.code)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn magic_link_options_tune_attempts_and_window_and_cleanup_waits_for_lockout() {
+        let clock = Clock::system();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.init_system_tables().await.unwrap();
+        let auth = Auth::new(
+            db.clone(),
+            "options-secret-key-at-least-thirty-two-bytes",
+            false,
+        )
+        .with_clock(clock.clone());
+        let strict = MagicLinkOptions {
+            ttl_minutes: 5,
+            max_attempts: 2,
+            lockout_minutes: 60,
+        };
+
+        for bad in [
+            MagicLinkOptions {
+                max_attempts: 0,
+                ..strict
+            },
+            MagicLinkOptions {
+                max_attempts: 101,
+                ..strict
+            },
+            MagicLinkOptions {
+                lockout_minutes: 0,
+                ..strict
+            },
+            MagicLinkOptions {
+                ttl_minutes: 1441,
+                ..strict
+            },
+        ] {
+            assert!(auth
+                .issue_magic_link_with("eve@example.com", "email_change", bad)
+                .await
+                .is_err());
+        }
+
+        let issued = auth
+            .issue_magic_link_with("eve@example.com", "email_change", strict)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert!(auth
+                .consume_magic_link("eve@example.com", "email_change", "111111")
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(auth
+            .consume_magic_link("eve@example.com", "email_change", &issued.code)
+            .await
+            .unwrap()
+            .is_none());
+
+        // The burned code expired, but the row stays until the 60-minute window ends.
+        clock.advance(StdDuration::from_mins(10));
+        assert_eq!(auth.cleanup_expired_magic_links().await.unwrap(), 0);
+        clock.advance(StdDuration::from_mins(51));
+        assert_eq!(auth.cleanup_expired_magic_links().await.unwrap(), 1);
+        let fresh = auth
+            .issue_magic_link_with("eve@example.com", "email_change", strict)
+            .await
+            .unwrap();
+        assert!(auth
+            .consume_magic_link("eve@example.com", "email_change", &fresh.code)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[test]

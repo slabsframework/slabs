@@ -87,7 +87,7 @@ During sign-in, use `ctx.auth.verify_password_constant_time(&input.password, sto
 ctx.rate_limit.check(&format!("magic:req:{email}"), 5, 300)?;
 let issued = ctx.auth.issue_magic_link(&email, "sign_in", 15).await?;
 
-// Consume atomically via DELETE ... RETURNING (locks out after 5 failures in 15 min)
+// Consume atomically via DELETE ... RETURNING
 ctx.rate_limit.check(&format!("magic:consume:{email}"), 20, 60)?;
 let consumed = ctx
     .auth
@@ -95,6 +95,31 @@ let consumed = ctx
     .await?
     .ok_or_else(|| SlabError::unauthorized("invalid or expired code"))?;
 ```
+
+`consume_magic_link` counts wrong codes on the `slabs_magic_links` row inside a `BEGIN IMMEDIATE` transaction. After 5 wrong codes within 15 minutes of the first one, it expires the pending code and rejects every code for that `(email, purpose)` until the 15 minutes end, including codes issued in the meantime. Because the count lives in SQLite, the lockout survives restarts and deploys, holds across machines that share the database, and parallel guesses cannot slip past it. Requesting a new code keeps the count, so an attacker cannot reset it by asking for a fresh code. A locked pair returns `None` like any wrong code, so the response never reveals whether an account exists.
+
+The `ctx.rate_limit` checks above are in-memory and reset on restart. Keep them to slow down floods, and rely on the stored lockout to cap guessing.
+
+Tune the expiry, attempt budget, and lockout window per purpose with `issue_magic_link_with` and `slabs::MagicLinkOptions`. For example, a stricter budget for confirming an email change:
+
+```rust
+use slabs::MagicLinkOptions;
+
+let issued = ctx
+    .auth
+    .issue_magic_link_with(
+        &new_email,
+        "email_change",
+        MagicLinkOptions {
+            ttl_minutes: 10,
+            max_attempts: 3,
+            lockout_minutes: 60,
+        },
+    )
+    .await?;
+```
+
+`ttl_minutes` and `lockout_minutes` accept `1..=1440`, and `max_attempts` accepts `1..=100`. `MagicLinkOptions::default()` is 15, 5, and 15. Each row stores its own settings, so `consume_magic_link` needs no extra arguments.
 
 ## Personal Bearer access tokens
 

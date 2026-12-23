@@ -122,7 +122,11 @@ CREATE TABLE IF NOT EXISTS slabs_magic_links (
     purpose TEXT NOT NULL DEFAULT 'sign_in',
     code_hash TEXT NOT NULL UNIQUE,
     expires_at TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    lockout_secs INTEGER NOT NULL DEFAULT 900,
+    failures_reset_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_slabs_magic_links_expires_at ON slabs_magic_links(expires_at);
 CREATE INDEX IF NOT EXISTS idx_slabs_magic_links_email_purpose ON slabs_magic_links(email, purpose);
@@ -1246,7 +1250,7 @@ impl SqliteAdapter {
 
     /// Executes [`SYSTEM_SCHEMA_SQL`] against the writer pool to create all 12 system tables idempotently,
     /// upgrading legacy `slabs_access_tokens`, `slabs_jobs`, `slabs_idempotency_keys`, `slabs_blobs`,
-    /// `slabs_mail_outbox`, `slabs_incidents`, and `slabs_webhooks` tables in place when needed.
+    /// `slabs_mail_outbox`, `slabs_incidents`, `slabs_webhooks`, and `slabs_magic_links` tables in place when needed.
     pub async fn init_system_tables(&self) -> SlabResult<()> {
         self.ensure_sqlite_column("slabs_access_tokens", "scope", "TEXT")
             .await?;
@@ -1271,6 +1275,26 @@ impl SqliteAdapter {
         )
         .await?;
         self.ensure_sqlite_column("slabs_webhooks", "disabled_at", "TEXT")
+            .await?;
+        self.ensure_sqlite_column(
+            "slabs_magic_links",
+            "failed_attempts",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
+        self.ensure_sqlite_column(
+            "slabs_magic_links",
+            "max_attempts",
+            "INTEGER NOT NULL DEFAULT 5",
+        )
+        .await?;
+        self.ensure_sqlite_column(
+            "slabs_magic_links",
+            "lockout_secs",
+            "INTEGER NOT NULL DEFAULT 900",
+        )
+        .await?;
+        self.ensure_sqlite_column("slabs_magic_links", "failures_reset_at", "TEXT")
             .await?;
         sqlx::raw_sql(SYSTEM_SCHEMA_SQL)
             .execute(&self.write_pool)
@@ -2287,6 +2311,14 @@ mod tests {
                 subscribed_actions_json TEXT NOT NULL,
                 active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE slabs_magic_links (
+                id TEXT PRIMARY KEY NOT NULL,
+                email TEXT NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'sign_in',
+                code_hash TEXT NOT NULL UNIQUE,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );",
         )
         .execute(db.writer())
@@ -2343,6 +2375,23 @@ mod tests {
         for upgraded in ["consecutive_failures", "disabled_at"] {
             assert!(
                 webhook_cols.iter().any(|(c,)| c == upgraded),
+                "missing upgraded column {upgraded}"
+            );
+        }
+
+        let magic_link_cols: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('slabs_magic_links')")
+                .fetch_all(db.reader())
+                .await
+                .unwrap();
+        for upgraded in [
+            "failed_attempts",
+            "max_attempts",
+            "lockout_secs",
+            "failures_reset_at",
+        ] {
+            assert!(
+                magic_link_cols.iter().any(|(c,)| c == upgraded),
                 "missing upgraded column {upgraded}"
             );
         }

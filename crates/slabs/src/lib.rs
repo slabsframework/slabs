@@ -66,7 +66,9 @@ pub use slabs_storage as storage;
 pub use slabs_test as test;
 pub use slabs_webhooks as webhooks;
 
-pub use slabs_auth::{AccessTokenIssued, AccessTokenRecord, IssueAccessTokenOptions, ScopedAuth};
+pub use slabs_auth::{
+    AccessTokenIssued, AccessTokenRecord, IssueAccessTokenOptions, MagicLinkOptions, ScopedAuth,
+};
 pub use slabs_core::{
     fingerprint, format_rfc3339, id, position, redact, slug, AppConfig, AppEnv, AppManifest, Clock,
     JobMeta, RouteMeta, SlabError, SlabResult, Validate,
