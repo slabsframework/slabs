@@ -76,7 +76,7 @@ If you rename `name: CI` in `.github/workflows/ci.yml`, update `workflows: [CI]`
 
 `slabs new app` writes `Dockerfile`, `.dockerignore`, `docker-entrypoint.sh`, and `litestream.yml`:
 
-- **Build stages.** Uses pinned `lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-slim-bookworm` so floating tags never invalidate cached dependency layers. Downloads standalone Tailwind CSS `v4.1.4` (verified by SHA-256) to compile minified `assets/styles/app.css`, runs `cargo build --release --locked`, and strips the binary.
+- **Build stages.** Uses pinned `lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-slim-bookworm` so floating tags never invalidate cached dependency layers. Downloads standalone Tailwind CSS `v4.1.4` (verified by SHA-256) to compile minified `assets/styles/app.css`, runs `cargo build --release --locked`, and strips the binary.
 - **Runtime stage.** Runs on `debian:bookworm-slim` with read-only `/app/assets` and `/app/public`, SHA-256-verified Litestream `v0.3.13`, `HEALTHCHECK` against `/health/ready`, and glibc arena tuning (`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=1048576`) so Argon2id 19 MiB scratch buffers return to the OS immediately.
 - **Privilege drop.** `docker-entrypoint.sh` fixes ownership on fresh root-owned persistent volumes once at boot, drops to UID `10001` (`slabs`) via `setpriv`, and starts your binary under Litestream whenever `LITESTREAM_BUCKET` is set.
 

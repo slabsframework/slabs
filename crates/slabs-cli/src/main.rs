@@ -2198,7 +2198,7 @@ const CI_USES_CHECKOUT: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181
 const CI_USES_RUST_TOOLCHAIN: &str =
     "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable";
 const CI_USES_INSTALL_ACTION: &str =
-    "taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3";
+    "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7";
 const CI_USES_UPLOAD_ARTIFACT: &str =
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2";
 // The Fly.io deploy workflow that `slabs deploy init --target fly` writes uses
@@ -2238,7 +2238,7 @@ const BOMBADIL_SHA256_AARCH64_DARWIN: &str =
 // release, which changes the toolchain and empties every cached layer without
 // any change to the app. Refresh it before every release, as RELEASING.md
 // describes, keeping the Rust version at or above the workspace `rust-version`.
-const CARGO_CHEF_IMAGE: &str = "lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-slim-bookworm";
+const CARGO_CHEF_IMAGE: &str = "lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-slim-bookworm";
 
 const APP_DEPENDABOT_YML: &str = r#"version: 2
 updates:
